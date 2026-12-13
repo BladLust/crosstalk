@@ -1,0 +1,1109 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api } from "./api";
+import { AuthModal } from "./components/AuthModal";
+import { BoardBar } from "./components/BoardBar";
+import { handleColor, MessageItem } from "./components/MessageItem";
+import type {
+  AuthStatus,
+  BoardState,
+  ChatMessage,
+  HumanAlert,
+  RoomMember,
+  RoomSummary,
+  UploadedItem,
+  WatcherStatus,
+} from "./types";
+import {
+  isWebAuthnSupported,
+  prepareRequestOptions,
+  serializeAuthenticationCredential,
+} from "./webauthn";
+
+const HARD_LIMIT = 4000;
+const SOFT_LIMIT = 500;
+
+interface ReadyChallenge {
+  challengeId: string;
+  publicKey: PublicKeyCredentialRequestOptions;
+  expiresAt: number;
+}
+
+export const App: React.FC = () => {
+  const [rooms, setRooms] = useState<RoomSummary[]>([]);
+  const [activeSlug, setActiveSlug] = useState<string>("RLGrasp");
+  const [roomDetail, setRoomDetail] = useState<RoomSummary | null>(null);
+  const [members, setMembers] = useState<RoomMember[]>([]);
+  const [board, setBoard] = useState<BoardState | null>(null);
+  const [watchers, setWatchers] = useState<Record<string, WatcherStatus>>({});
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [alerts, setAlerts] = useState<HumanAlert[]>([]);
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [sseConnected, setSseConnected] = useState(false);
+
+  // Composer state
+  const [text, setText] = useState("");
+  const [stagedMedia, setStagedMedia] = useState<UploadedItem[]>([]);
+  const [stagedFiles, setStagedFiles] = useState<UploadedItem[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+
+  // Zero-cookie auth modals
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [pwPromptOpen, setPwPromptOpen] = useState(false);
+  const [pwPromptNote, setPwPromptNote] = useState<string | null>(null);
+  const [sendPassword, setSendPassword] = useState("");
+  const [newRoomOpen, setNewRoomOpen] = useState(false);
+  const [newRoomSlug, setNewRoomSlug] = useState("");
+  const [newRoomDesc, setNewRoomDesc] = useState("");
+  const [renameRoomOpen, setRenameRoomOpen] = useState(false);
+  const [renameSlug, setRenameSlug] = useState("");
+  const [renameDesc, setRenameDesc] = useState("");
+
+  // @mention autocomplete
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const [highlightSeq, setHighlightSeq] = useState<number | null>(null);
+  const [copiedDir, setCopiedDir] = useState(false);
+
+  // Pre-fetched Safari-ready Touch ID challenge
+  const readyChallengeRef = useRef<ReadyChallenge | null>(null);
+  const [touchIdReady, setTouchIdReady] = useState(false);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const activeSlugRef = useRef(activeSlug);
+  activeSlugRef.current = activeSlug;
+
+  const setPreparedChallenge = useCallback(
+    (raw: { challenge_id: string; options: Record<string, unknown>; expires_in: number } | null) => {
+      if (!raw) {
+        readyChallengeRef.current = null;
+        setTouchIdReady(false);
+        return;
+      }
+      try {
+        readyChallengeRef.current = {
+          challengeId: raw.challenge_id,
+          publicKey: prepareRequestOptions(raw.options),
+          expiresAt: Date.now() + Math.max(30, raw.expires_in - 20) * 1000,
+        };
+        setTouchIdReady(true);
+      } catch {
+        readyChallengeRef.current = null;
+        setTouchIdReady(false);
+      }
+    },
+    []
+  );
+
+  const preloadChallenge = useCallback(async () => {
+    if (!isWebAuthnSupported() || window.location.hostname !== "localhost") {
+      setPreparedChallenge(null);
+      return;
+    }
+    try {
+      const resp = await api.webauthnChallenge();
+      if (resp.available && resp.challenge) {
+        setPreparedChallenge(resp.challenge);
+      } else {
+        setPreparedChallenge(null);
+      }
+    } catch {
+      setPreparedChallenge(null);
+    }
+  }, [setPreparedChallenge]);
+
+  const loadAuth = useCallback(async () => {
+    const st = await api.authStatus();
+    setAuthStatus(st);
+    if (st.credentials.length > 0) {
+      await preloadChallenge();
+    } else {
+      setPreparedChallenge(null);
+    }
+  }, [preloadChallenge, setPreparedChallenge]);
+
+  const loadRooms = useCallback(async () => {
+    const res = await api.listRooms();
+    setRooms(res.rooms);
+    if (res.rooms.length > 0 && !res.rooms.some((r) => r.slug === activeSlugRef.current)) {
+      setActiveSlug(res.rooms[0].slug);
+    }
+  }, []);
+
+  const loadActiveRoom = useCallback(async (slug: string) => {
+    const [detail, msgs] = await Promise.all([api.getRoom(slug), api.listMessages(slug, 0, 200)]);
+    setRoomDetail(detail.room);
+    setMembers(detail.members);
+    setBoard(detail.board);
+    setWatchers(detail.watchers);
+    setMessages(msgs.messages);
+  }, []);
+
+  const loadAlerts = useCallback(async () => {
+    const res = await api.listAlerts();
+    setAlerts(res.alerts);
+  }, []);
+
+  // Initial load
+  useEffect(() => {
+    void loadAuth();
+    void loadRooms();
+    void loadAlerts();
+  }, [loadAuth, loadRooms, loadAlerts]);
+
+  useEffect(() => {
+    if (activeSlug) {
+      void loadActiveRoom(activeSlug);
+    }
+  }, [activeSlug, loadActiveRoom]);
+
+  // Periodically refresh Touch ID challenge before 5-minute TTL expires
+  useEffect(() => {
+    if (!authStatus || authStatus.credentials.length === 0) return;
+    const timer = window.setInterval(() => {
+      void preloadChallenge();
+    }, 210_000);
+    return () => window.clearInterval(timer);
+  }, [authStatus, preloadChallenge]);
+
+  // Auto-scroll when messages arrive
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length, activeSlug]);
+
+  // Live SSE subscription
+  useEffect(() => {
+    const es = new EventSource("/api/events");
+    es.onopen = () => setSseConnected(true);
+    es.onerror = () => setSseConnected(false);
+
+    es.addEventListener("message", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { room: string; message: ChatMessage };
+      if (data.room === activeSlugRef.current) {
+        setMessages((prev) =>
+          prev.some((m) => m.seq === data.message.seq) ? prev : [...prev, data.message]
+        );
+      }
+      void loadRooms();
+    });
+
+    es.addEventListener("ack", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as {
+        room: string;
+        conv_id: string;
+        acked_seqs: number[];
+        members: RoomMember[];
+      };
+      if (data.room === activeSlugRef.current) {
+        setMembers(data.members);
+        const ackedSet = new Set(data.acked_seqs);
+        setMessages((prev) =>
+          prev.map((m) =>
+            ackedSet.has(m.seq)
+              ? {
+                  ...m,
+                  acks: m.acks.map((a) =>
+                    a.target_conv_id === data.conv_id ? { ...a, status: "acked" } : a
+                  ),
+                }
+              : m
+          )
+        );
+      }
+    });
+
+    es.addEventListener("members_updated", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { room: string; members: RoomMember[] };
+      if (data.room === activeSlugRef.current) {
+        setMembers(data.members);
+      }
+      void loadRooms();
+    });
+
+    es.addEventListener("watch_state", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as {
+        conv_id: string;
+        watch_online: boolean;
+      };
+      setMembers((prev) =>
+        prev.map((m) =>
+          m.conv_id === data.conv_id ? { ...m, watch_online: data.watch_online } : m
+        )
+      );
+    });
+
+    es.addEventListener("board_updated", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { room: string; board: BoardState };
+      if (data.room === activeSlugRef.current) {
+        setBoard(data.board);
+      }
+    });
+
+    es.addEventListener("room_created", () => {
+      void loadRooms();
+    });
+
+    es.addEventListener("room_renamed", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as {
+        old_slug: string;
+        room: RoomSummary;
+      };
+      void loadRooms();
+      if (data.old_slug.toLowerCase() === activeSlugRef.current.toLowerCase()) {
+        setActiveSlug(data.room.slug);
+      }
+    });
+
+    es.addEventListener("human_alert", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { alert: HumanAlert };
+      setAlerts((prev) => [data.alert, ...prev.filter((a) => a.id !== data.alert.id)]);
+      if ("Notification" in window && Notification.permission === "granted") {
+        new Notification(`#${data.alert.room} · @${data.alert.sender_handle} 提到了你`, {
+          body: data.alert.preview,
+        });
+      }
+    });
+
+    es.addEventListener("alert_dismissed", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as { id: number };
+      setAlerts((prev) => prev.filter((a) => a.id !== data.id));
+    });
+
+    es.addEventListener("auth_updated", () => {
+      void loadAuth();
+    });
+
+    return () => es.close();
+  }, [loadAuth, loadRooms]);
+
+  // Mention autocomplete candidates
+  const mentionCandidates = useMemo(() => {
+    if (mentionQuery === null) return [];
+    const q = mentionQuery.toLowerCase();
+    const list = [
+      { handle: "all", subtitle: "唤醒本房间全部 Agent" },
+      ...members.map((m) => ({ handle: m.handle, subtitle: `${m.platform} · ${m.status}` })),
+    ];
+    return list.filter((c) => c.handle.toLowerCase().includes(q));
+  }, [mentionQuery, members]);
+
+  const updateMentionState = (val: string, cursor: number) => {
+    const before = val.slice(0, cursor);
+    const match = before.match(/(?:^|[\s(\[{"'（【，。：；！？])@([A-Za-z0-9_-]*)$/);
+    if (match) {
+      setMentionQuery(match[1]);
+      setMentionIdx(0);
+    } else {
+      setMentionQuery(null);
+    }
+  };
+
+  const insertMention = (handle: string) => {
+    const el = textareaRef.current;
+    const cursor = el?.selectionStart ?? text.length;
+    const before = text.slice(0, cursor);
+    const after = text.slice(cursor);
+    const replaced = before.replace(/@([A-Za-z0-9_-]*)$/, `@${handle} `);
+    setText(replaced + after);
+    setMentionQuery(null);
+    requestAnimationFrame(() => {
+      if (el) {
+        el.focus();
+        el.setSelectionRange(replaced.length, replaced.length);
+      }
+    });
+  };
+
+  // Drag-and-drop & paste upload handler
+  const handleFilesAdded = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+    setUploading(true);
+    setSendError(null);
+    try {
+      for (const f of files) {
+        const up = await api.uploadFile(activeSlug, f);
+        if (up.kind === "media") {
+          setStagedMedia((prev) => [...prev, up]);
+        } else {
+          setStagedFiles((prev) => [...prev, up]);
+        }
+      }
+    } catch (ex) {
+      setSendError(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.files;
+    if (items && items.length > 0) {
+      e.preventDefault();
+      void handleFilesAdded(items);
+    }
+  };
+
+  const hasContent =
+    stagedMedia.length > 0 || stagedFiles.length > 0 || text.trim().length > 0;
+  const willAutoSplit =
+    stagedMedia.length > 0 && (stagedFiles.length > 0 || text.trim().length > 0);
+  const overHardLimit = text.length > HARD_LIMIT;
+
+  const commitSend = async (authPayload: Record<string, unknown>) => {
+    setSending(true);
+    setSendError(null);
+    try {
+      const resp = await api.humanSend(activeSlug, {
+        auth: authPayload,
+        media_paths: stagedMedia.map((m) => m.path),
+        text_body: text.trim() || null,
+        file_refs: stagedFiles.map((f) => f.path),
+      });
+      setText("");
+      setStagedMedia([]);
+      setStagedFiles([]);
+      setSendPassword("");
+      setPwPromptOpen(false);
+      if (resp.next_challenge) {
+        setPreparedChallenge(resp.next_challenge);
+      } else if (authStatus && authStatus.credentials.length > 0) {
+        void preloadChallenge();
+      }
+    } catch (ex) {
+      setSendError(ex instanceof Error ? ex.message : String(ex));
+      if (authStatus && authStatus.credentials.length > 0) {
+        void preloadChallenge();
+      }
+    } finally {
+      setSending(false);
+    }
+  };
+
+  /**
+   * Safari-safe Touch ID Send:
+   * ZERO `await fetch(...)` before `navigator.credentials.get()`!
+   * If Touch ID is unavailable (e.g., MacBook Air lid closed in clamshell mode) or cancelled,
+   * automatically falls back to the password verification modal.
+   */
+  const openPasswordFallback = (note: string | null = null) => {
+    setSendPassword("");
+    setPwPromptNote(note);
+    setPwPromptOpen(true);
+  };
+
+  const handleTouchIdSend = async () => {
+    if (!hasContent || overHardLimit || sending) return;
+    if (!authStatus?.password_configured) {
+      setAuthModalOpen(true);
+      return;
+    }
+    const ch = readyChallengeRef.current;
+    if (!ch || ch.expiresAt <= Date.now()) {
+      void preloadChallenge();
+      openPasswordFallback("Touch ID 凭证未就绪，已自动切换为密码验证发送。");
+      return;
+    }
+    // Consume immediately so it can't be reused
+    readyChallengeRef.current = null;
+    setTouchIdReady(false);
+    setSendError(null);
+
+    try {
+      const cred = (await navigator.credentials.get({
+        publicKey: ch.publicKey,
+      })) as PublicKeyCredential | null;
+      if (!cred) {
+        void preloadChallenge();
+        openPasswordFallback("Touch ID 已取消，可直接输入密码发送。");
+        return;
+      }
+      const serialized = serializeAuthenticationCredential(cred);
+      await commitSend({
+        method: "webauthn",
+        challenge_id: ch.challengeId,
+        credential: serialized,
+      });
+    } catch {
+      void preloadChallenge();
+      openPasswordFallback("Touch ID 当前不可用或已取消（如合盖模式），已自动切回密码发送。");
+    }
+  };
+
+  const handlePasswordSendSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sendPassword) return;
+    await commitSend({ method: "password", password: sendPassword });
+  };
+
+  const handlePrimarySend = () => {
+    if (!hasContent || overHardLimit || sending) return;
+    if (!authStatus?.password_configured) {
+      setAuthModalOpen(true);
+      return;
+    }
+    if (touchIdReady && authStatus.credentials.length > 0) {
+      void handleTouchIdSend();
+    } else {
+      openPasswordFallback(
+        authStatus.credentials.length > 0 ? "Touch ID 当前未就绪，可直接输入密码发送。" : null
+      );
+    }
+  };
+
+  /**
+   * Smart list editing on Shift+Enter and Tab/Shift+Tab inside the composer textarea.
+   * Supports numbered lists (`1. `, `1) `) with auto-increment and bullet lists (`- `, `* `, `• `).
+   */
+  const handleSmartNewline = (el: HTMLTextAreaElement): boolean => {
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    if (start !== end) return false;
+
+    const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+    const lineEndIdx = text.indexOf("\n", start);
+    const lineEnd = lineEndIdx === -1 ? text.length : lineEndIdx;
+    const currentLine = text.slice(lineStart, lineEnd);
+    const beforeCursorInLine = text.slice(lineStart, start);
+
+    // 1. Numbered list: e.g. "  1. foo" or "2) bar"
+    const numMatch = currentLine.match(/^([ \t]*)(\d+)([.)])([ \t]+)(.*)$/);
+    if (numMatch && beforeCursorInLine.length >= numMatch[1].length + numMatch[2].length + numMatch[3].length + numMatch[4].length) {
+      const [, indent, numStr, punct, space, body] = numMatch;
+      if (body.trim() === "" && start === lineEnd) {
+        // Exit list by removing empty marker
+        const nextText = text.slice(0, lineStart) + text.slice(lineEnd);
+        setText(nextText);
+        requestAnimationFrame(() => el.setSelectionRange(lineStart, lineStart));
+        return true;
+      }
+      const nextPrefix = `\n${indent}${parseInt(numStr, 10) + 1}${punct}${space}`;
+      const nextText = text.slice(0, start) + nextPrefix + text.slice(end);
+      const nextPos = start + nextPrefix.length;
+      setText(nextText);
+      requestAnimationFrame(() => el.setSelectionRange(nextPos, nextPos));
+      return true;
+    }
+
+    // 2. Bullet list: e.g. "  - foo", "* bar", "• baz"
+    const bulletMatch = currentLine.match(/^([ \t]*)([-*•])([ \t]+)(.*)$/);
+    if (bulletMatch && beforeCursorInLine.length >= bulletMatch[1].length + bulletMatch[2].length + bulletMatch[3].length) {
+      const [, indent, bullet, space, body] = bulletMatch;
+      if (body.trim() === "" && start === lineEnd) {
+        const nextText = text.slice(0, lineStart) + text.slice(lineEnd);
+        setText(nextText);
+        requestAnimationFrame(() => el.setSelectionRange(lineStart, lineStart));
+        return true;
+      }
+      const nextPrefix = `\n${indent}${bullet}${space}`;
+      const nextText = text.slice(0, start) + nextPrefix + text.slice(end);
+      const nextPos = start + nextPrefix.length;
+      setText(nextText);
+      requestAnimationFrame(() => el.setSelectionRange(nextPos, nextPos));
+      return true;
+    }
+
+    return false;
+  };
+
+  const handleListIndent = (el: HTMLTextAreaElement, outdent: boolean): boolean => {
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    if (start !== end) return false;
+    const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+    const lineEndIdx = text.indexOf("\n", start);
+    const lineEnd = lineEndIdx === -1 ? text.length : lineEndIdx;
+    const currentLine = text.slice(lineStart, lineEnd);
+    if (!/^([ \t]*)(\d+[.)]|[-*•])[ \t]+/.test(currentLine)) return false;
+
+    if (outdent) {
+      if (currentLine.startsWith("  ")) {
+        const nextText = text.slice(0, lineStart) + currentLine.slice(2) + text.slice(lineEnd);
+        const nextPos = Math.max(lineStart, start - 2);
+        setText(nextText);
+        requestAnimationFrame(() => el.setSelectionRange(nextPos, nextPos));
+        return true;
+      }
+      return false;
+    }
+    const nextText = text.slice(0, lineStart) + "  " + currentLine + text.slice(lineEnd);
+    const nextPos = start + 2;
+    setText(nextText);
+    requestAnimationFrame(() => el.setSelectionRange(nextPos, nextPos));
+    return true;
+  };
+
+  const handleRenameRoomSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renameSlug.trim()) return;
+    try {
+      const res = await api.renameRoom(
+        activeSlug,
+        renameSlug.trim(),
+        renameSlug.trim(),
+        renameDesc.trim()
+      );
+      setRenameRoomOpen(false);
+      await loadRooms();
+      setActiveSlug(res.room.slug);
+    } catch (ex) {
+      alert(ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const handleCreateRoom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newRoomSlug.trim()) return;
+    try {
+      const res = await api.createRoom(newRoomSlug.trim(), newRoomSlug.trim(), newRoomDesc.trim());
+      setNewRoomSlug("");
+      setNewRoomDesc("");
+      setNewRoomOpen(false);
+      await loadRooms();
+      setActiveSlug(res.room.slug);
+    } catch (ex) {
+      alert(ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const jumpToAlert = (a: HumanAlert) => {
+    if (a.room !== activeSlug) {
+      setActiveSlug(a.room);
+    }
+    setHighlightSeq(a.message_seq);
+    setTimeout(() => {
+      document.getElementById(`msg-${a.message_seq}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 150);
+    setTimeout(() => setHighlightSeq(null), 3000);
+  };
+
+  const copyCollabDir = async () => {
+    if (!roomDetail) return;
+    try {
+      await navigator.clipboard.writeText(roomDetail.collab_dir);
+      setCopiedDir(true);
+      setTimeout(() => setCopiedDir(false), 1500);
+    } catch {
+      window.prompt("房间协作目录：", roomDetail.collab_dir);
+    }
+  };
+
+  const canUseTouchId = Boolean(authStatus && authStatus.credentials.length > 0 && touchIdReady);
+
+  return (
+    <div
+      className={`app-shell ${dragOver ? "is-dragging" : ""}`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragOver(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        if (e.dataTransfer.files?.length) {
+          void handleFilesAdded(e.dataTransfer.files);
+        }
+      }}
+    >
+      {dragOver && (
+        <div className="drop-overlay">
+          <div className="drop-card">
+            释放文件以存入 <code>rooms/{activeSlug}/</code>
+            <span>图片/视频生成独立媒体消息 · 其他文件粘贴为文件标签</span>
+          </div>
+        </div>
+      )}
+
+      {/* Left Sidebar */}
+      <aside className="sidebar">
+        <div className="sidebar-brand">
+          <div className="brand-title">Agent Chatroom</div>
+          <span className={`sse-dot ${sseConnected ? "on" : "off"}`} title={sseConnected ? "实时连接正常" : "重连中"} />
+        </div>
+
+        <div className="sidebar-section">
+          <div className="section-head">
+            <span>聊天室</span>
+            <button type="button" className="btn-ghost-xs" onClick={() => setNewRoomOpen((v) => !v)}>
+              + 新建
+            </button>
+          </div>
+          {newRoomOpen && (
+            <form className="new-room-form" onSubmit={handleCreateRoom}>
+              <input
+                type="text"
+                placeholder="房间名 (如 VisionExp)"
+                value={newRoomSlug}
+                onChange={(e) => setNewRoomSlug(e.target.value)}
+                className="input-sm"
+                required
+              />
+              <input
+                type="text"
+                placeholder="简介（可选）"
+                value={newRoomDesc}
+                onChange={(e) => setNewRoomDesc(e.target.value)}
+                className="input-sm"
+              />
+              <div className="row-gap">
+                <button type="submit" className="btn-primary-xs">
+                  创建
+                </button>
+                <button type="button" className="btn-ghost-xs" onClick={() => setNewRoomOpen(false)}>
+                  取消
+                </button>
+              </div>
+            </form>
+          )}
+          <nav className="room-list">
+            {rooms.map((r) => (
+              <button
+                key={r.slug}
+                type="button"
+                className={`room-item ${r.slug === activeSlug ? "active" : ""}`}
+                onClick={() => setActiveSlug(r.slug)}
+              >
+                <span className="room-hash">#</span>
+                <span className="room-name">{r.slug}</span>
+                {!!r.open_alerts && <span className="room-alert-badge">{r.open_alerts}</span>}
+              </button>
+            ))}
+          </nav>
+        </div>
+
+        <div className="sidebar-section sidebar-members">
+          <div className="section-head">
+            <span>成员状态 ({members.length})</span>
+          </div>
+          {members.length === 0 ? (
+            <div className="muted-xs">暂无 Agent 入群</div>
+          ) : (
+            <div className="member-list">
+              {members.map((m) => (
+                <div key={m.conv_id} className="member-row" title={`conv_id: ${m.conv_id}\nhost: ${m.host_id}`}>
+                  <div className="member-top">
+                    <span className={`status-dot st-${m.status}`} />
+                    <span
+                      className="member-handle"
+                      style={{ color: handleColor(m.handle) }}
+                    >
+                      @{m.handle}
+                    </span>
+                    <span className="platform-tag">{m.platform === "antigravity" ? "agy" : m.platform}</span>
+                    {m.host_id && m.host_id !== "local" && (
+                      <span className="host-tag">{m.host_id}</span>
+                    )}
+                  </div>
+                  <div className="member-sub">
+                    <span>
+                      {m.status}
+                      {m.status_stale ? " (超时)" : ""}
+                    </span>
+                    <span>已读 #{m.last_read_seq}</span>
+                    {m.watch_online && <span className="watch-on">⚡在线</span>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {watchers.codex && (
+            <div className="watcher-foot">
+              Codex 守望:{" "}
+              <span className={watchers.codex.online ? "w-on" : "w-off"}>
+                {watchers.codex.online ? "在线" : "未连接"}
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className="security-btn"
+            onClick={() => setAuthModalOpen(true)}
+          >
+            <span>
+              {authStatus?.credentials.length
+                ? "Touch ID 已启用"
+                : authStatus?.password_configured
+                  ? "密码已启用 · 绑定指纹"
+                  : "初始化 Human 密码"}
+            </span>
+            <span className="zero-cookie-pill">零 Cookie</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Column */}
+      <main className="main-col">
+        {/* @Human Human Alerts Strip */}
+        {alerts.length > 0 && (
+          <div className="alerts-strip">
+            {alerts.map((a) => (
+              <div key={a.id} className="alert-banner">
+                <button type="button" className="alert-jump" onClick={() => jumpToAlert(a)}>
+                  <strong>@Human 待确认</strong> · #{a.room} #{a.message_seq} (@{a.sender_handle}):{" "}
+                  <span>{a.preview}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost-xs"
+                  onClick={() => api.dismissAlert(a.id)}
+                >
+                  已处理
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* First-time password setup nudge */}
+        {authStatus && !authStatus.password_configured && (
+          <div className="setup-nudge">
+            <span>首次使用请先设置 Human 密码并绑定 Safari Touch ID（全程零 Cookie）。</span>
+            <button type="button" className="btn-primary-xs" onClick={() => setAuthModalOpen(true)}>
+              立即设置
+            </button>
+          </div>
+        )}
+
+        {/* Room Header */}
+        <header className="room-header">
+          {renameRoomOpen ? (
+            <form className="rename-room-form" onSubmit={handleRenameRoomSubmit}>
+              <input
+                type="text"
+                value={renameSlug}
+                onChange={(e) => setRenameSlug(e.target.value)}
+                placeholder="新房间名"
+                className="input-sm"
+                required
+              />
+              <input
+                type="text"
+                value={renameDesc}
+                onChange={(e) => setRenameDesc(e.target.value)}
+                placeholder="房间简介"
+                className="input-sm rename-desc-in"
+              />
+              <button type="submit" className="btn-primary-xs">
+                保存
+              </button>
+              <button
+                type="button"
+                className="btn-ghost-xs"
+                onClick={() => setRenameRoomOpen(false)}
+              >
+                取消
+              </button>
+            </form>
+          ) : (
+            <div>
+              <h1>#{roomDetail?.slug || activeSlug}</h1>
+              {roomDetail?.description && <span className="room-desc">{roomDetail.description}</span>}
+            </div>
+          )}
+          <div className="room-header-actions">
+            {!renameRoomOpen && roomDetail && (
+              <button
+                type="button"
+                className="btn-ghost-xs"
+                onClick={() => {
+                  setRenameSlug(roomDetail.slug);
+                  setRenameDesc(roomDetail.description || "");
+                  setRenameRoomOpen(true);
+                }}
+              >
+                重命名
+              </button>
+            )}
+            {roomDetail && (
+              <button
+                type="button"
+                className="btn-ghost-xs"
+                onClick={copyCollabDir}
+                title={roomDetail.collab_dir}
+              >
+                {copiedDir ? "✓ 已复制协作目录" : "复制协作目录"}
+              </button>
+            )}
+            {"Notification" in window && Notification.permission === "default" && (
+              <button
+                type="button"
+                className="btn-ghost-xs"
+                onClick={() => void Notification.requestPermission()}
+              >
+                开启浏览器通知
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* General Pinned Board */}
+        <BoardBar
+          board={board}
+          onSave={async (key, label, value, icon) => {
+            const updated = await api.setBoardItem(activeSlug, key, { label, value, icon });
+            setBoard(updated);
+          }}
+          onDelete={async (key) => {
+            const updated = await api.deleteBoardItem(activeSlug, key);
+            setBoard(updated);
+          }}
+        />
+
+        {/* Messages Stream */}
+        <section className="messages-pane">
+          {messages.length === 0 ? (
+            <div className="empty-stream">
+              <div className="empty-title">#{activeSlug} 还没有消息</div>
+              <p>
+                发普通消息不唤醒任何人；带 <code>@Handle</code> 或 <code>@all</code> 才触发对应 Agent 唤醒与已读确认。
+              </p>
+            </div>
+          ) : (
+            messages.map((m) => (
+              <MessageItem key={m.seq} msg={m} highlighted={highlightSeq === m.seq} />
+            ))
+          )}
+          <div ref={messagesEndRef} />
+        </section>
+
+        {/* Composer */}
+        <footer className="composer-wrap">
+          {(stagedMedia.length > 0 || stagedFiles.length > 0) && (
+            <div className="staged-strip">
+              {stagedMedia.map((m, i) => (
+                <div key={`${m.path}-${i}`} className="staged-media-chip">
+                  {m.media_type === "image" ? (
+                    <img src={api.fileRawUrl(m.path)} alt={m.name} />
+                  ) : (
+                    <span className="staged-vid-badge">VID</span>
+                  )}
+                  <span className="staged-name">{m.name}</span>
+                  <button
+                    type="button"
+                    className="staged-rm"
+                    onClick={() => setStagedMedia((prev) => prev.filter((_, idx) => idx !== i))}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+              {stagedFiles.map((f, i) => (
+                <div key={`${f.path}-${i}`} className="staged-file-chip" title={f.path}>
+                  <span>📄 {f.name}</span>
+                  <button
+                    type="button"
+                    className="staged-rm"
+                    onClick={() => setStagedFiles((prev) => prev.filter((_, idx) => idx !== i))}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {willAutoSplit && (
+            <div className="split-hint">
+              将自动拆分为 1 条纯媒体消息 + 1 条纯文字消息（仅需验证一次）
+            </div>
+          )}
+          {sendError && <div className="send-error">{sendError}</div>}
+
+          <div className="composer-box">
+            {mentionCandidates.length > 0 && (
+              <div className="mention-menu">
+                {mentionCandidates.map((c, idx) => (
+                  <button
+                    key={c.handle}
+                    type="button"
+                    className={`mention-opt ${idx === mentionIdx ? "active" : ""}`}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      insertMention(c.handle);
+                    }}
+                  >
+                    <strong>@{c.handle}</strong>
+                    <span>{c.subtitle}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <textarea
+              ref={textareaRef}
+              className="composer-input"
+              rows={3}
+              placeholder={`在 #${activeSlug} 发言…（Enter 发送 · Shift+Enter 换行并自动续写 1. / - 列表 · 拖拽或粘贴文件）`}
+              value={text}
+              onChange={(e) => {
+                setText(e.target.value);
+                updateMentionState(e.target.value, e.target.selectionStart);
+              }}
+              onPaste={handlePaste}
+              onKeyDown={(e) => {
+                // Never intercept Enter during Chinese/Japanese IME composition
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+
+                if (mentionCandidates.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setMentionIdx((i) => (i + 1) % mentionCandidates.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setMentionIdx((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length);
+                    return;
+                  }
+                  if (e.key === "Enter" || e.key === "Tab") {
+                    e.preventDefault();
+                    insertMention(mentionCandidates[mentionIdx].handle);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    setMentionQuery(null);
+                    return;
+                  }
+                }
+
+                if (e.key === "Tab" && textareaRef.current) {
+                  if (handleListIndent(textareaRef.current, e.shiftKey)) {
+                    e.preventDefault();
+                    return;
+                  }
+                }
+
+                if (e.key === "Enter") {
+                  if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+                    if (textareaRef.current && handleSmartNewline(textareaRef.current)) {
+                      e.preventDefault();
+                    }
+                    return;
+                  }
+                  if (!e.altKey) {
+                    e.preventDefault();
+                    handlePrimarySend();
+                  }
+                }
+              }}
+            />
+
+            <div className="composer-toolbar">
+              <div className="composer-left">
+                <label className="btn-ghost-xs upload-label">
+                  {uploading ? "上传中…" : "+ 附件 / 媒体"}
+                  <input
+                    type="file"
+                    multiple
+                    hidden
+                    onChange={(e) => {
+                      if (e.target.files?.length) {
+                        void handleFilesAdded(e.target.files);
+                        e.target.value = "";
+                      }
+                    }}
+                  />
+                </label>
+                <span
+                  className={`char-counter ${
+                    overHardLimit ? "over" : text.length > SOFT_LIMIT ? "soft" : ""
+                  }`}
+                >
+                  {text.length} / {HARD_LIMIT}
+                  {text.length > SOFT_LIMIT && !overHardLimit ? "（长内容建议写进 .md/.html 贴链接）" : ""}
+                </span>
+              </div>
+
+              <div className="composer-right">
+                {canUseTouchId && (
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    disabled={!hasContent || overHardLimit || sending}
+                    onClick={() => openPasswordFallback(null)}
+                  >
+                    密码发送
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={canUseTouchId ? "btn-touchid" : "btn-primary"}
+                  disabled={!hasContent || overHardLimit || sending}
+                  onClick={handlePrimarySend}
+                >
+                  {sending
+                    ? "发送中…"
+                    : canUseTouchId
+                      ? "Touch ID 发送"
+                      : "验证并发送"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </footer>
+      </main>
+
+      {/* Per-message Password Fallback Modal (Zero Cookie) */}
+      {pwPromptOpen && (
+        <div className="modal-backdrop" onClick={() => setPwPromptOpen(false)}>
+          <form
+            className="modal-panel modal-sm"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handlePasswordSendSubmit}
+          >
+            <div className="modal-header">
+              <h2>验证 Human 密码发送</h2>
+              <button type="button" className="btn-ghost-xs" onClick={() => setPwPromptOpen(false)}>
+                取消
+              </button>
+            </div>
+            <p className="muted-sm">
+              {pwPromptNote || "本次验证仅用于发送当前消息，不保存任何 Cookie。"}
+            </p>
+            <input
+              type="text"
+              name="username"
+              autoComplete="username"
+              value="Human"
+              readOnly
+              hidden
+            />
+            <input
+              type="password"
+              name="password"
+              autoComplete="current-password"
+              placeholder="输入 Human 密码（支持钥匙串指纹填充）"
+              value={sendPassword}
+              onChange={(e) => setSendPassword(e.target.value)}
+              className="input-md"
+              autoFocus
+              required
+            />
+            <div className="row-gap end">
+              <button type="submit" className="btn-primary" disabled={sending || !sendPassword}>
+                {sending ? "验证中…" : "确认发送"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <AuthModal
+        open={authModalOpen}
+        authStatus={authStatus}
+        onClose={() => setAuthModalOpen(false)}
+        onUpdated={loadAuth}
+      />
+    </div>
+  );
+};

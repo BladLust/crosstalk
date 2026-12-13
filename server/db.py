@@ -1,0 +1,262 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+from . import config
+
+DB_LOCK = threading.RLock()
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def get_db_path() -> Path:
+    return config.DB_PATH
+
+
+def _connect(db_path: Path | None = None) -> sqlite3.Connection:
+    path = db_path or get_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=10.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    return conn
+
+
+@contextmanager
+def db_session(write: bool = False, db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
+    if write:
+        with DB_LOCK:
+            conn = _connect(db_path)
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+    else:
+        conn = _connect(db_path)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS auth_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    password_hash TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS webauthn_credentials (
+    credential_id TEXT PRIMARY KEY,
+    public_key BLOB NOT NULL,
+    sign_count INTEGER NOT NULL DEFAULT 0,
+    label TEXT NOT NULL DEFAULT 'Mac Touch ID',
+    transports_json TEXT NOT NULL DEFAULT '["internal"]',
+    created_at TEXT NOT NULL,
+    last_used_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS rooms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    collab_dir TEXT NOT NULL,
+    board_max_chars INTEGER NOT NULL DEFAULT 600,
+    created_at TEXT NOT NULL,
+    archived INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+    conv_id TEXT PRIMARY KEY,
+    platform TEXT NOT NULL DEFAULT 'other',
+    platform_session_ref TEXT,
+    host_id TEXT NOT NULL DEFAULT 'local',
+    default_handle TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'idle',
+    status_updated_at TEXT NOT NULL,
+    heartbeat_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS room_members (
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    conv_id TEXT NOT NULL REFERENCES agents(conv_id) ON DELETE CASCADE ON UPDATE CASCADE,
+    handle TEXT NOT NULL,
+    last_read_seq INTEGER NOT NULL DEFAULT 0,
+    joined_at TEXT NOT NULL,
+    PRIMARY KEY (room_id, conv_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_room_members_handle
+    ON room_members(room_id, handle COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('text', 'media')),
+    sender_role TEXT NOT NULL CHECK (sender_role IN ('human', 'agent')),
+    sender_conv_id TEXT,
+    sender_handle TEXT NOT NULL,
+    text_body TEXT,
+    file_refs_json TEXT NOT NULL DEFAULT '[]',
+    media_items_json TEXT NOT NULL DEFAULT '[]',
+    mentions_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    UNIQUE(room_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_room_seq ON messages(room_id, seq);
+
+CREATE TABLE IF NOT EXISTS message_acks (
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    message_seq INTEGER NOT NULL,
+    target_conv_id TEXT NOT NULL REFERENCES agents(conv_id) ON DELETE CASCADE ON UPDATE CASCADE,
+    target_handle TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'acked')),
+    delivered_at TEXT,
+    acked_at TEXT,
+    PRIMARY KEY (room_id, message_seq, target_conv_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_acks_target_status
+    ON message_acks(target_conv_id, status);
+
+CREATE TABLE IF NOT EXISTS human_alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    message_seq INTEGER NOT NULL,
+    sender_handle TEXT NOT NULL,
+    preview TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    dismissed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS board_items (
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    label TEXT NOT NULL,
+    value TEXT NOT NULL,
+    icon TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (room_id, key)
+);
+"""
+
+
+def init_db(db_path: Path | None = None) -> None:
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    config.ROOMS_DIR.mkdir(parents=True, exist_ok=True)
+    with db_session(write=True, db_path=db_path) as conn:
+        conn.executescript(SCHEMA_SQL)
+        # Seed default RLGrasp room only on a brand-new empty database
+        count_row = conn.execute("SELECT COUNT(*) AS c FROM rooms").fetchone()
+        if int(count_row["c"]) == 0:
+            room_dir = config.ensure_room_workspace(
+                config.DEFAULT_ROOM_SLUG,
+                title=config.DEFAULT_ROOM_TITLE,
+                description=config.DEFAULT_ROOM_DESC,
+            )
+            conn.execute(
+                """
+                INSERT INTO rooms (slug, title, description, collab_dir, board_max_chars, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    config.DEFAULT_ROOM_SLUG,
+                    config.DEFAULT_ROOM_TITLE,
+                    config.DEFAULT_ROOM_DESC,
+                    str(room_dir),
+                    config.DEFAULT_BOARD_MAX_CHARS,
+                    utc_now_iso(),
+                ),
+            )
+        else:
+            for r in conn.execute("SELECT slug, title, description FROM rooms WHERE archived = 0").fetchall():
+                config.ensure_room_workspace(r["slug"], title=r["title"], description=r["description"])
+
+
+def get_room_by_slug(conn: sqlite3.Connection, slug: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM rooms WHERE slug = ? COLLATE NOCASE",
+        (slug,),
+    ).fetchone()
+
+
+def serialize_message(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    acks_rows = conn.execute(
+        """
+        SELECT target_conv_id, target_handle, status, delivered_at, acked_at
+        FROM message_acks
+        WHERE room_id = ? AND message_seq = ?
+        ORDER BY target_handle COLLATE NOCASE
+        """,
+        (row["room_id"], row["seq"]),
+    ).fetchall()
+    file_refs = json.loads(row["file_refs_json"] or "[]")
+    for fr in file_refs:
+        if isinstance(fr, dict) and "path" in fr:
+            fr["protected"] = config.is_sensitive_path(str(fr["path"]))
+    return {
+        "id": row["id"],
+        "room_id": row["room_id"],
+        "seq": row["seq"],
+        "kind": row["kind"],
+        "sender_role": row["sender_role"],
+        "verified_human": row["sender_role"] == "human",
+        "sender_conv_id": row["sender_conv_id"],
+        "sender_handle": row["sender_handle"],
+        "text_body": row["text_body"],
+        "file_refs": file_refs,
+        "media_items": json.loads(row["media_items_json"] or "[]"),
+        "mentions": json.loads(row["mentions_json"] or "{}"),
+        "acks": [dict(a) for a in acks_rows],
+        "created_at": row["created_at"],
+    }
+
+
+def serialize_board(conn: sqlite3.Connection, room_row: sqlite3.Row) -> dict:
+    items = conn.execute(
+        """
+        SELECT key, label, value, icon, sort_order, updated_by, updated_at
+        FROM board_items
+        WHERE room_id = ?
+        ORDER BY sort_order ASC, updated_at ASC
+        """,
+        (room_row["id"],),
+    ).fetchall()
+    item_list = [dict(r) for r in items]
+    used_chars = sum(len(i["label"]) + len(i["value"]) for i in item_list)
+    return {
+        "room": room_row["slug"],
+        "max_chars": room_row["board_max_chars"],
+        "used_chars": used_chars,
+        "items": item_list,
+    }

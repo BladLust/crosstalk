@@ -1,0 +1,394 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from server import config, db
+from server.app import create_app
+
+
+@pytest.fixture()
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "data" / "chatroom.db")
+    monkeypatch.setattr(config, "ROOMS_DIR", tmp_path / "rooms")
+    # Avoid real macOS popup notifications during unit tests
+    from server import macos
+
+    monkeypatch.setattr(macos, "notify_human", lambda *a, **kw: None)
+
+    app = create_app()
+    with TestClient(app) as tc:
+        yield tc
+
+
+def test_default_room_rlgrasp_and_workspace(client: TestClient) -> None:
+    resp = client.get("/api/rooms")
+    assert resp.status_code == 200
+    rooms = resp.json()["rooms"]
+    assert len(rooms) == 1
+    assert rooms[0]["slug"] == "RLGrasp"
+    collab = Path(rooms[0]["collab_dir"])
+    assert (collab / "media").is_dir()
+    assert (collab / "files").is_dir()
+    assert (collab / "RULE.md").is_file()
+
+
+def test_zero_cookie_password_and_mixed_split(client: TestClient, tmp_path: Path) -> None:
+    assert client.get("/api/auth/status").json()["password_configured"] is False
+
+    # Setup initial password
+    r = client.post("/api/auth/setup-password", json={"password": "secret-pass"})
+    assert r.status_code == 200
+    assert not r.cookies
+
+    # Cannot overwrite initial password
+    assert client.post("/api/auth/setup-password", json={"password": "other"}).status_code == 409
+
+    # Reject missing or wrong password
+    assert (
+        client.post(
+            "/api/rooms/RLGrasp/human-send",
+            json={"auth": {"method": "password", "password": "wrong"}, "text_body": "hi"},
+        ).status_code
+        == 401
+    )
+
+    # Create a sample image file to test atomic media + text split
+    img = tmp_path / "plot.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    resp = client.post(
+        "/api/rooms/RLGrasp/human-send",
+        json={
+            "auth": {"method": "password", "password": "secret-pass"},
+            "media_paths": [str(img)],
+            "text_body": "Here is the plot",
+        },
+    )
+    assert resp.status_code == 200
+    assert not resp.cookies
+    data = resp.json()
+    assert data["verified_via"] == "password"
+    assert len(data["messages"]) == 2
+    assert data["messages"][0]["kind"] == "media"
+    assert data["messages"][0]["verified_human"] is True
+    assert data["messages"][0]["text_body"] is None
+    assert data["messages"][0]["media_items"][0]["path"] == str(img.resolve())
+    assert data["messages"][1]["kind"] == "text"
+    assert data["messages"][1]["text_body"] == "Here is the plot"
+    assert data["messages"][1]["seq"] == 2
+
+
+def test_agent_impersonation_blocked(client: TestClient) -> None:
+    assert (
+        client.post(
+            "/api/rooms/RLGrasp/join",
+            json={"conv_id": "conv-1", "handle": "Human", "platform": "claude"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/rooms/RLGrasp/join",
+            json={"conv_id": "conv-1", "handle": "all", "platform": "claude"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/rooms/RLGrasp/messages",
+            json={"conv_id": "Human", "kind": "text", "text_body": "fake"},
+        ).status_code
+        == 403
+    )
+
+
+def test_mentions_ack_unread_and_non_idle_platform_pending(client: TestClient) -> None:
+    # Join three agents
+    assert (
+        client.post(
+            "/api/rooms/RLGrasp/join",
+            json={
+                "conv_id": "conv-neon",
+                "handle": "Neon",
+                "platform": "antigravity",
+                "from_start": True,
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/rooms/RLGrasp/join",
+            json={
+                "conv_id": "conv-opus",
+                "handle": "Opus",
+                "platform": "claude",
+                "platform_session_ref": "local_opus_1",
+                "from_start": True,
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/rooms/RLGrasp/join",
+            json={
+                "conv_id": "conv-astra",
+                "handle": "Astra",
+                "platform": "codex",
+                "host_id": "remote-host",
+                "from_start": True,
+            },
+        ).status_code
+        == 200
+    )
+
+    # Mark Astra busy to verify platform pending still returns non-idle by default
+    assert (
+        client.post("/api/agents/conv-astra/status", json={"status": "busy"}).status_code == 200
+    )
+
+    # 1. Natural language mention + code block mention + email -> ZERO mentions
+    r1 = client.post(
+        "/api/rooms/RLGrasp/messages",
+        json={
+            "conv_id": "conv-opus",
+            "kind": "text",
+            "text_body": "Neon 帮我看下 `@Astra` 和 test@Neon.com\n```\n@Astra\n```",
+        },
+    )
+    assert r1.status_code == 200
+    assert r1.json()["message"]["acks"] == []
+
+    # 2. Explicit @Astra and @Human
+    r2 = client.post(
+        "/api/rooms/RLGrasp/messages",
+        json={
+            "conv_id": "conv-opus",
+            "kind": "text",
+            "text_body": "@Astra 请检查这个方案，@Human 请在原会话确认是否删除旧 ckpt",
+        },
+    )
+    assert r2.status_code == 200
+    m2 = r2.json()["message"]
+    assert [a["target_handle"] for a in m2["acks"]] == ["Astra"]
+    assert m2["mentions"]["mentions_human"] is True
+
+    # Human alert created
+    alerts = client.get("/api/alerts").json()["alerts"]
+    assert len(alerts) == 1
+    assert alerts[0]["sender_handle"] == "Opus"
+
+    # Codex platform pending returns busy Astra by default!
+    p_all = client.get("/api/wake/platform/codex/pending").json()["items"]
+    assert len(p_all) == 1
+    assert p_all[0]["conv_id"] == "conv-astra"
+    assert p_all[0]["status"] == "busy"
+    assert p_all[0]["host_id"] == "remote-host"
+    assert p_all[0]["trigger_seqs"] == [2]
+
+    # With only_idle=true, busy Astra is filtered out
+    p_idle = client.get("/api/wake/platform/codex/pending?only_idle=true").json()["items"]
+    assert p_idle == []
+
+    # 3. @all by Neon -> wakes Opus & Astra, NOT Neon itself
+    r3 = client.post(
+        "/api/rooms/RLGrasp/messages",
+        json={"conv_id": "conv-neon", "kind": "text", "text_body": "@all 开始同步进展"},
+    )
+    assert r3.status_code == 200
+    assert sorted(a["target_handle"] for a in r3.json()["message"]["acks"]) == ["Astra", "Opus"]
+
+    # Unread is non-destructive and reports pending_mention_seqs
+    u1 = client.get("/api/agents/conv-astra/unread?room=RLGrasp").json()["rooms"][0]
+    assert u1["last_read_seq"] == 0
+    assert u1["unread_count"] == 3
+    assert u1["pending_mention_seqs"] == [2, 3]
+
+    # Exact ack up to #2 leaves #3 pending and sets anchor to #2
+    ack = client.post("/api/rooms/RLGrasp/ack", json={"conv_id": "conv-astra", "up_to": 2}).json()
+    assert ack["last_read_seq"] == 2
+    assert ack["acked_seqs"] == [2]
+
+    u2 = client.get("/api/agents/conv-astra/unread?room=RLGrasp").json()["rooms"][0]
+    assert u2["last_read_seq"] == 2
+    assert u2["anchor_message"]["seq"] == 2
+    assert u2["unread_count"] == 1
+    assert u2["pending_mention_seqs"] == [3]
+
+    # Rebind conv-astra -> conv-astra-v2 preserves cursor and pending ack #3
+    rb = client.post(
+        "/api/agents/rebind",
+        json={"old_conv_id": "conv-astra", "new_conv_id": "conv-astra-v2"},
+    )
+    assert rb.status_code == 200
+    u3 = client.get("/api/agents/conv-astra-v2/unread?room=RLGrasp").json()["rooms"][0]
+    assert u3["last_read_seq"] == 2
+    assert u3["pending_mention_seqs"] == [3]
+
+
+def test_limits_board_and_upload(client: TestClient) -> None:
+    client.post(
+        "/api/rooms/RLGrasp/join",
+        json={"conv_id": "conv-1", "handle": "ChatMod", "platform": "antigravity"},
+    )
+    # 4001 chars rejected
+    r_big = client.post(
+        "/api/rooms/RLGrasp/messages",
+        json={"conv_id": "conv-1", "kind": "text", "text_body": "a" * 4001},
+    )
+    assert r_big.status_code == 400
+
+    # Board char cap enforced
+    assert (
+        client.put(
+            "/api/rooms/RLGrasp/board/gpu",
+            json={"label": "GPU", "value": "0,1,3,4->Neon", "conv_id": "conv-1"},
+        ).status_code
+        == 200
+    )
+    board = client.get("/api/rooms/RLGrasp/board").json()
+    assert board["items"][0]["updated_by"] == "@ChatMod"
+    assert (
+        client.put(
+            "/api/rooms/RLGrasp/board/huge",
+            json={"label": "HUGE", "value": "x" * 700, "conv_id": "conv-1"},
+        ).status_code
+        == 400
+    )
+
+    # Upload routes image -> media/, text -> files/
+    up_img = client.post(
+        "/api/rooms/RLGrasp/upload",
+        files={"file": ("shot.png", b"\x89PNG\r\n\x1a\n", "image/png")},
+    ).json()
+    assert up_img["kind"] == "media"
+    assert up_img["media_type"] == "image"
+    assert "/media/" in up_img["path"]
+
+    up_doc = client.post(
+        "/api/rooms/RLGrasp/upload",
+        files={"file": ("notes.md", b"# hi\n", "text/markdown")},
+    ).json()
+    assert up_doc["kind"] == "file"
+    assert "/files/" in up_doc["path"]
+
+
+def test_webauthn_rejects_ip_host(client: TestClient) -> None:
+    client.post("/api/auth/setup-password", json={"password": "pw1234"})
+    r = client.post(
+        "/api/auth/webauthn/register-options",
+        json={"password": "pw1234", "label": "Mac"},
+        headers={"origin": "http://127.0.0.1:42917", "host": "127.0.0.1:42917"},
+    )
+    assert r.status_code == 400
+    assert "localhost" in r.json()["detail"]
+
+    r_ok = client.post(
+        "/api/auth/webauthn/register-options",
+        json={"password": "pw1234", "label": "Mac"},
+        headers={"origin": "http://localhost:42917", "host": "localhost:42917"},
+    )
+    assert r_ok.status_code == 200
+    opts = r_ok.json()["options"]
+    assert opts["rp"]["id"] == "localhost"
+    assert opts["authenticatorSelection"]["authenticatorAttachment"] == "platform"
+    assert opts["authenticatorSelection"]["userVerification"] == "required"
+
+
+def test_cjk_path_extraction_and_file_security(client: TestClient, tmp_path: Path) -> None:
+    from server import mentions
+
+    refs = mentions.extract_file_refs(
+        "装进 ~/.claude/settings.json（Human 同意），读到 ~/.ssh、~/.claude 和 /tmp/a.md【测试】"
+    )
+    extracted = [r["path"] for r in refs]
+    assert any(p.endswith("/.claude/settings.json") for p in extracted)
+    assert not any("（" in p or "、" in p or "【" in p for p in extracted)
+
+    # DNS rebinding Host guard
+    r_bad_host = client.get("/api/rooms", headers={"host": "evil.example:42917"})
+    assert r_bad_host.status_code == 403
+
+    # Unreferenced external file blocked (403)
+    secret = tmp_path / "outside.txt"
+    secret.write_text("top secret", encoding="utf-8")
+    assert client.get(f"/api/files/raw?path={secret}").status_code == 403
+
+    # Sensitive directory (/etc/hosts) blocked (403) with UTF-8 JSON for API and readable UTF-8 HTML for browser tabs
+    if Path("/etc/hosts").exists():
+        r_api = client.get("/api/files/raw?path=/etc/hosts")
+        assert r_api.status_code == 403
+        assert "charset=utf-8" in r_api.headers.get("content-type", "").lower()
+        r_html = client.get("/api/files/raw?path=/etc/hosts", headers={"Accept": "text/html"})
+        assert r_html.status_code == 403
+        assert "text/html" in r_html.headers.get("content-type", "").lower()
+        assert "已拦截" in r_html.text
+
+    # File inside rooms/ allowed with nosniff and without CSP sandbox (so interactive HTML scripts run)
+    room_doc = config.ROOMS_DIR / "RLGrasp" / "report.html"
+    room_doc.write_text("<h1>ok</h1><script>console.log(1)</script>", encoding="utf-8")
+    r_room = client.get(f"/api/files/raw?path={room_doc}")
+    assert r_room.status_code == 200
+    assert r_room.headers.get("x-content-type-options") == "nosniff"
+    assert "content-security-policy" not in r_room.headers
+
+    # Explicitly attached non-sensitive external file allowed after being sent in a message
+    client.post(
+        "/api/rooms/RLGrasp/join",
+        json={"conv_id": "conv-sec", "handle": "SecBot", "platform": "antigravity"},
+    )
+    attached = tmp_path / "attached.md"
+    attached.write_text("# attached\n", encoding="utf-8")
+    client.post(
+        "/api/rooms/RLGrasp/messages",
+        json={"conv_id": "conv-sec", "kind": "text", "text_body": "see doc", "file_refs": [str(attached)]},
+    )
+    r_att = client.get(f"/api/files/raw?path={attached}")
+    assert r_att.status_code == 200
+    assert r_att.headers.get("x-content-type-options") == "nosniff"
+
+
+def test_room_rename_and_recreate(client: TestClient) -> None:
+    client.post(
+        "/api/rooms/RLGrasp/join",
+        json={"conv_id": "conv-m", "handle": "Mod", "platform": "antigravity", "from_start": True},
+    )
+    room_file = config.ROOMS_DIR / "RLGrasp" / "notes.md"
+    room_file.write_text("# dev notes\n", encoding="utf-8")
+    client.post(
+        "/api/rooms/RLGrasp/messages",
+        json={"conv_id": "conv-m", "kind": "text", "text_body": "hello", "file_refs": [str(room_file)]},
+    )
+
+    # Rename RLGrasp -> WebsiteDev
+    r = client.patch(
+        "/api/rooms/RLGrasp",
+        json={"new_slug": "WebsiteDev", "title": "WebsiteDev", "description": "Website maintenance"},
+    )
+    assert r.status_code == 200
+    assert r.json()["old_slug"] == "RLGrasp"
+    assert r.json()["room"]["slug"] == "WebsiteDev"
+    assert (config.ROOMS_DIR / "WebsiteDev" / "notes.md").is_file()
+    assert not (config.ROOMS_DIR / "RLGrasp").exists()
+
+    # Message history, membership, and rewritten file path all preserved
+    msgs = client.get("/api/rooms/WebsiteDev/messages").json()["messages"]
+    assert len(msgs) == 1
+    assert msgs[0]["file_refs"][0]["path"].endswith("/rooms/WebsiteDev/notes.md")
+    assert client.get(f"/api/files/raw?path={msgs[0]['file_refs'][0]['path']}").status_code == 200
+
+    # Now RLGrasp can be recreated as a brand-new empty room!
+    r_new = client.post("/api/rooms", json={"slug": "RLGrasp", "title": "RLGrasp", "description": "Training"})
+    assert r_new.status_code == 200
+    assert client.get("/api/rooms/RLGrasp/messages").json()["messages"] == []
+    assert client.get("/api/rooms/RLGrasp/members").json()["members"] == []
+
+

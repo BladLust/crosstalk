@@ -1,0 +1,160 @@
+import type {
+  AuthStatus,
+  BoardState,
+  ChatMessage,
+  HumanAlert,
+  RoomMember,
+  RoomSummary,
+  UploadedItem,
+  WatcherStatus,
+} from "./types";
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...(init?.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data?.detail) msg = String(data.detail);
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  authStatus: () => req<AuthStatus>("/api/auth/status"),
+  setupPassword: (password: string) =>
+    req<{ ok: boolean }>("/api/auth/setup-password", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  changePassword: (current_password: string, new_password: string) =>
+    req<{ ok: boolean }>("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ current_password, new_password }),
+    }),
+  webauthnRegisterOptions: (password: string, label: string) =>
+    req<{ challenge_id: string; options: Record<string, unknown>; expires_in: number }>(
+      "/api/auth/webauthn/register-options",
+      {
+        method: "POST",
+        body: JSON.stringify({ password, label }),
+      }
+    ),
+  webauthnRegisterVerify: (challenge_id: string, credential: Record<string, unknown>) =>
+    req<{ ok: boolean; credential: { credential_id: string; label: string } }>(
+      "/api/auth/webauthn/register-verify",
+      {
+        method: "POST",
+        body: JSON.stringify({ challenge_id, credential }),
+      }
+    ),
+  webauthnDeleteCredential: (credentialId: string, password: string) =>
+    req<{ ok: boolean }>(`/api/auth/webauthn/credentials/${encodeURIComponent(credentialId)}`, {
+      method: "DELETE",
+      body: JSON.stringify({ password }),
+    }),
+  webauthnChallenge: () =>
+    req<{
+      available: boolean;
+      challenge: { challenge_id: string; options: Record<string, unknown>; expires_in: number } | null;
+    }>("/api/auth/webauthn/challenge", { method: "POST" }),
+
+  listRooms: () => req<{ rooms: RoomSummary[] }>("/api/rooms"),
+  createRoom: (slug: string, title?: string, description?: string) =>
+    req<{ room: RoomSummary }>("/api/rooms", {
+      method: "POST",
+      body: JSON.stringify({ slug, title: title || slug, description: description || "" }),
+    }),
+  renameRoom: (slug: string, new_slug: string, title?: string, description?: string) =>
+    req<{ ok: boolean; old_slug: string; room: RoomSummary }>(
+      `/api/rooms/${encodeURIComponent(slug)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          new_slug,
+          ...(title !== undefined ? { title } : {}),
+          ...(description !== undefined ? { description } : {}),
+        }),
+      }
+    ),
+  getRoom: (slug: string) =>
+    req<{
+      room: RoomSummary;
+      members: RoomMember[];
+      board: BoardState;
+      watchers: Record<string, WatcherStatus>;
+    }>(`/api/rooms/${encodeURIComponent(slug)}`),
+
+  listMessages: (slug: string, since = 0, limit = 200) =>
+    req<{ room: string; messages: ChatMessage[] }>(
+      `/api/rooms/${encodeURIComponent(slug)}/messages?since=${since}&limit=${limit}`
+    ),
+
+  humanSend: (
+    slug: string,
+    payload: {
+      auth: Record<string, unknown>;
+      text_body?: string | null;
+      file_refs?: string[];
+      media_paths?: string[];
+    }
+  ) =>
+    req<{
+      ok: boolean;
+      verified_via: string;
+      messages: ChatMessage[];
+      next_challenge: { challenge_id: string; options: Record<string, unknown>; expires_in: number } | null;
+    }>(`/api/rooms/${encodeURIComponent(slug)}/human-send`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  uploadFile: async (slug: string, file: File): Promise<UploadedItem> => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return req<UploadedItem>(`/api/rooms/${encodeURIComponent(slug)}/upload`, {
+      method: "POST",
+      body: fd,
+    });
+  },
+
+  fileOpenWith: (path: string) =>
+    req<{ ok: boolean }>("/api/files/open-with", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  fileReveal: (path: string) =>
+    req<{ ok: boolean }>("/api/files/reveal", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  fileRawUrl: (path: string) => `/api/files/raw?path=${encodeURIComponent(path)}`,
+
+  setBoardItem: (
+    slug: string,
+    key: string,
+    payload: { label: string; value: string; icon?: string | null; sort_order?: number }
+  ) =>
+    req<BoardState>(`/api/rooms/${encodeURIComponent(slug)}/board/${encodeURIComponent(key)}`, {
+      method: "PUT",
+      body: JSON.stringify({ ...payload, updated_by: "Human" }),
+    }),
+  deleteBoardItem: (slug: string, key: string) =>
+    req<BoardState>(`/api/rooms/${encodeURIComponent(slug)}/board/${encodeURIComponent(key)}`, {
+      method: "DELETE",
+    }),
+
+  listAlerts: () => req<{ alerts: HumanAlert[] }>("/api/alerts"),
+  dismissAlert: (id: number) =>
+    req<{ ok: boolean }>(`/api/alerts/${id}/dismiss`, { method: "POST" }),
+};

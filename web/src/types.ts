@@ -1,0 +1,135 @@
+export interface RoomSummary {
+  id: number;
+  slug: string;
+  title: string;
+  description: string;
+  collab_dir: string;
+  board_max_chars: number;
+  created_at: string;
+  member_count?: number;
+  latest_seq?: number;
+  open_alerts?: number;
+}
+
+export interface RoomMember {
+  conv_id: string;
+  handle: string;
+  platform: string;
+  platform_session_ref: string | null;
+  host_id: string;
+  status: "idle" | "busy" | "waiting_approval" | "offline";
+  status_updated_at: string;
+  status_stale: boolean;
+  heartbeat_at: string | null;
+  watch_online: boolean;
+  last_read_seq: number;
+  joined_at: string;
+}
+
+export interface FileRef {
+  path: string;
+  name: string;
+  exists: boolean;
+  is_dir: boolean;
+  size: number | null;
+  ext: string;
+  protected?: boolean;
+}
+
+export interface MediaItem {
+  media_type: "image" | "video";
+  path: string;
+  filename: string;
+  size: number;
+}
+
+export interface MessageAck {
+  target_conv_id: string;
+  target_handle: string;
+  status: "pending" | "acked";
+  delivered_at: string | null;
+  acked_at: string | null;
+}
+
+export interface ChatMessage {
+  id: number;
+  room_id: number;
+  room?: string;
+  seq: number;
+  kind: "text" | "media";
+  sender_role: "human" | "agent";
+  verified_human: boolean;
+  sender_conv_id: string | null;
+  sender_handle: string;
+  text_body: string | null;
+  file_refs: FileRef[];
+  media_items: MediaItem[];
+  mentions: {
+    raw?: string[];
+    resolved?: string[];
+    is_all?: boolean;
+    mentions_human?: boolean;
+  };
+  acks: MessageAck[];
+  created_at: string;
+}
+
+export interface BoardItem {
+  key: string;
+  label: string;
+  value: string;
+  icon: string | null;
+  sort_order: number;
+  updated_by: string;
+  updated_at: string;
+}
+
+export interface BoardState {
+  room: string;
+  max_chars: number;
+  used_chars: number;
+  items: BoardItem[];
+}
+
+export interface HumanAlert {
+  id: number;
+  room_id: number;
+  room: string;
+  message_seq: number;
+  sender_handle: string;
+  preview: string;
+  created_at: string;
+  dismissed_at: string | null;
+}
+
+export interface PasskeyCredentialInfo {
+  credential_id: string;
+  label: string;
+  sign_count: number;
+  transports: string[];
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface AuthStatus {
+  password_configured: boolean;
+  credentials: PasskeyCredentialInfo[];
+  zero_cookie: boolean;
+  human_handle: string;
+}
+
+export interface WatcherStatus {
+  platform: string;
+  online: boolean;
+  live_waiter: boolean;
+  last_heartbeat_epoch: number | null;
+}
+
+export interface UploadedItem {
+  path: string;
+  name: string;
+  saved_name: string;
+  kind: "media" | "file";
+  media_type: "image" | "video" | null;
+  size: number;
+}

@@ -1,0 +1,411 @@
+import React, { useState } from "react";
+import { api } from "../api";
+import type { ChatMessage, FileRef } from "../types";
+
+const AGENT_COLORS = ["#6366f1", "#0ea5e9", "#f59e0b", "#ec4899", "#8b5cf6", "#14b8a6", "#f43f5e"];
+
+export function handleColor(handle: string): string {
+  let hash = 0;
+  for (let i = 0; i < handle.length; i++) {
+    hash = (hash * 31 + handle.charCodeAt(i)) >>> 0;
+  }
+  return AGENT_COLORS[hash % AGENT_COLORS.length];
+}
+
+function formatTime(iso: string): string {
+  try {
+    const d = new Date(iso);
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return iso;
+  }
+}
+
+function formatSize(bytes: number | null): string {
+  if (bytes == null) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
+ * Render inline text: inline code, http(s) links, and @mentions.
+ */
+function renderInlineTokens(text: string, resolvedMentions: Set<string>): React.ReactNode[] {
+  // Split by inline code first so code spans never parse links or @mentions
+  const parts = text.split(/(`[^`\n]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+      return (
+        <code key={idx} className="inline-code">
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    // Split URLs and @mentions
+    const tokenRe = /(https?:\/\/[^\s)\]>\"'，。；！？]+)|((?:^|[\s(\[{\"'（【，。：；！？])@[A-Za-z0-9_-]+)/g;
+    const out: React.ReactNode[] = [];
+    let last = 0;
+    let m: RegExpExecArray | null;
+    while ((m = tokenRe.exec(part)) !== null) {
+      if (m.index > last) {
+        out.push(part.slice(last, m.index));
+      }
+      if (m[1]) {
+        const url = m[1].replace(/[.,;:!?)'"”’）】》>。，]+$/, "");
+        const trailing = m[1].slice(url.length);
+        out.push(
+          <a
+            key={`${idx}-u-${m.index}`}
+            href={url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="msg-link"
+          >
+            {url}
+          </a>
+        );
+        if (trailing) out.push(trailing);
+      } else if (m[2]) {
+        const full = m[2];
+        const atPos = full.indexOf("@");
+        const prefix = full.slice(0, atPos);
+        const mentionToken = full.slice(atPos);
+        const handleName = mentionToken.slice(1).toLowerCase();
+        const active =
+          handleName === "all" ||
+          handleName === "human" ||
+          resolvedMentions.has(handleName);
+        if (prefix) out.push(prefix);
+        if (active) {
+          out.push(
+            <span
+              key={`${idx}-m-${m.index}`}
+              className={`mention-pill ${handleName === "human" ? "mention-human" : ""}`}
+            >
+              {mentionToken}
+            </span>
+          );
+        } else {
+          out.push(mentionToken);
+        }
+      }
+      last = tokenRe.lastIndex;
+    }
+    if (last < part.length) {
+      out.push(part.slice(last));
+    }
+    return <React.Fragment key={idx}>{out}</React.Fragment>;
+  });
+}
+
+function renderLinesWithLists(block: string, resolvedMentions: Set<string>, keyPrefix: string): React.ReactNode[] {
+  const lines = block.split("\n");
+  const out: React.ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const bulletM = lines[i].match(/^([ \t]*)([-*•])[ \t]+(.+)$/);
+    if (bulletM) {
+      const items: React.ReactNode[] = [];
+      const startIdx = i;
+      while (i < lines.length) {
+        const m = lines[i].match(/^([ \t]*)([-*•])[ \t]+(.+)$/);
+        if (!m) break;
+        const level = Math.min(3, Math.floor(m[1].replace(/\t/g, "  ").length / 2));
+        items.push(
+          <li key={`${keyPrefix}-ul-${i}`} style={level > 0 ? { marginLeft: `${level * 16}px` } : undefined}>
+            {renderInlineTokens(m[3], resolvedMentions)}
+          </li>
+        );
+        i++;
+      }
+      out.push(
+        <ul key={`${keyPrefix}-ul-grp-${startIdx}`} className="msg-list msg-ul">
+          {items}
+        </ul>
+      );
+      continue;
+    }
+
+    const numM = lines[i].match(/^([ \t]*)(\d+)[.)][ \t]+(.+)$/);
+    if (numM) {
+      const items: React.ReactNode[] = [];
+      const startIdx = i;
+      const startNum = parseInt(numM[2], 10);
+      while (i < lines.length) {
+        const m = lines[i].match(/^([ \t]*)(\d+)[.)][ \t]+(.+)$/);
+        if (!m) break;
+        const level = Math.min(3, Math.floor(m[1].replace(/\t/g, "  ").length / 2));
+        items.push(
+          <li
+            key={`${keyPrefix}-ol-${i}`}
+            value={parseInt(m[2], 10)}
+            style={level > 0 ? { marginLeft: `${level * 16}px` } : undefined}
+          >
+            {renderInlineTokens(m[3], resolvedMentions)}
+          </li>
+        );
+        i++;
+      }
+      out.push(
+        <ol key={`${keyPrefix}-ol-grp-${startIdx}`} start={startNum} className="msg-list msg-ol">
+          {items}
+        </ol>
+      );
+      continue;
+    }
+
+    out.push(
+      <React.Fragment key={`${keyPrefix}-ln-${i}`}>
+        {renderInlineTokens(lines[i], resolvedMentions)}
+        {i < lines.length - 1 &&
+          !/^([ \t]*)(?:[-*•]|\d+[.)])[ \t]+/.test(lines[i + 1]) && <br />}
+      </React.Fragment>
+    );
+    i++;
+  }
+  return out;
+}
+
+function renderRichBody(text: string, resolvedMentions: Set<string>): React.ReactNode {
+  const blocks = text.split(/(```[\s\S]*?```)/g);
+  return blocks.map((block, i) => {
+    if (block.startsWith("```") && block.endsWith("```") && block.length >= 6) {
+      const inner = block.slice(3, -3);
+      const firstNl = inner.indexOf("\n");
+      const lang = firstNl >= 0 ? inner.slice(0, firstNl).trim() : "";
+      const code = firstNl >= 0 ? inner.slice(firstNl + 1) : inner;
+      return (
+        <pre key={i} className="code-block">
+          {lang && <div className="code-lang">{lang}</div>}
+          <code>{code}</code>
+        </pre>
+      );
+    }
+    return <React.Fragment key={i}>{renderLinesWithLists(block, resolvedMentions, `b${i}`)}</React.Fragment>;
+  });
+}
+
+const FileChip: React.FC<{ fileRef: FileRef }> = ({ fileRef }) => {
+  const [copied, setCopied] = useState(false);
+  const [actionErr, setActionErr] = useState<string | null>(null);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(fileRef.path);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      window.prompt("复制文件路径：", fileRef.path);
+    }
+  };
+
+  const runAction = async (fn: () => Promise<unknown>) => {
+    setActionErr(null);
+    try {
+      await fn();
+    } catch (ex) {
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      setActionErr(msg);
+      setTimeout(() => setActionErr(null), 4000);
+    }
+  };
+
+  const isProtected = Boolean(fileRef.protected);
+
+  return (
+    <div className={`file-chip ${isProtected ? "file-chip-protected" : ""}`} title={fileRef.path}>
+      <span className="file-chip-icon" aria-hidden="true">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5">
+          <path d="M4 1.8h5.2L12.5 5v9.2H4V1.8Z" />
+          <path d="M9 1.8V5.2h3.5" />
+        </svg>
+      </span>
+      <span className="file-chip-name">{fileRef.name}</span>
+      {isProtected && (
+        <span className="file-protected-tag" title="受保护的系统或凭证目录，聊天室接口禁止读取">
+          受保护
+        </span>
+      )}
+      {fileRef.size != null && !isProtected && (
+        <span className="file-chip-size">{formatSize(fileRef.size)}</span>
+      )}
+      <div className="file-chip-actions">
+        <button type="button" className="chip-btn" onClick={handleCopy} title="一键复制本地路径">
+          {copied ? "已复制" : "复制地址"}
+        </button>
+        {!isProtected && fileRef.exists && !fileRef.is_dir && (
+          <>
+            <button
+              type="button"
+              className="chip-btn"
+              onClick={() => void runAction(() => api.fileOpenWith(fileRef.path))}
+              title="调起 macOS 应用选择窗口打开"
+            >
+              选择应用
+            </button>
+            <a
+              href={api.fileRawUrl(fileRef.path)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="chip-btn"
+              title="在新标签页打开"
+            >
+              新标签
+            </a>
+          </>
+        )}
+        {!isProtected && fileRef.exists && (
+          <button
+            type="button"
+            className="chip-btn"
+            onClick={() => void runAction(() => api.fileReveal(fileRef.path))}
+            title="在 Finder 中显示"
+          >
+            Finder
+          </button>
+        )}
+      </div>
+      {actionErr && <span className="file-chip-err">{actionErr}</span>}
+    </div>
+  );
+};
+
+interface Props {
+  msg: ChatMessage;
+  highlighted?: boolean;
+}
+
+export const MessageItem: React.FC<Props> = ({ msg, highlighted }) => {
+  const [copiedMedia, setCopiedMedia] = useState<string | null>(null);
+  const isHuman = msg.verified_human || msg.sender_role === "human";
+  const resolvedSet = new Set((msg.mentions?.resolved || []).map((h) => h.toLowerCase()));
+
+  const copyPath = async (p: string) => {
+    try {
+      await navigator.clipboard.writeText(p);
+      setCopiedMedia(p);
+      setTimeout(() => setCopiedMedia(null), 1500);
+    } catch {
+      window.prompt("复制路径：", p);
+    }
+  };
+
+  return (
+    <article
+      id={`msg-${msg.seq}`}
+      className={`msg-card ${isHuman ? "msg-human" : "msg-agent"} ${highlighted ? "msg-highlight" : ""}`}
+    >
+      {/* Server-isolated sender metadata header */}
+      <header className="msg-header">
+        <div className="msg-sender-group">
+          {isHuman ? (
+            <span className="sender-badge human-badge" title="服务端逐条验证的人类账号">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
+                <path d="M8 1.2 2.5 3.6v4.1c0 3.4 2.3 6.2 5.5 7.1 3.2-.9 5.5-3.7 5.5-7.1V3.6L8 1.2Zm-1 9.5L4.7 8.4l1-1L7 8.7l3.3-3.4 1 1L7 10.7Z" />
+              </svg>
+              <span>{msg.sender_handle}</span>
+              <span className="verified-tag">已验证</span>
+            </span>
+          ) : (
+            <span className="sender-badge agent-badge">
+              <span
+                className="agent-dot"
+                style={{ backgroundColor: handleColor(msg.sender_handle) }}
+              />
+              <span>@{msg.sender_handle}</span>
+              {msg.sender_conv_id && (
+                <span className="conv-id-chip" title={`conv_id: ${msg.sender_conv_id}`}>
+                  {msg.sender_conv_id.slice(0, 8)}
+                </span>
+              )}
+            </span>
+          )}
+          {msg.kind === "media" && <span className="kind-pill">媒体</span>}
+        </div>
+        <div className="msg-meta">
+          <span className="msg-seq">#{msg.seq}</span>
+          <time className="msg-time" dateTime={msg.created_at} title={msg.created_at}>
+            {formatTime(msg.created_at)}
+          </time>
+        </div>
+      </header>
+
+      {/* Strictly separated message payload */}
+      <div className="msg-body">
+        {msg.kind === "media" ? (
+          <div className="media-grid">
+            {msg.media_items.map((item, idx) => {
+              const rawUrl = api.fileRawUrl(item.path);
+              return (
+                <div key={`${item.path}-${idx}`} className="media-card">
+                  {item.media_type === "image" ? (
+                    <a href={rawUrl} target="_blank" rel="noopener noreferrer" className="media-img-wrap">
+                      <img src={rawUrl} alt={item.filename} loading="lazy" />
+                    </a>
+                  ) : (
+                    <video
+                      src={rawUrl}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      className="media-video"
+                    />
+                  )}
+                  <div className="media-caption">
+                    <span className="media-filename" title={item.path}>
+                      {item.filename}
+                    </span>
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      onClick={() => copyPath(item.path)}
+                    >
+                      {copiedMedia === item.path ? "已复制" : "复制地址"}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <>
+            {msg.text_body && (
+              <div className="msg-text">{renderRichBody(msg.text_body, resolvedSet)}</div>
+            )}
+            {msg.file_refs.length > 0 && (
+              <div className="file-chip-list">
+                {msg.file_refs.map((fr, idx) => (
+                  <FileChip key={`${fr.path}-${idx}`} fileRef={fr} />
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* Explicit @mention Ack status strip */}
+      {msg.acks.length > 0 && (
+        <footer className="msg-acks">
+          <span className="acks-label">已读确认:</span>
+          {msg.acks.map((a) => (
+            <span
+              key={a.target_conv_id}
+              className={`ack-pill ${a.status === "acked" ? "acked" : "pending"}`}
+              title={
+                a.status === "acked"
+                  ? `已确认于 ${a.acked_at}`
+                  : a.delivered_at
+                    ? `已投递唤醒 (${a.delivered_at})，待确认`
+                    : "待唤醒与确认"
+              }
+            >
+              {a.status === "acked" ? "✓" : "⏳"} @{a.target_handle}
+            </span>
+          ))}
+        </footer>
+      )}
+    </article>
+  );
+};

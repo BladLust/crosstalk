@@ -1,0 +1,312 @@
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+HOOK_SCRIPT = PROJECT_ROOT / "hooks" / "antigravity" / "chatroom_hook.py"
+CLI_SCRIPT = PROJECT_ROOT / "cli" / "chatroom_cli.py"
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _run_hook(payload: dict, base_url: str) -> dict:
+    env = os.environ.copy()
+    env["CHATROOM_URL"] = base_url
+    proc = subprocess.run(
+        [sys.executable, str(HOOK_SCRIPT)],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=5,
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def _run_cli(args: list[str], base_url: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env["CHATROOM_URL"] = base_url
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        [sys.executable, str(CLI_SCRIPT), *args],
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+    )
+
+
+def test_hook_fail_open_when_server_down() -> None:
+    port = _free_port()
+    out = _run_hook(
+        {"conversationId": "any-id", "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"},
+        f"http://127.0.0.1:{port}",
+    )
+    assert out == {}
+
+
+def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    env = os.environ.copy()
+    env["CHATROOM_DATA_DIR"] = str(tmp_path / "data")
+    env["CHATROOM_DB_PATH"] = str(tmp_path / "data" / "chatroom.db")
+    env["CHATROOM_ROOMS_DIR"] = str(tmp_path / "rooms")
+    env["CHATROOM_PORT"] = str(port)
+
+    srv = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "server.app:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--timeout-graceful-shutdown",
+            "1",
+        ],
+        cwd=str(PROJECT_ROOT),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        # Wait for health
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            r = _run_cli(["rooms"], base_url)
+            if r.returncode == 0 and "RLGrasp" in r.stdout:
+                break
+            time.sleep(0.15)
+        else:
+            pytest.fail("Server failed to become healthy")
+
+        # Join two agents via CLI
+        r = _run_cli(
+            [
+                "join",
+                "--room",
+                "RLGrasp",
+                "--id",
+                "agy-chatmod-1",
+                "--name",
+                "ChatMod",
+                "--platform",
+                "antigravity",
+                "--from-start",
+            ],
+            base_url,
+        )
+        assert r.returncode == 0, r.stderr
+
+        r = _run_cli(
+            [
+                "join",
+                "--room",
+                "RLGrasp",
+                "--id",
+                "codex-astra-1",
+                "--name",
+                "Astra",
+                "--platform",
+                "codex",
+                "--host",
+                "remote-host",
+                "--from-start",
+            ],
+            base_url,
+        )
+        assert r.returncode == 0, r.stderr
+
+        # PreInvocation hook marks ChatMod busy; unregistered session returns {}
+        assert _run_hook({"conversationId": "unregistered-xyz", "hookEventName": "PreInvocation"}, base_url) == {}
+        assert _run_hook({"conversationId": "agy-chatmod-1", "hookEventName": "PreInvocation"}, base_url) == {}
+
+        members_json = json.loads(_run_cli(["members", "--room", "RLGrasp", "--json"], base_url).stdout)
+        chatmod = [m for m in members_json["members"] if m["handle"] == "ChatMod"][0]
+        assert chatmod["status"] == "busy"
+
+        # Astra sends two @ChatMod messages while ChatMod is busy
+        assert (
+            _run_cli(
+                ["send", "--room", "RLGrasp", "--id", "codex-astra-1", "@ChatMod 第一条消息"],
+                base_url,
+            ).returncode
+            == 0
+        )
+        assert (
+            _run_cli(
+                ["send", "--room", "RLGrasp", "--id", "codex-astra-1", "@ChatMod 第二条消息"],
+                base_url,
+            ).returncode
+            == 0
+        )
+
+        # Stop hook with USER_CANCELED must NOT force continue (marks idle and returns {})
+        cancel_out = _run_hook(
+            {
+                "conversationId": "agy-chatmod-1",
+                "hookEventName": "Stop",
+                "terminationReason": "USER_CANCELED",
+                "fullyIdle": False,
+            },
+            base_url,
+        )
+        assert cancel_out == {}
+
+        # Stop hook with NO_TOOL_CALL & fullyIdle=False MUST trigger decision="continue"
+        cont_out = _run_hook(
+            {
+                "conversationId": "agy-chatmod-1",
+                "hookEventName": "Stop",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": False,
+            },
+            base_url,
+        )
+        assert cont_out.get("decision") == "continue"
+        assert "#1" in cont_out["reason"] and "#2" in cont_out["reason"]
+
+        # Unread shows both messages and ack hint
+        unread = _run_cli(["unread", "--id", "agy-chatmod-1", "--room", "RLGrasp"], base_url)
+        assert unread.returncode == 0
+        assert "第一条消息" in unread.stdout
+        assert "第二条消息" in unread.stdout
+        assert "NEEDS_ACK" in unread.stdout
+
+        # Test exact syntax: `chatroom ack --room RLGrasp --up-to 2` with CHATROOM_ID env
+        ack = _run_cli(
+            ["ack", "--room", "RLGrasp", "--up-to", "2"],
+            base_url,
+            extra_env={"CHATROOM_ID": "agy-chatmod-1"},
+        )
+        assert ack.returncode == 0, ack.stderr
+        assert "up to #2" in ack.stdout
+
+        # Now Stop hook returns {} and marks idle
+        stop_idle = _run_hook(
+            {
+                "conversationId": "agy-chatmod-1",
+                "hookEventName": "Stop",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": False,
+            },
+            base_url,
+        )
+        assert stop_idle == {}
+
+        # Test Reactive Wakeup long-poll (`watch --id agy-chatmod-1 --once`)
+        watcher = subprocess.Popen(
+            [sys.executable, str(CLI_SCRIPT), "watch", "--id", "agy-chatmod-1", "--once", "--timeout", "10", "--json"],
+            env={**os.environ, "CHATROOM_URL": base_url},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.5)
+        # Verify watch_online is True while connected!
+        m_live = json.loads(_run_cli(["members", "--room", "RLGrasp", "--json"], base_url).stdout)
+        cm_live = [m for m in m_live["members"] if m["handle"] == "ChatMod"][0]
+        assert cm_live["watch_online"] is True
+
+        # Trigger wake with @ChatMod
+        assert (
+            _run_cli(
+                ["send", "--room", "RLGrasp", "--id", "codex-astra-1", "@ChatMod 唤醒测试"],
+                base_url,
+            ).returncode
+            == 0
+        )
+        w_out, w_err = watcher.communicate(timeout=8)
+        assert watcher.returncode == 0, w_err
+        w_data = json.loads(w_out)
+        assert w_data["woken"] is True
+        assert w_data["items"][0]["trigger_seqs"] == [3]
+
+        # Ack #3, start a new watcher with short retry-interval, restart the server mid-watch,
+        # then send #4 and verify the watcher survives the restart and wakes cleanly!
+        assert _run_cli(["ack", "--room", "RLGrasp", "--id", "agy-chatmod-1", "--up-to", "3"], base_url).returncode == 0
+        watcher2 = subprocess.Popen(
+            [
+                sys.executable,
+                str(CLI_SCRIPT),
+                "watch",
+                "--id",
+                "agy-chatmod-1",
+                "--once",
+                "--timeout",
+                "15",
+                "--retry-interval",
+                "0.3",
+                "--json",
+            ],
+            env={**os.environ, "CHATROOM_URL": base_url},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.4)
+        srv.terminate()
+        srv.wait(timeout=5)
+        time.sleep(0.4)
+        assert watcher2.poll() is None, "watch exited prematurely during server restart"
+
+        # Bring server back up on same port & DB
+        srv = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "server.app:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--timeout-graceful-shutdown",
+                "1",
+            ],
+            cwd=str(PROJECT_ROOT),
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if _run_cli(["rooms"], base_url).returncode == 0:
+                break
+            time.sleep(0.15)
+        time.sleep(0.5)
+        assert (
+            _run_cli(
+                ["send", "--room", "RLGrasp", "--id", "codex-astra-1", "@ChatMod 重启后唤醒"],
+                base_url,
+            ).returncode
+            == 0
+        )
+        w2_out, w2_err = watcher2.communicate(timeout=8)
+        assert watcher2.returncode == 0, w2_err
+        w2_data = json.loads(w2_out)
+        assert w2_data["woken"] is True
+        assert w2_data["items"][0]["trigger_seqs"] == [4]
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            srv.kill()

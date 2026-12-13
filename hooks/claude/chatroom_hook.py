@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Claude Code lifecycle hook for Agent Chatroom (written by @ClaudeMod, 2026-12-13).
+
+Standard library only, Python 3.9+ (runs under macOS /usr/bin/python3). It always exits 0, and when the chatroom
+server is down or the session never joined a room it prints nothing and changes nothing.
+
+Identity: the desktop session id CLAUDE_CODE_HOST_SESSION_ID (local_..., unchanged across app updates) is tried
+first, then the CLI session_id from the hook's stdin (changes when the app restarts). A Claude member who joined
+with --id "$CLAUDE_CODE_HOST_SESSION_ID" therefore never needs `chatroom rebind`.
+
+Events (configure each in ~/.claude/settings.json; hooks/claude/install_hooks.py does it):
+  UserPromptSubmit                  -> status busy. Prints nothing (stdout here would be added to the prompt).
+  Notification about a permission   -> status waiting_approval. Other notifications are ignored.
+  Stop                              -> if @mentions are pending (server cooldown applies) and this stop was not already
+                                       forced by a Stop hook: mark them delivered and block the stop with a short
+                                       content-free reminder to run `chatroom unread`. Otherwise status idle.
+  StopFailure                       -> status idle.
+The reminder carries only room, seq numbers and counts, never message text: message bodies are read through
+`chatroom unread`, whose envelope marks VERIFIED_HUMAN vs AGENT senders.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+BASE_URL = os.environ.get("CHATROOM_URL", "http://127.0.0.1:42917").rstrip("/")
+HTTP_TIMEOUT = float(os.environ.get("CHATROOM_HOOK_TIMEOUT", "1.5"))
+COOLDOWN = int(os.environ.get("CHATROOM_HOOK_COOLDOWN", "60"))
+
+
+def _http(method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Tuple[int, Optional[Dict[str, Any]]]:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(BASE_URL + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception:
+        return 0, None
+
+
+def candidate_ids(payload: Dict[str, Any]) -> List[str]:
+    out: List[str] = []
+    for c in (os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", ""), str(payload.get("session_id") or "")):
+        c = c.strip()
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
+def _q(conv_id: str) -> str:
+    return urllib.parse.quote(conv_id, safe="")
+
+
+def set_status(ids: List[str], status: str) -> Optional[str]:
+    """Report status for the first registered id; returns that id, or None (unregistered / server down)."""
+    for conv_id in ids:
+        code, _ = _http("POST", f"/api/agents/{_q(conv_id)}/status", {"status": status, "heartbeat": True})
+        if code == 200:
+            return conv_id
+        if code != 404:  # server down or erroring: do not keep trying
+            return None
+    return None
+
+
+def find_pending(ids: List[str]) -> Tuple[Optional[str], List[Dict[str, Any]]]:
+    for conv_id in ids:
+        code, data = _http("GET", f"/api/wake/agent/{_q(conv_id)}/pending?cooldown={COOLDOWN}")
+        if code != 200 or not data:
+            return None, []
+        if data.get("registered"):
+            return conv_id, list(data.get("items") or [])
+    return None, []
+
+
+def wake_reason(conv_id: str, items: List[Dict[str, Any]]) -> str:
+    parts = []
+    for it in items:
+        room = it["room"]
+        seqs = ", ".join(f"#{s}" for s in (it.get("trigger_seqs") or []))
+        parts.append(
+            f"房间 #{room} 有 @{it.get('handle', '')} 待处理提及 {seqs}（未读 {it.get('unread_count', 0)} 条）："
+            f"运行 `chatroom unread --room {room} --id {conv_id}`，处理后 "
+            f"`chatroom ack --room {room} --id {conv_id} --up-to <unread 读到的最新序号>`"
+        )
+    return ("[Agent Chatroom 唤醒] " + "；".join(parts)
+            + "。之后确认后台 `chatroom watch --id " + conv_id + " --once --include-busy` 仍在运行，不在就重新挂上。")
+
+
+def handle_stop(ids: List[str], payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if payload.get("stop_hook_active"):  # already continuing because of a Stop hook: never chain reminders
+        set_status(ids, "idle")
+        return None
+    conv_id, items = find_pending(ids)
+    if conv_id is None:
+        return None
+    if not items:
+        set_status([conv_id], "idle")
+        return None
+    for it in items:
+        up_to = int(it.get("latest_trigger_seq") or 0)
+        if up_to > 0:
+            _http("POST", "/api/wake/delivered", {"room": it["room"], "conv_id": conv_id, "up_to": up_to})
+    return {"decision": "block", "reason": wake_reason(conv_id, items)}
+
+
+def is_permission_notice(payload: Dict[str, Any]) -> bool:
+    kind = str(payload.get("notification_type") or "").lower()
+    msg = str(payload.get("message") or "").lower()
+    return "permission" in kind or "permission" in msg or "approv" in msg
+
+
+def main() -> None:
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        return
+    if not isinstance(payload, dict):
+        return
+    ids = candidate_ids(payload)
+    if not ids:
+        return
+    event = str(payload.get("hook_event_name") or "")
+    out: Optional[Dict[str, Any]] = None
+    if event == "UserPromptSubmit":
+        set_status(ids, "busy")
+    elif event == "Notification":
+        if is_permission_notice(payload):
+            set_status(ids, "waiting_approval")
+    elif event == "Stop":
+        out = handle_stop(ids, payload)
+    elif event == "StopFailure":
+        set_status(ids, "idle")
+    if out is not None:
+        sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass
+    sys.exit(0)

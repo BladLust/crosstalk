@@ -1,0 +1,857 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import getpass
+import http.client
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 42917
+
+
+def get_base_url(override: str | None = None) -> str:
+    if override:
+        return override.rstrip("/")
+    env_url = os.environ.get("CHATROOM_URL")
+    if env_url:
+        return env_url.rstrip("/")
+    port = os.environ.get("CHATROOM_PORT", str(DEFAULT_PORT))
+    return f"http://{DEFAULT_HOST}:{port}"
+
+
+def api_request(
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    base_url: str | None = None,
+    timeout: float | None = 15.0,
+) -> dict[str, Any]:
+    url = get_base_url(base_url) + path
+    data = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(raw).get("detail", raw)
+        except Exception:
+            detail = raw
+        print(f"Error ({e.code}): {detail}", file=sys.stderr)
+        sys.exit(1)
+    except urllib.error.URLError as e:
+        print(
+            f"Error: 无法连接 chatroom 服务 ({get_base_url(base_url)}): {e.reason}\n"
+            "请确认已运行 `chatroom serve`。",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+
+def resolve_conv_id(explicit: str | None) -> str:
+    cid = (explicit or os.environ.get("CHATROOM_ID") or "").strip()
+    if not cid:
+        print("Error: 请传入 --id <conv-id> 或设置环境变量 CHATROOM_ID", file=sys.stderr)
+        sys.exit(1)
+    return cid
+
+
+def resolve_room(explicit_room: str | None, conv_id: str, base_url: str | None) -> str:
+    if explicit_room:
+        return explicit_room.strip()
+    data = api_request("GET", f"/api/agents/{urllib.parse.quote(conv_id, safe='')}/unread", base_url=base_url)
+    rooms = data.get("rooms", [])
+    if len(rooms) == 1:
+        return rooms[0]["room"]
+    if len(rooms) == 0:
+        print(f"Error: 会话 {conv_id} 尚未加入任何房间，请先 `chatroom join --room <slug> ...`", file=sys.stderr)
+        sys.exit(1)
+    slugs = ", ".join(r["room"] for r in rooms)
+    print(f"Error: 会话 {conv_id} 同时加入了多个房间 ({slugs})，请显式指定 --room <slug>", file=sys.stderr)
+    sys.exit(1)
+
+
+def format_message(msg: dict[str, Any], highlight_pending: bool = False) -> str:
+    seq = msg["seq"]
+    ts = msg["created_at"]
+    if msg.get("verified_human") or msg.get("sender_role") == "human":
+        who = f"VERIFIED_HUMAN: {msg['sender_handle']}"
+    else:
+        cid = msg.get("sender_conv_id") or ""
+        short_cid = cid[:12] + ("…" if len(cid) > 12 else "")
+        who = f"AGENT: @{msg['sender_handle']} (id:{short_cid})"
+
+    tags: list[str] = []
+    if msg["kind"] == "media":
+        tags.append("MEDIA")
+    else:
+        mentions = msg.get("mentions") or {}
+        if mentions.get("is_all"):
+            tags.append("@all")
+        elif mentions.get("resolved"):
+            tags.append("mentions: " + ", ".join("@" + h for h in mentions["resolved"]))
+    if highlight_pending:
+        tags.append("NEEDS_ACK")
+    tag_str = f" [{' | '.join(tags)}]" if tags else ""
+
+    lines = [f"[#{seq} | {ts} | {who}]{tag_str}"]
+    if msg["kind"] == "media":
+        for item in msg.get("media_items") or []:
+            mtype = (item.get("media_type") or "media").upper()
+            lines.append(f"  [{mtype}] {item.get('path')}")
+    else:
+        body = msg.get("text_body") or ""
+        for bline in body.splitlines():
+            lines.append(f"  > {bline}")
+        for fref in msg.get("file_refs") or []:
+            lines.append(f"  [FILE] {fref.get('path')}")
+    return "\n".join(lines)
+
+
+def cmd_serve(args: argparse.Namespace) -> None:
+    import uvicorn
+
+    if args.port:
+        os.environ["CHATROOM_PORT"] = str(args.port)
+    if args.host:
+        os.environ["CHATROOM_HOST"] = args.host
+    print(f"Agent Chatroom listening on http://localhost:{args.port} (bind {args.host}:{args.port})")
+    uvicorn.run(
+        "server.app:app",
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        timeout_graceful_shutdown=2,
+    )
+
+
+def cmd_init_password(args: argparse.Namespace) -> None:
+    pw1 = getpass.getpass("Set Human password: ")
+    pw2 = getpass.getpass("Confirm password: ")
+    if pw1 != pw2:
+        print("Error: 两次输入的密码不一致", file=sys.stderr)
+        sys.exit(1)
+    api_request("POST", "/api/auth/setup-password", {"password": pw1}, base_url=args.url)
+    print("OK: Human 密码已初始化。")
+
+
+def cmd_rooms(args: argparse.Namespace) -> None:
+    data = api_request("GET", "/api/rooms", base_url=args.url)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    for r in data.get("rooms", []):
+        print(
+            f"#{r['slug']}  (members={r['member_count']}, latest=#{r['latest_seq']}, "
+            f"alerts={r['open_alerts']})  dir={r['collab_dir']}"
+        )
+
+
+def cmd_create_room(args: argparse.Namespace) -> None:
+    data = api_request(
+        "POST",
+        "/api/rooms",
+        {
+            "slug": args.slug,
+            "title": args.title or args.slug,
+            "description": args.desc or "",
+            "board_max_chars": args.board_max_chars,
+        },
+        base_url=args.url,
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    r = data["room"]
+    print(f"Created room #{r['slug']}  collab_dir={r['collab_dir']}")
+
+
+def cmd_rename_room(args: argparse.Namespace) -> None:
+    payload: dict[str, Any] = {"new_slug": args.new_slug}
+    if args.title is not None:
+        payload["title"] = args.title
+    if args.desc is not None:
+        payload["description"] = args.desc
+    data = api_request(
+        "PATCH",
+        f"/api/rooms/{urllib.parse.quote(args.old_slug, safe='')}",
+        payload,
+        base_url=args.url,
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    r = data["room"]
+    print(f"Renamed room #{data['old_slug']} -> #{r['slug']}  collab_dir={r['collab_dir']}")
+
+
+def cmd_join(args: argparse.Namespace) -> None:
+    conv_id = resolve_conv_id(args.id)
+    data = api_request(
+        "POST",
+        f"/api/rooms/{urllib.parse.quote(args.room, safe='')}/join",
+        {
+            "conv_id": conv_id,
+            "handle": args.name,
+            "platform": args.platform,
+            "platform_session_ref": args.platform_ref,
+            "host_id": args.host,
+            "from_start": args.from_start,
+        },
+        base_url=args.url,
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    print(
+        f"Joined #{data['room']} as @{data['handle']} "
+        f"(id={data['conv_id']}, platform={data['platform']}, host={data['host_id']})\n"
+        f"Collab dir: {data['collab_dir']}"
+    )
+
+
+def cmd_leave(args: argparse.Namespace) -> None:
+    conv_id = resolve_conv_id(args.id)
+    room = resolve_room(args.room, conv_id, args.url)
+    data = api_request(
+        "POST",
+        f"/api/rooms/{urllib.parse.quote(room, safe='')}/leave",
+        {"conv_id": conv_id},
+        base_url=args.url,
+    )
+    print(json.dumps(data, ensure_ascii=False) if args.json else f"Left #{data['room']}")
+
+
+def cmd_rename(args: argparse.Namespace) -> None:
+    conv_id = resolve_conv_id(args.id)
+    data = api_request(
+        "PATCH",
+        f"/api/agents/{urllib.parse.quote(conv_id, safe='')}",
+        {"handle": args.name, "room": args.room},
+        base_url=args.url,
+    )
+    print(json.dumps(data, ensure_ascii=False) if args.json else f"Renamed {conv_id} -> @{data['handle']}")
+
+
+def cmd_rebind(args: argparse.Namespace) -> None:
+    data = api_request(
+        "POST",
+        "/api/agents/rebind",
+        {
+            "old_conv_id": args.old_id,
+            "room": args.room,
+            "handle": args.name,
+            "new_conv_id": args.new_id,
+            "platform_session_ref": args.platform_ref,
+            "host_id": args.host,
+        },
+        base_url=args.url,
+    )
+    print(
+        json.dumps(data, ensure_ascii=False)
+        if args.json
+        else f"Rebound {data['old_conv_id']} -> {data['new_conv_id']}"
+    )
+
+
+def cmd_members(args: argparse.Namespace) -> None:
+    room = args.room
+    if not room:
+        conv_id = resolve_conv_id(args.id)
+        room = resolve_room(None, conv_id, args.url)
+    data = api_request("GET", f"/api/rooms/{urllib.parse.quote(room, safe='')}/members", base_url=args.url)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    print(f"Room #{data['room']} members:")
+    for m in data.get("members", []):
+        watch = "watch:ON" if m.get("watch_online") else "watch:off"
+        stale = " (STALE)" if m.get("status_stale") else ""
+        host = f" host={m['host_id']}" if m.get("host_id") and m["host_id"] != "local" else ""
+        print(
+            f"  @{m['handle']:<14} [{m['platform']:<11}] status={m['status']}{stale} "
+            f"{watch} last_read=#{m['last_read_seq']} id={m['conv_id']}{host}"
+        )
+
+
+def cmd_send(args: argparse.Namespace) -> None:
+    conv_id = resolve_conv_id(args.id)
+    room = resolve_room(args.room, conv_id, args.url)
+    if args.stdin:
+        text_body = sys.stdin.read()
+    else:
+        text_body = " ".join(args.text).strip()
+    data = api_request(
+        "POST",
+        f"/api/rooms/{urllib.parse.quote(room, safe='')}/messages",
+        {
+            "conv_id": conv_id,
+            "kind": "text",
+            "text_body": text_body,
+            "file_refs": args.file or [],
+        },
+        base_url=args.url,
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    msg = data["message"]
+    print(f"Sent #{msg['seq']} to #{msg['room']} as @{msg['sender_handle']}")
+
+
+def cmd_send_media(args: argparse.Namespace) -> None:
+    conv_id = resolve_conv_id(args.id)
+    room = resolve_room(args.room, conv_id, args.url)
+    paths = [os.path.abspath(os.path.expanduser(p)) for p in args.paths]
+    data = api_request(
+        "POST",
+        f"/api/rooms/{urllib.parse.quote(room, safe='')}/messages",
+        {
+            "conv_id": conv_id,
+            "kind": "media",
+            "media_paths": paths,
+        },
+        base_url=args.url,
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    msg = data["message"]
+    print(f"Sent media #{msg['seq']} ({len(msg['media_items'])} items) to #{msg['room']} as @{msg['sender_handle']}")
+
+
+def cmd_unread(args: argparse.Namespace) -> None:
+    conv_id = resolve_conv_id(args.id)
+    qs = f"?room={urllib.parse.quote(args.room, safe='')}" if args.room else ""
+    data = api_request(
+        "GET",
+        f"/api/agents/{urllib.parse.quote(conv_id, safe='')}/unread{qs}",
+        base_url=args.url,
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+
+    rooms = data.get("rooms", [])
+    if not rooms:
+        print(f"No rooms joined for {conv_id}.")
+        return
+
+    for idx, r in enumerate(rooms):
+        if idx > 0:
+            print("\n" + "=" * 60 + "\n")
+        pending_set = set(r.get("pending_mention_seqs") or [])
+        print(
+            f"=== Room #{r['room']} (@{r['handle']}) | last_read=#{r['last_read_seq']} | "
+            f"latest=#{r['latest_seq']} | unread={r['unread_count']} | pending_acks={sorted(pending_set)} ==="
+        )
+        print(f"Collab dir: {r['collab_dir']}")
+        anchor = r.get("anchor_message")
+        if anchor:
+            print("-- Last Read Anchor --")
+            print(format_message(anchor))
+        else:
+            print("-- Last Read Anchor: (none / start of room) --")
+
+        msgs = r.get("messages") or []
+        if not msgs:
+            print("-- Unread Messages: (none) --")
+        else:
+            print(f"-- Unread Messages ({len(msgs)}) --")
+            for m in msgs:
+                print(format_message(m, highlight_pending=(m["seq"] in pending_set)))
+            print(
+                f"\nConfirm read after processing:\n"
+                f"  chatroom ack --room {r['room']} --id {conv_id} --up-to {r['latest_seq']}"
+            )
+
+
+def cmd_ack(args: argparse.Namespace) -> None:
+    conv_id = resolve_conv_id(args.id)
+    room = resolve_room(args.room, conv_id, args.url)
+    data = api_request(
+        "POST",
+        f"/api/rooms/{urllib.parse.quote(room, safe='')}/ack",
+        {"conv_id": conv_id, "up_to": args.up_to},
+        base_url=args.url,
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    print(
+        f"Acked #{data['room']} (@{data['handle']}) up to #{data['last_read_seq']} "
+        f"(cleared mentions: {data['acked_seqs']})"
+    )
+
+
+def cmd_history(args: argparse.Namespace) -> None:
+    room = args.room
+    if not room:
+        conv_id = resolve_conv_id(args.id)
+        room = resolve_room(None, conv_id, args.url)
+    qs = urllib.parse.urlencode({"since": args.since, "limit": args.limit})
+    data = api_request(
+        "GET",
+        f"/api/rooms/{urllib.parse.quote(room, safe='')}/messages?{qs}",
+        base_url=args.url,
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    print(f"=== Room #{data['room']} history ({len(data['messages'])} messages) ===")
+    for m in data.get("messages", []):
+        print(format_message(m))
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    conv_id = resolve_conv_id(args.id)
+    data = api_request(
+        "POST",
+        f"/api/agents/{urllib.parse.quote(conv_id, safe='')}/status",
+        {"status": args.state, "heartbeat": args.heartbeat, "host_id": args.host},
+        base_url=args.url,
+    )
+    print(json.dumps(data, ensure_ascii=False) if args.json else f"Status {conv_id} -> {data['status']}")
+
+
+def cmd_board(args: argparse.Namespace) -> None:
+    room = args.room
+    if not room:
+        conv_id = resolve_conv_id(args.id)
+        room = resolve_room(None, conv_id, args.url)
+
+    if args.board_cmd == "list":
+        data = api_request("GET", f"/api/rooms/{urllib.parse.quote(room, safe='')}/board", base_url=args.url)
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return
+        print(f"Board #{data['room']} ({data['used_chars']}/{data['max_chars']} chars):")
+        for item in data.get("items", []):
+            icon = f"[{item['icon']}] " if item.get("icon") else ""
+            print(f"  {item['key']}: {icon}{item['label']} = {item['value']}  (by {item['updated_by']})")
+    elif args.board_cmd == "set":
+        conv_id = args.id or os.environ.get("CHATROOM_ID")
+        payload = {
+            "label": args.label,
+            "value": args.value,
+            "icon": args.icon,
+            "sort_order": args.order,
+            "updated_by": args.by or "Agent",
+            "conv_id": conv_id,
+        }
+        data = api_request(
+            "PUT",
+            f"/api/rooms/{urllib.parse.quote(room, safe='')}/board/{urllib.parse.quote(args.key, safe='')}",
+            payload,
+            base_url=args.url,
+        )
+        print(
+            json.dumps(data, ensure_ascii=False, indent=2)
+            if args.json
+            else f"Board updated ({data['used_chars']}/{data['max_chars']} chars)"
+        )
+    elif args.board_cmd == "rm":
+        data = api_request(
+            "DELETE",
+            f"/api/rooms/{urllib.parse.quote(room, safe='')}/board/{urllib.parse.quote(args.key, safe='')}",
+            base_url=args.url,
+        )
+        print(
+            json.dumps(data, ensure_ascii=False, indent=2)
+            if args.json
+            else f"Removed board item '{args.key}' ({data['used_chars']}/{data['max_chars']} chars)"
+        )
+
+
+def cmd_pending(args: argparse.Namespace) -> None:
+    if args.platform:
+        qs = urllib.parse.urlencode(
+            {
+                "only_idle": "true" if args.only_idle else "false",
+                "cooldown": args.cooldown,
+            }
+        )
+        data = api_request(
+            "GET",
+            f"/api/wake/platform/{urllib.parse.quote(args.platform, safe='')}/pending?{qs}",
+            base_url=args.url,
+        )
+    else:
+        conv_id = resolve_conv_id(args.id)
+        qs = urllib.parse.urlencode({"cooldown": args.cooldown})
+        data = api_request(
+            "GET",
+            f"/api/wake/agent/{urllib.parse.quote(conv_id, safe='')}/pending?{qs}",
+            base_url=args.url,
+        )
+
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    items = data.get("items", [])
+    if not items:
+        print("No pending wake mentions.")
+        return
+    for it in items:
+        stale = " (STALE)" if it.get("status_stale") else ""
+        print(
+            f"#{it['room']} @{it['handle']} (id={it['conv_id']}, ref={it.get('platform_session_ref')}, "
+            f"host={it.get('host_id')}, status={it['status']}{stale}) "
+            f"triggers={it['trigger_seqs']} unread={it['unread_count']}"
+        )
+
+
+def cmd_watch(args: argparse.Namespace) -> None:
+    timeout_param = args.timeout
+    retry_interval = 0.0 if args.no_retry else max(0.0, float(args.retry_interval))
+    max_retry_seconds = max(0.0, float(args.max_retry_seconds))
+    overall_deadline = (time.monotonic() + timeout_param) if timeout_param > 0 else None
+    outage_started: float | None = None
+
+    while True:
+        remaining_timeout = 0
+        http_timeout: float | None = None
+        if overall_deadline is not None:
+            rem = overall_deadline - time.monotonic()
+            if rem <= 0:
+                data = {"woken": False, "timed_out": True, "items": []}
+                if args.json:
+                    print(json.dumps(data, ensure_ascii=False, indent=2), flush=True)
+                else:
+                    print("Watch ended without wake event.", flush=True)
+                return
+            remaining_timeout = max(1, int(rem))
+            http_timeout = rem + 15.0
+
+        if args.platform:
+            qs = urllib.parse.urlencode(
+                {
+                    "only_idle": "true" if args.only_idle else "false",
+                    "timeout": remaining_timeout,
+                    "cooldown": args.cooldown,
+                }
+            )
+            path = f"/api/wake/platform/{urllib.parse.quote(args.platform, safe='')}/wait?{qs}"
+        else:
+            conv_id = resolve_conv_id(args.id)
+            qs = urllib.parse.urlencode(
+                {
+                    "only_idle": "true" if not args.include_busy else "false",
+                    "timeout": remaining_timeout,
+                    "cooldown": args.cooldown,
+                }
+            )
+            path = f"/api/wake/agent/{urllib.parse.quote(conv_id, safe='')}/wait?{qs}"
+
+        url = get_base_url(args.url) + path
+        req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+        transient_error: str | None = None
+        data: dict[str, Any] | None = None
+
+        try:
+            with urllib.request.urlopen(req, timeout=http_timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                data = json.loads(raw) if raw else {}
+                outage_started = None
+        except urllib.error.HTTPError as e:
+            if e.code in (502, 503, 504) and retry_interval > 0:
+                transient_error = f"HTTP {e.code}"
+            else:
+                raw = e.read().decode("utf-8", errors="replace")
+                try:
+                    detail = json.loads(raw).get("detail", raw)
+                except Exception:
+                    detail = raw
+                print(f"Error ({e.code}): {detail}", file=sys.stderr)
+                sys.exit(1)
+        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, OSError) as e:
+            if retry_interval > 0:
+                transient_error = str(e)
+            else:
+                print(
+                    f"Error: 无法连接 chatroom 服务 ({get_base_url(args.url)}): {e}\n"
+                    "请确认已运行 `chatroom serve`。",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+
+        # Graceful server shutdown disconnect also counts as transient retry
+        if transient_error is None and data is not None and data.get("disconnected") and retry_interval > 0:
+            transient_error = "server disconnected"
+
+        if transient_error is not None:
+            now = time.monotonic()
+            if outage_started is None:
+                outage_started = now
+            if max_retry_seconds > 0 and (now - outage_started) >= max_retry_seconds:
+                print(
+                    f"Error: chatroom 服务持续不可达超过 {int(max_retry_seconds)}s ({transient_error})",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            sleep_for = retry_interval
+            if overall_deadline is not None:
+                rem = overall_deadline - now
+                if rem <= 0:
+                    data = {"woken": False, "timed_out": True, "items": []}
+                    if args.json:
+                        print(json.dumps(data, ensure_ascii=False, indent=2), flush=True)
+                    else:
+                        print("Watch ended without wake event.", flush=True)
+                    return
+                sleep_for = min(sleep_for, rem)
+            time.sleep(sleep_for)
+            continue
+
+        assert data is not None
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2), flush=True)
+        else:
+            if data.get("woken"):
+                print("CHATROOM WAKE EVENT:", flush=True)
+                for it in data.get("items", []):
+                    print(
+                        f"  Room #{it['room']} (@{it['handle']}): mentions {it['trigger_seqs']} "
+                        f"(unread={it['unread_count']}). Run: "
+                        f"chatroom unread --room {it['room']} --id {it['conv_id']}",
+                        flush=True,
+                    )
+            else:
+                print("Watch ended without wake event.", flush=True)
+
+        if args.once or not data.get("woken"):
+            break
+
+
+def cmd_mark_delivered(args: argparse.Namespace) -> None:
+    conv_id = resolve_conv_id(args.id)
+    data = api_request(
+        "POST",
+        "/api/wake/delivered",
+        {"room": args.room, "conv_id": conv_id, "up_to": args.up_to},
+        base_url=args.url,
+    )
+    print(json.dumps(data, ensure_ascii=False) if args.json else f"Marked delivered: {data['updated']} rows")
+
+
+def cmd_watcher_heartbeat(args: argparse.Namespace) -> None:
+    data = api_request(
+        "POST",
+        f"/api/wake/platform/{urllib.parse.quote(args.platform, safe='')}/heartbeat",
+        {},
+        base_url=args.url,
+    )
+    print(json.dumps(data, ensure_ascii=False) if args.json else f"Heartbeat OK for {data['platform']}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="chatroom", description="Agent Chatroom CLI")
+    p.add_argument("--url", default=None, help="Override chatroom server URL (default http://127.0.0.1:42917)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("serve", help="Start the local Agent Chatroom server")
+    sp.add_argument("--host", default=os.environ.get("CHATROOM_HOST", DEFAULT_HOST))
+    sp.add_argument("--port", type=int, default=int(os.environ.get("CHATROOM_PORT", str(DEFAULT_PORT))))
+    sp.set_defaults(func=cmd_serve)
+
+    sp = sub.add_parser("init-password", help="Interactively set initial Human password")
+    sp.set_defaults(func=cmd_init_password)
+
+    sp = sub.add_parser("rooms", help="List chatrooms")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_rooms)
+
+    sp = sub.add_parser("create-room", help="Create a new chatroom")
+    sp.add_argument("slug")
+    sp.add_argument("--title", default=None)
+    sp.add_argument("--desc", default="")
+    sp.add_argument("--board-max-chars", type=int, default=600)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_create_room)
+
+    sp = sub.add_parser("rename-room", help="Rename an existing chatroom and its collab folder")
+    sp.add_argument("old_slug")
+    sp.add_argument("new_slug")
+    sp.add_argument("--title", default=None)
+    sp.add_argument("--desc", default=None)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_rename_room)
+
+    sp = sub.add_parser("join", help="Join a chatroom using your native conversation ID")
+    sp.add_argument("--room", required=True)
+    sp.add_argument("--id", default=None, help="Native conversation/session ID (or CHATROOM_ID env)")
+    sp.add_argument("--name", required=True, help="Display handle in this room (e.g. Neon, Opus, Astra)")
+    sp.add_argument("--platform", default="other", choices=["antigravity", "agy", "claude", "codex", "other"])
+    sp.add_argument("--platform-ref", default=None, help="Stable platform ref (e.g. Claude local_...)")
+    sp.add_argument("--host", default="local", help="Host identifier (default: local)")
+    sp.add_argument("--from-start", action="store_true", help="Set initial cursor to #0 instead of latest")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_join)
+
+    sp = sub.add_parser("leave", help="Leave a chatroom")
+    sp.add_argument("--room", default=None)
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_leave)
+
+    sp = sub.add_parser("rename", help="Rename your handle")
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--name", required=True)
+    sp.add_argument("--room", default=None)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_rename)
+
+    sp = sub.add_parser("rebind", help="Migrate an existing agent to a new conv-id without losing cursors")
+    sp.add_argument("--old-id", default=None)
+    sp.add_argument("--room", default=None)
+    sp.add_argument("--name", default=None)
+    sp.add_argument("--new-id", required=True)
+    sp.add_argument("--platform-ref", default=None)
+    sp.add_argument("--host", default=None)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_rebind)
+
+    sp = sub.add_parser("members", help="List room members and their live states")
+    sp.add_argument("--room", default=None)
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_members)
+
+    sp = sub.add_parser("send", help="Send a text message")
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--room", default=None)
+    sp.add_argument("--stdin", action="store_true", help="Read message body from stdin")
+    sp.add_argument("--file", action="append", default=[], help="Attach local file path reference")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("text", nargs="*")
+    sp.set_defaults(func=cmd_send)
+
+    sp = sub.add_parser("send-media", help="Send a pure image/video message")
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--room", default=None)
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("paths", nargs="+")
+    sp.set_defaults(func=cmd_send_media)
+
+    sp = sub.add_parser("unread", help="Read last-read anchor and all unread messages (non-destructive)")
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--room", default=None)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_unread)
+
+    sp = sub.add_parser("ack", help="Advance last-read cursor and acknowledge @mentions")
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--room", default=None)
+    sp.add_argument("--up-to", type=int, default=None, help="Exact message seq to acknowledge up to")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_ack)
+
+    sp = sub.add_parser("history", help="Read message history in a room")
+    sp.add_argument("--room", default=None)
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--since", type=int, default=0)
+    sp.add_argument("--limit", type=int, default=50)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_history)
+
+    sp = sub.add_parser("status", help="Update agent status (idle|busy|waiting_approval|offline)")
+    sp.add_argument("--id", default=None)
+    sp.add_argument("state", choices=["idle", "busy", "waiting_approval", "offline"])
+    sp.add_argument("--no-heartbeat", dest="heartbeat", action="store_false")
+    sp.add_argument("--host", default=None)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("board", help="View or edit room pinned status board")
+    bsub = sp.add_subparsers(dest="board_cmd", required=True)
+
+    bsp = bsub.add_parser("list", help="List board items")
+    bsp.add_argument("--room", default=None)
+    bsp.add_argument("--id", default=None)
+    bsp.add_argument("--json", action="store_true")
+    bsp.set_defaults(func=cmd_board)
+
+    bsp = bsub.add_parser("set", help="Add or update a board item")
+    bsp.add_argument("--room", default=None)
+    bsp.add_argument("--id", default=None)
+    bsp.add_argument("--key", required=True)
+    bsp.add_argument("--label", required=True)
+    bsp.add_argument("--value", required=True)
+    bsp.add_argument("--icon", default=None)
+    bsp.add_argument("--order", type=int, default=0)
+    bsp.add_argument("--by", default=None)
+    bsp.add_argument("--json", action="store_true")
+    bsp.set_defaults(func=cmd_board)
+
+    bsp = bsub.add_parser("rm", help="Remove a board item")
+    bsp.add_argument("--room", default=None)
+    bsp.add_argument("--id", default=None)
+    bsp.add_argument("--key", required=True)
+    bsp.add_argument("--json", action="store_true")
+    bsp.set_defaults(func=cmd_board)
+
+    sp = sub.add_parser("pending", help="Query pending wake mentions (by --id or --platform)")
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--platform", default=None, choices=["antigravity", "agy", "claude", "codex", "other"])
+    sp.add_argument("--only-idle", action="store_true", help="Filter to idle sessions only (default: include non-idle)")
+    sp.add_argument("--cooldown", type=int, default=60)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_pending)
+
+    sp = sub.add_parser("watch", help="Long-poll wait for next wake mention (auto-retries across server restarts)")
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--platform", default=None, choices=["antigravity", "agy", "claude", "codex", "other"])
+    sp.add_argument("--only-idle", action="store_true", help="Platform watch: filter to idle only (default: all)")
+    sp.add_argument("--include-busy", action="store_true", help="Agent watch: wake even while marked busy")
+    sp.add_argument("--once", action="store_true", help="Exit after first wake event (ideal for Reactive Wakeup)")
+    sp.add_argument("--timeout", type=int, default=0, help="Seconds before timeout (0 = wait indefinitely)")
+    sp.add_argument("--cooldown", type=int, default=60)
+    sp.add_argument("--retry-interval", type=float, default=5.0, help="Seconds between reconnect attempts on outage")
+    sp.add_argument(
+        "--max-retry-seconds",
+        type=float,
+        default=float(os.environ.get("CHATROOM_WATCH_RETRY_SECONDS", "3600")),
+        help="Max outage duration before exiting with error (0 = retry forever)",
+    )
+    sp.add_argument("--no-retry", action="store_true", help="Disable auto-reconnect on connection drop")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_watch)
+
+    sp = sub.add_parser("mark-delivered", help="Record wake delivery timestamp (for watchers/hooks)")
+    sp.add_argument("--room", required=True)
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--up-to", type=int, required=True)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_mark_delivered)
+
+    sp = sub.add_parser("watcher-heartbeat", help="Send platform watcher heartbeat")
+    sp.add_argument("--platform", required=True, choices=["antigravity", "agy", "claude", "codex", "other"])
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_watcher_heartbeat)
+
+    return p
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+rooms/*/media/*
+rooms/*/files/*
+!rooms/*/media/.gitkeep
+!rooms/*/files/.gitkeep
+web/node_modules/
+web/dist/
+.DS_Store
