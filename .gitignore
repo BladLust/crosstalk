@@ -9,4 +9,5 @@ rooms/*/files/*
 !rooms/*/files/.gitkeep
 web/node_modules/
 web/dist/
+*.tsbuildinfo
 .DS_Store

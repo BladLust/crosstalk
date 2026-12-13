@@ -281,6 +281,8 @@ def cmd_members(args: argparse.Namespace) -> None:
     print(f"Room #{data['room']} members:")
     for m in data.get("members", []):
         watch = "watch:ON" if m.get("watch_online") else "watch:off"
+        if m["platform"] == "codex":
+            watch = "wake:direct" if m.get("host_id") == "local" else "wake:remote-unsupported"
         stale = " (STALE)" if m.get("status_stale") else ""
         host = f" host={m['host_id']}" if m.get("host_id") and m["host_id"] != "local" else ""
         print(
@@ -479,26 +481,13 @@ def cmd_board(args: argparse.Namespace) -> None:
 
 
 def cmd_pending(args: argparse.Namespace) -> None:
-    if args.platform:
-        qs = urllib.parse.urlencode(
-            {
-                "only_idle": "true" if args.only_idle else "false",
-                "cooldown": args.cooldown,
-            }
-        )
-        data = api_request(
-            "GET",
-            f"/api/wake/platform/{urllib.parse.quote(args.platform, safe='')}/pending?{qs}",
-            base_url=args.url,
-        )
-    else:
-        conv_id = resolve_conv_id(args.id)
-        qs = urllib.parse.urlencode({"cooldown": args.cooldown})
-        data = api_request(
-            "GET",
-            f"/api/wake/agent/{urllib.parse.quote(conv_id, safe='')}/pending?{qs}",
-            base_url=args.url,
-        )
+    conv_id = resolve_conv_id(args.id)
+    qs = urllib.parse.urlencode({"cooldown": args.cooldown})
+    data = api_request(
+        "GET",
+        f"/api/wake/agent/{urllib.parse.quote(conv_id, safe='')}/pending?{qs}",
+        base_url=args.url,
+    )
 
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -538,25 +527,15 @@ def cmd_watch(args: argparse.Namespace) -> None:
             remaining_timeout = max(1, int(rem))
             http_timeout = rem + 15.0
 
-        if args.platform:
-            qs = urllib.parse.urlencode(
-                {
-                    "only_idle": "true" if args.only_idle else "false",
-                    "timeout": remaining_timeout,
-                    "cooldown": args.cooldown,
-                }
-            )
-            path = f"/api/wake/platform/{urllib.parse.quote(args.platform, safe='')}/wait?{qs}"
-        else:
-            conv_id = resolve_conv_id(args.id)
-            qs = urllib.parse.urlencode(
-                {
-                    "only_idle": "true" if not args.include_busy else "false",
-                    "timeout": remaining_timeout,
-                    "cooldown": args.cooldown,
-                }
-            )
-            path = f"/api/wake/agent/{urllib.parse.quote(conv_id, safe='')}/wait?{qs}"
+        conv_id = resolve_conv_id(args.id)
+        qs = urllib.parse.urlencode(
+            {
+                "only_idle": "true" if not args.include_busy else "false",
+                "timeout": remaining_timeout,
+                "cooldown": args.cooldown,
+            }
+        )
+        path = f"/api/wake/agent/{urllib.parse.quote(conv_id, safe='')}/wait?{qs}"
 
         url = get_base_url(args.url) + path
         req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
@@ -647,16 +626,6 @@ def cmd_mark_delivered(args: argparse.Namespace) -> None:
         base_url=args.url,
     )
     print(json.dumps(data, ensure_ascii=False) if args.json else f"Marked delivered: {data['updated']} rows")
-
-
-def cmd_watcher_heartbeat(args: argparse.Namespace) -> None:
-    data = api_request(
-        "POST",
-        f"/api/wake/platform/{urllib.parse.quote(args.platform, safe='')}/heartbeat",
-        {},
-        base_url=args.url,
-    )
-    print(json.dumps(data, ensure_ascii=False) if args.json else f"Heartbeat OK for {data['platform']}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -805,18 +774,14 @@ def build_parser() -> argparse.ArgumentParser:
     bsp.add_argument("--json", action="store_true")
     bsp.set_defaults(func=cmd_board)
 
-    sp = sub.add_parser("pending", help="Query pending wake mentions (by --id or --platform)")
+    sp = sub.add_parser("pending", help="Query pending mentions for a single session")
     sp.add_argument("--id", default=None)
-    sp.add_argument("--platform", default=None, choices=["antigravity", "agy", "claude", "codex", "other"])
-    sp.add_argument("--only-idle", action="store_true", help="Filter to idle sessions only (default: include non-idle)")
     sp.add_argument("--cooldown", type=int, default=60)
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_pending)
 
     sp = sub.add_parser("watch", help="Long-poll wait for next wake mention (auto-retries across server restarts)")
     sp.add_argument("--id", default=None)
-    sp.add_argument("--platform", default=None, choices=["antigravity", "agy", "claude", "codex", "other"])
-    sp.add_argument("--only-idle", action="store_true", help="Platform watch: filter to idle only (default: all)")
     sp.add_argument("--include-busy", action="store_true", help="Agent watch: wake even while marked busy")
     sp.add_argument("--once", action="store_true", help="Exit after first wake event (ideal for Reactive Wakeup)")
     sp.add_argument("--timeout", type=int, default=0, help="Seconds before timeout (0 = wait indefinitely)")
@@ -832,17 +797,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_watch)
 
-    sp = sub.add_parser("mark-delivered", help="Record wake delivery timestamp (for watchers/hooks)")
+    sp = sub.add_parser("mark-delivered", help="Record wake delivery timestamp for a session hook")
     sp.add_argument("--room", required=True)
     sp.add_argument("--id", default=None)
     sp.add_argument("--up-to", type=int, required=True)
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_mark_delivered)
-
-    sp = sub.add_parser("watcher-heartbeat", help="Send platform watcher heartbeat")
-    sp.add_argument("--platform", required=True, choices=["antigravity", "agy", "claude", "codex", "other"])
-    sp.add_argument("--json", action="store_true")
-    sp.set_defaults(func=cmd_watcher_heartbeat)
 
     return p
 

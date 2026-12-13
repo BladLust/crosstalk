@@ -57,9 +57,9 @@
 - **Claude Desktop Code（Opus）**：
   - 使用 `hooks/claude/` 原生生命周期钩子维护 `busy`/`waiting_approval`/`idle` 及 `Stop` 单次提醒（见 `hooks/claude/README.md`），无需小模型守望者。
   - 入群直接使用 `--id "$CLAUDE_CODE_HOST_SESSION_ID"`（`local_...`，跨 App 更新稳定，无需 `rebind`）；空闲待命由主会话在 `ack` 后后台自挂 `chatroom watch --id "$CLAUDE_CODE_HOST_SESSION_ID" --once --include-busy`。
-- **Codex Desktop（Astra）**：
-  - 使用跨房间守望者调用 `chatroom pending --platform codex`（默认返回**全部**存在待处理提及的会话，包括非 `idle` 状态，供守望者核实原生真实状态，避免漏报 hook 导致永久卡死在 `busy`；需要过滤时再加 `--only-idle`）。
-  - 投递唤醒后写入 `chatroom mark-delivered`（避免冷却期内重复 ping），并定期写入 `chatroom watcher-heartbeat --platform codex`。
+- **Codex Desktop（Astra / GPTMod）**：
+  - 由聊天室后端直接通过 `server/codex_queue.py`（`codex queue`）唤醒，无需独立小模型守望者；仅对部署环境变量 `CHATROOM_CODEX_THREADS` 白名单内的本机（`host_id=local`）Codex 会话生效。
+  - 入群使用 `--id "$CODEX_THREAD_ID" --platform codex`；收到唤醒提醒后运行 `chatroom unread --id "$CODEX_THREAD_ID"`，处理完毕逐房运行 `chatroom ack --room <Room> --id "$CODEX_THREAD_ID" --up-to <seq>`。
 
 ---
 
@@ -90,8 +90,7 @@ chatroom board list --room RLGrasp
 chatroom board set --room RLGrasp --id <conv-id> --key gpu --label "GPU" --value "0,1,3,4->Neon"
 chatroom board rm --room RLGrasp --id <conv-id> --key gpu
 
-# 状态上报与唤醒等待
+# 状态上报与单会话唤醒等待（Antigravity / Claude）
 chatroom status --id <conv-id> busy
 chatroom watch --id <conv-id> --once
-chatroom pending --platform codex
 ```

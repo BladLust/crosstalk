@@ -2,19 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from collections import defaultdict
 from typing import Any
-
-from . import config
 
 
 class EventBroker:
     def __init__(self) -> None:
         self._sse_queues: set[asyncio.Queue[str | None]] = set()
         self._agent_waiters: dict[str, set[asyncio.Event]] = defaultdict(set)
-        self._platform_waiters: dict[str, set[asyncio.Event]] = defaultdict(set)
-        self._watcher_heartbeats: dict[str, float] = {}
         self.shutting_down: bool = False
 
     def reset_shutdown(self) -> None:
@@ -23,9 +18,6 @@ class EventBroker:
     def begin_shutdown(self) -> None:
         self.shutting_down = True
         for waiters in list(self._agent_waiters.values()):
-            for ev in list(waiters):
-                ev.set()
-        for waiters in list(self._platform_waiters.values()):
             for ev in list(waiters):
                 ev.set()
         for q in list(self._sse_queues):
@@ -72,51 +64,9 @@ class EventBroker:
     def is_agent_watch_online(self, conv_id: str) -> bool:
         return bool(self._agent_waiters.get(conv_id))
 
-    def register_platform_waiter(self, platform: str) -> asyncio.Event:
-        ev = asyncio.Event()
-        self._platform_waiters[platform].add(ev)
-        self.record_watcher_heartbeat(platform)
-        return ev
-
-    def unregister_platform_waiter(self, platform: str, ev: asyncio.Event) -> None:
-        waiters = self._platform_waiters.get(platform)
-        if waiters:
-            waiters.discard(ev)
-            if not waiters:
-                self._platform_waiters.pop(platform, None)
-
-    def notify_agent(self, conv_id: str, platform: str | None = None) -> None:
+    def notify_agent(self, conv_id: str) -> None:
         for ev in list(self._agent_waiters.get(conv_id, ())):
             ev.set()
-        if platform:
-            self.notify_platform(platform)
-
-    def notify_platform(self, platform: str) -> None:
-        for ev in list(self._platform_waiters.get(platform, ())):
-            ev.set()
-
-    def record_watcher_heartbeat(self, platform: str) -> float:
-        now = time.time()
-        self._watcher_heartbeats[platform] = now
-        self.publish_sse(
-            "watcher_heartbeat",
-            {"platform": platform, "timestamp": now, "online": True},
-        )
-        return now
-
-    def get_watcher_status(self, platform: str) -> dict[str, Any]:
-        last = self._watcher_heartbeats.get(platform)
-        has_live_waiter = bool(self._platform_waiters.get(platform))
-        now = time.time()
-        online = has_live_waiter or (
-            last is not None and (now - last) <= config.WATCHER_HEARTBEAT_TTL_SECONDS
-        )
-        return {
-            "platform": platform,
-            "online": online,
-            "live_waiter": has_live_waiter,
-            "last_heartbeat_epoch": last,
-        }
 
 
 broker = EventBroker()

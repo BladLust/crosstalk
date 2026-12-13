@@ -8,17 +8,18 @@ import os
 import re
 import secrets
 import shutil
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, config, db, macos, mentions
+from . import auth, codex_queue, config, db, macos, mentions
 from .events import broker
 
 ROOM_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
@@ -188,15 +189,10 @@ def _insert_message_tx(
             """,
             (room_id, seq, target["conv_id"], target["handle"]),
         )
-        agent_row = conn.execute(
-            "SELECT platform FROM agents WHERE conv_id = ?",
-            (target["conv_id"],),
-        ).fetchone()
         wake_targets.append(
             {
                 "conv_id": target["conv_id"],
                 "handle": target["handle"],
-                "platform": agent_row["platform"] if agent_row else "other",
             }
         )
 
@@ -308,31 +304,6 @@ def _query_agent_pending(
         "agent": _agent_row_to_dict(agent_row),
         "items": list(grouped.values()),
     }
-
-
-def _query_platform_pending(
-    conn: Any,
-    platform: str,
-    only_idle: bool = False,
-    cooldown_seconds: int = config.DEFAULT_COOLDOWN_SECONDS,
-) -> list[dict[str, Any]]:
-    """
-    Query ALL sessions on `platform` that have pending unacked mentions across ALL rooms.
-    By default (`only_idle=False`), returns BOTH idle and non-idle sessions so external
-    watchers (like Codex) can inspect native state directly and never get stuck on stale `busy`.
-    """
-    agent_rows = conn.execute(
-        "SELECT conv_id, status, status_updated_at FROM agents WHERE platform = ? ORDER BY conv_id",
-        (platform,),
-    ).fetchall()
-
-    results: list[dict[str, Any]] = []
-    for a in agent_rows:
-        if only_idle and a["status"] != "idle":
-            continue
-        res = _query_agent_pending(conn, a["conv_id"], cooldown_seconds=cooldown_seconds)
-        results.extend(res["items"])
-    return results
 
 
 # ---- Pydantic Schemas ----
@@ -453,6 +424,7 @@ class MarkDeliveredReq(BaseModel):
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     broker.reset_shutdown()
     db.init_db()
+    threading.Thread(target=codex_queue.dispatch_codex, args=(None,), daemon=True).start()
     try:
         yield
     finally:
@@ -757,9 +729,6 @@ def create_app() -> FastAPI:
                 "room": dict(room_row),
                 "members": _room_members_payload(conn, room_row["id"]),
                 "board": db.serialize_board(conn, room_row),
-                "watchers": {
-                    p: broker.get_watcher_status(p) for p in ("antigravity", "claude", "codex")
-                },
             }
 
     @app.get("/api/rooms/{slug}/members")
@@ -1060,12 +1029,10 @@ def create_app() -> FastAPI:
             )
         now = db.utc_now_iso()
         updated_rooms: list[tuple[str, list[dict[str, Any]]]] = []
-        platform: str | None = None
         with db.db_session(write=True) as conn:
             row = conn.execute("SELECT * FROM agents WHERE conv_id = ?", (conv_id,)).fetchone()
             if row is None:
                 raise HTTPException(status_code=404, detail=f"未注册的 conv_id: {conv_id}")
-            platform = row["platform"]
             conn.execute(
                 """
                 UPDATE agents
@@ -1091,7 +1058,7 @@ def create_app() -> FastAPI:
         for room_slug, members in updated_rooms:
             broker.publish_sse("members_updated", {"room": room_slug, "members": members})
         if status == "idle":
-            broker.notify_agent(conv_id, platform)
+            broker.notify_agent(conv_id)
         return {"ok": True, "conv_id": conv_id, "status": status, "status_updated_at": now}
 
     @app.get("/api/agents/{conv_id}/unread")
@@ -1218,7 +1185,9 @@ def create_app() -> FastAPI:
             return {"room": room_row["slug"], "messages": msgs}
 
     @app.post("/api/rooms/{slug}/messages")
-    def agent_send_message(slug: str, req: AgentSendMessageReq) -> dict[str, Any]:
+    def agent_send_message(
+        slug: str, req: AgentSendMessageReq, background_tasks: BackgroundTasks
+    ) -> dict[str, Any]:
         conv_id = req.conv_id.strip()
         if not conv_id or conv_id.lower() in config.RESERVED_HANDLES:
             raise HTTPException(status_code=403, detail="Agent 接口严禁使用保留或人类身份")
@@ -1277,7 +1246,11 @@ def create_app() -> FastAPI:
 
         broker.publish_sse("message", {"room": msg["room"], "message": msg})
         for t in wake_targets:
-            broker.notify_agent(t["conv_id"], t["platform"])
+            broker.notify_agent(t["conv_id"])
+        if wake_targets:
+            background_tasks.add_task(
+                codex_queue.dispatch_codex, [t["conv_id"] for t in wake_targets]
+            )
         if human_alert:
             broker.publish_sse("human_alert", {"alert": human_alert})
             macos.notify_human(
@@ -1288,7 +1261,12 @@ def create_app() -> FastAPI:
         return {"message": msg}
 
     @app.post("/api/rooms/{slug}/human-send")
-    def human_send_message(slug: str, req: HumanSendReq, request: Request) -> dict[str, Any]:
+    def human_send_message(
+        slug: str,
+        req: HumanSendReq,
+        request: Request,
+        background_tasks: BackgroundTasks,
+    ) -> dict[str, Any]:
         """
         Human human send endpoint:
         - ZERO cookies. Every call verifies Touch ID (single-use WebAuthn challenge) or password.
@@ -1369,7 +1347,11 @@ def create_app() -> FastAPI:
         for m in created_msgs:
             broker.publish_sse("message", {"room": m["room"], "message": m})
         for t in all_wake_targets:
-            broker.notify_agent(t["conv_id"], t["platform"])
+            broker.notify_agent(t["conv_id"])
+        if all_wake_targets:
+            background_tasks.add_task(
+                codex_queue.dispatch_codex, [t["conv_id"] for t in all_wake_targets]
+            )
 
         return {
             "ok": True,
@@ -1379,7 +1361,7 @@ def create_app() -> FastAPI:
         }
 
     @app.post("/api/rooms/{slug}/ack")
-    def ack_room(slug: str, req: AckReq) -> dict[str, Any]:
+    def ack_room(slug: str, req: AckReq, background_tasks: BackgroundTasks) -> dict[str, Any]:
         conv_id = req.conv_id.strip()
         now = db.utc_now_iso()
         with db.db_session(write=True) as conn:
@@ -1437,6 +1419,7 @@ def create_app() -> FastAPI:
                 "members": members,
             },
         )
+        background_tasks.add_task(codex_queue.dispatch_codex, [conv_id])
         return {
             "ok": True,
             "room": room_slug,
@@ -1681,7 +1664,7 @@ def create_app() -> FastAPI:
         broker.publish_sse("alert_dismissed", {"id": alert_id})
         return {"ok": True, "id": alert_id}
 
-    # ---- Wake & Watcher API ----
+    # ---- Wake API ----
 
     @app.get("/api/wake/agent/{conv_id}/pending")
     def wake_agent_pending(
@@ -1734,73 +1717,6 @@ def create_app() -> FastAPI:
         finally:
             broker.unregister_agent_waiter(conv_id, ev)
 
-    @app.get("/api/wake/platform/{platform}/pending")
-    def wake_platform_pending(
-        platform: str,
-        only_idle: bool = Query(default=False),
-        cooldown: int = Query(default=config.DEFAULT_COOLDOWN_SECONDS, ge=0),
-    ) -> dict[str, Any]:
-        p = platform.strip().lower()
-        if p == "agy":
-            p = "antigravity"
-        with db.db_session() as conn:
-            items = _query_platform_pending(
-                conn, p, only_idle=only_idle, cooldown_seconds=cooldown
-            )
-        return {
-            "platform": p,
-            "only_idle": only_idle,
-            "cooldown": cooldown,
-            "items": items,
-            "watcher": broker.get_watcher_status(p),
-        }
-
-    @app.get("/api/wake/platform/{platform}/wait")
-    async def wake_platform_wait(
-        platform: str,
-        request: Request,
-        only_idle: bool = Query(default=False),
-        timeout: int = Query(default=0, ge=0),
-        cooldown: int = Query(default=config.DEFAULT_COOLDOWN_SECONDS, ge=0),
-    ) -> dict[str, Any]:
-        p = platform.strip().lower()
-        if p == "agy":
-            p = "antigravity"
-        ev = broker.register_platform_waiter(p)
-        deadline = (asyncio.get_running_loop().time() + timeout) if timeout > 0 else None
-        try:
-            while True:
-                if broker.shutting_down:
-                    return {"woken": False, "disconnected": True, "platform": p, "items": []}
-                ev.clear()
-                broker.record_watcher_heartbeat(p)
-                with db.db_session() as conn:
-                    items = _query_platform_pending(
-                        conn, p, only_idle=only_idle, cooldown_seconds=cooldown
-                    )
-                if items:
-                    return {
-                        "woken": True,
-                        "platform": p,
-                        "only_idle": only_idle,
-                        "items": items,
-                    }
-                if broker.shutting_down or await request.is_disconnected():
-                    return {"woken": False, "disconnected": True, "platform": p, "items": []}
-
-                wait_slice = 25.0
-                if deadline is not None:
-                    remaining = deadline - asyncio.get_running_loop().time()
-                    if remaining <= 0:
-                        return {"woken": False, "timed_out": True, "platform": p, "items": []}
-                    wait_slice = min(wait_slice, remaining)
-                try:
-                    await asyncio.wait_for(ev.wait(), timeout=wait_slice)
-                except asyncio.TimeoutError:
-                    continue
-        finally:
-            broker.unregister_platform_waiter(p, ev)
-
     @app.post("/api/wake/delivered")
     def mark_delivered(req: MarkDeliveredReq) -> dict[str, Any]:
         now = db.utc_now_iso()
@@ -1817,14 +1733,6 @@ def create_app() -> FastAPI:
                 (now, room_row["id"], req.conv_id.strip(), int(req.up_to)),
             )
         return {"ok": True, "updated": cur.rowcount, "delivered_at": now}
-
-    @app.post("/api/wake/platform/{platform}/heartbeat")
-    def watcher_heartbeat(platform: str) -> dict[str, Any]:
-        p = platform.strip().lower()
-        if p == "agy":
-            p = "antigravity"
-        ts = broker.record_watcher_heartbeat(p)
-        return {"ok": True, "platform": p, "timestamp": ts}
 
     # ---- SSE Stream ----
 

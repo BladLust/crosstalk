@@ -11,7 +11,6 @@ import type {
   RoomMember,
   RoomSummary,
   UploadedItem,
-  WatcherStatus,
 } from "./types";
 import {
   isWebAuthnSupported,
@@ -34,7 +33,6 @@ export const App: React.FC = () => {
   const [roomDetail, setRoomDetail] = useState<RoomSummary | null>(null);
   const [members, setMembers] = useState<RoomMember[]>([]);
   const [board, setBoard] = useState<BoardState | null>(null);
-  const [watchers, setWatchers] = useState<Record<string, WatcherStatus>>({});
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [alerts, setAlerts] = useState<HumanAlert[]>([]);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
@@ -75,6 +73,75 @@ export const App: React.FC = () => {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const activeSlugRef = useRef(activeSlug);
   activeSlugRef.current = activeSlug;
+  const dragDepthRef = useRef(0);
+
+  // Bulletproof window-level file-drag handling:
+  // - Only activates when dragging actual Files (never text/links/tabs)
+  // - Always clears when leaving viewport, switching apps (blur/visibilitychange), clicking, or pressing Escape
+  useEffect(() => {
+    const isFileDrag = (e: DragEvent) =>
+      Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
+
+    const resetDrag = () => {
+      dragDepthRef.current = 0;
+      setDragOver(false);
+    };
+
+    const onDragEnter = (e: DragEvent) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setDragOver(true);
+    };
+
+    const onDragOver = (e: DragEvent) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      setDragOver(true);
+    };
+
+    const onDragLeave = (e: DragEvent) => {
+      if (!isFileDrag(e)) return;
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0 || e.relatedTarget === null) {
+        resetDrag();
+      }
+    };
+
+    const onDrop = () => {
+      resetDrag();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") resetDrag();
+    };
+
+    window.addEventListener("dragenter", onDragEnter);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    window.addEventListener("dragend", resetDrag);
+    window.addEventListener("blur", resetDrag);
+    window.addEventListener("focus", resetDrag);
+    window.addEventListener("pointermove", resetDrag);
+    window.addEventListener("mousedown", resetDrag);
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("visibilitychange", resetDrag);
+    return () => {
+      window.removeEventListener("dragenter", onDragEnter);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+      window.removeEventListener("dragend", resetDrag);
+      window.removeEventListener("blur", resetDrag);
+      window.removeEventListener("focus", resetDrag);
+      window.removeEventListener("pointermove", resetDrag);
+      window.removeEventListener("mousedown", resetDrag);
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("visibilitychange", resetDrag);
+    };
+  }, []);
 
   const setPreparedChallenge = useCallback(
     (raw: { challenge_id: string; options: Record<string, unknown>; expires_in: number } | null) => {
@@ -138,7 +205,6 @@ export const App: React.FC = () => {
     setRoomDetail(detail.room);
     setMembers(detail.members);
     setBoard(detail.board);
-    setWatchers(detail.watchers);
     setMessages(msgs.messages);
   }, []);
 
@@ -596,15 +662,9 @@ export const App: React.FC = () => {
   return (
     <div
       className={`app-shell ${dragOver ? "is-dragging" : ""}`}
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDragOver(true);
-      }}
-      onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setDragOver(false);
-      }}
       onDrop={(e) => {
         e.preventDefault();
+        dragDepthRef.current = 0;
         setDragOver(false);
         if (e.dataTransfer.files?.length) {
           void handleFilesAdded(e.dataTransfer.files);
@@ -710,15 +770,6 @@ export const App: React.FC = () => {
                   </div>
                 </div>
               ))}
-            </div>
-          )}
-
-          {watchers.codex && (
-            <div className="watcher-foot">
-              Codex 守望:{" "}
-              <span className={watchers.codex.online ? "w-on" : "w-off"}>
-                {watchers.codex.online ? "在线" : "未连接"}
-              </span>
             </div>
           )}
         </div>

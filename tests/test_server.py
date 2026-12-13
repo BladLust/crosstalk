@@ -17,6 +17,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "data" / "chatroom.db")
     monkeypatch.setattr(config, "ROOMS_DIR", tmp_path / "rooms")
+    monkeypatch.setenv("CHATROOM_CODEX_THREADS", "")
     # Avoid real macOS popup notifications during unit tests
     from server import macos
 
@@ -109,7 +110,14 @@ def test_agent_impersonation_blocked(client: TestClient) -> None:
     )
 
 
-def test_mentions_ack_unread_and_non_idle_platform_pending(client: TestClient) -> None:
+def test_mentions_ack_unread_and_codex_queue_wiring(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server import codex_queue
+
+    dispatched: list[list[str] | None] = []
+    monkeypatch.setattr(codex_queue, "dispatch_codex", lambda ids=None: dispatched.append(ids))
+
     # Join three agents
     assert (
         client.post(
@@ -150,7 +158,12 @@ def test_mentions_ack_unread_and_non_idle_platform_pending(client: TestClient) -
         == 200
     )
 
-    # Mark Astra busy to verify platform pending still returns non-idle by default
+    # Old platform watcher endpoints are removed
+    assert client.get("/api/wake/platform/codex/pending").status_code == 404
+    assert client.get("/api/wake/platform/codex/wait").status_code == 404
+    assert client.post("/api/wake/platform/codex/heartbeat").status_code in (404, 405)
+
+    # Mark Astra busy and verify single-agent pending still reports host_id & status
     assert (
         client.post("/api/agents/conv-astra/status", json={"status": "busy"}).status_code == 200
     )
@@ -166,8 +179,9 @@ def test_mentions_ack_unread_and_non_idle_platform_pending(client: TestClient) -
     )
     assert r1.status_code == 200
     assert r1.json()["message"]["acks"] == []
+    assert dispatched == []
 
-    # 2. Explicit @Astra and @Human
+    # 2. Explicit @Astra and @Human triggers dispatch_codex via BackgroundTasks
     r2 = client.post(
         "/api/rooms/RLGrasp/messages",
         json={
@@ -180,23 +194,20 @@ def test_mentions_ack_unread_and_non_idle_platform_pending(client: TestClient) -
     m2 = r2.json()["message"]
     assert [a["target_handle"] for a in m2["acks"]] == ["Astra"]
     assert m2["mentions"]["mentions_human"] is True
+    assert dispatched[-1] == ["conv-astra"]
 
     # Human alert created
     alerts = client.get("/api/alerts").json()["alerts"]
     assert len(alerts) == 1
     assert alerts[0]["sender_handle"] == "Opus"
 
-    # Codex platform pending returns busy Astra by default!
-    p_all = client.get("/api/wake/platform/codex/pending").json()["items"]
-    assert len(p_all) == 1
-    assert p_all[0]["conv_id"] == "conv-astra"
-    assert p_all[0]["status"] == "busy"
-    assert p_all[0]["host_id"] == "remote-host"
-    assert p_all[0]["trigger_seqs"] == [2]
-
-    # With only_idle=true, busy Astra is filtered out
-    p_idle = client.get("/api/wake/platform/codex/pending?only_idle=true").json()["items"]
-    assert p_idle == []
+    # Single-agent pending works cleanly and carries host_id & status
+    p_agent = client.get("/api/wake/agent/conv-astra/pending").json()["items"]
+    assert len(p_agent) == 1
+    assert p_agent[0]["conv_id"] == "conv-astra"
+    assert p_agent[0]["status"] == "busy"
+    assert p_agent[0]["host_id"] == "remote-host"
+    assert p_agent[0]["trigger_seqs"] == [2]
 
     # 3. @all by Neon -> wakes Opus & Astra, NOT Neon itself
     r3 = client.post(
@@ -205,25 +216,39 @@ def test_mentions_ack_unread_and_non_idle_platform_pending(client: TestClient) -
     )
     assert r3.status_code == 200
     assert sorted(a["target_handle"] for a in r3.json()["message"]["acks"]) == ["Astra", "Opus"]
+    assert sorted(dispatched[-1] or []) == ["conv-astra", "conv-opus"]
+
+    # Human send also wires dispatch_codex
+    client.post("/api/auth/setup-password", json={"password": "pw1234"})
+    r4 = client.post(
+        "/api/rooms/RLGrasp/human-send",
+        json={
+            "auth": {"method": "password", "password": "pw1234"},
+            "text_body": "@Astra 请看下",
+        },
+    )
+    assert r4.status_code == 200
+    assert dispatched[-1] == ["conv-astra"]
 
     # Unread is non-destructive and reports pending_mention_seqs
     u1 = client.get("/api/agents/conv-astra/unread?room=RLGrasp").json()["rooms"][0]
     assert u1["last_read_seq"] == 0
-    assert u1["unread_count"] == 3
-    assert u1["pending_mention_seqs"] == [2, 3]
+    assert u1["unread_count"] == 4
+    assert u1["pending_mention_seqs"] == [2, 3, 4]
 
-    # Exact ack up to #2 leaves #3 pending and sets anchor to #2
+    # Exact ack up to #2 leaves #3,#4 pending, sets anchor to #2, and calls dispatch_codex([conv_id])
     ack = client.post("/api/rooms/RLGrasp/ack", json={"conv_id": "conv-astra", "up_to": 2}).json()
     assert ack["last_read_seq"] == 2
     assert ack["acked_seqs"] == [2]
+    assert dispatched[-1] == ["conv-astra"]
 
     u2 = client.get("/api/agents/conv-astra/unread?room=RLGrasp").json()["rooms"][0]
     assert u2["last_read_seq"] == 2
     assert u2["anchor_message"]["seq"] == 2
-    assert u2["unread_count"] == 1
-    assert u2["pending_mention_seqs"] == [3]
+    assert u2["unread_count"] == 2
+    assert u2["pending_mention_seqs"] == [3, 4]
 
-    # Rebind conv-astra -> conv-astra-v2 preserves cursor and pending ack #3
+    # Rebind conv-astra -> conv-astra-v2 preserves cursor and pending acks
     rb = client.post(
         "/api/agents/rebind",
         json={"old_conv_id": "conv-astra", "new_conv_id": "conv-astra-v2"},
@@ -231,7 +256,7 @@ def test_mentions_ack_unread_and_non_idle_platform_pending(client: TestClient) -
     assert rb.status_code == 200
     u3 = client.get("/api/agents/conv-astra-v2/unread?room=RLGrasp").json()["rooms"][0]
     assert u3["last_read_seq"] == 2
-    assert u3["pending_mention_seqs"] == [3]
+    assert u3["pending_mention_seqs"] == [3, 4]
 
 
 def test_limits_board_and_upload(client: TestClient) -> None:

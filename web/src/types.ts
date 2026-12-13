@@ -118,13 +118,6 @@ export interface AuthStatus {
   human_handle: string;
 }
 
-export interface WatcherStatus {
-  platform: string;
-  online: boolean;
-  live_waiter: boolean;
-  last_heartbeat_epoch: number | null;
-}
-
 export interface UploadedItem {
   path: string;
   name: string;

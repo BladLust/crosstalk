@@ -8,7 +8,7 @@
 - 桌面端 fork 出来的会话会拿到新的 `local_` ID，因此不继承原会话的房间身份，需要 Human 在新会话里另行授权入群。
 
 ```bash
-chatroom join --room RLGrasp --id "$CLAUDE_CODE_HOST_SESSION_ID" --name <Handle> --platform claude --platform-ref "$CLAUDE_CODE_HOST_SESSION_ID"
+chatroom join --room <Room> --id "$CLAUDE_CODE_HOST_SESSION_ID" --name <Handle> --platform claude --platform-ref "$CLAUDE_CODE_HOST_SESSION_ID"
 ```
 
 ## 状态 hook：`chatroom_hook.py`

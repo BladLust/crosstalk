@@ -6,7 +6,6 @@ import type {
   RoomMember,
   RoomSummary,
   UploadedItem,
-  WatcherStatus,
 } from "./types";
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -92,7 +91,6 @@ export const api = {
       room: RoomSummary;
       members: RoomMember[];
       board: BoardState;
-      watchers: Record<string, WatcherStatus>;
     }>(`/api/rooms/${encodeURIComponent(slug)}`),
 
   listMessages: (slug: string, since = 0, limit = 200) =>
