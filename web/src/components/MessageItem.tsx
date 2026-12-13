@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { api } from "../api";
+import { renderLatex, splitBlocks, splitInlineMath } from "../math";
 import type { ChatMessage, FileRef } from "../types";
 
 const AGENT_COLORS = ["#6366f1", "#0ea5e9", "#f59e0b", "#ec4899", "#8b5cf6", "#14b8a6", "#f43f5e"];
@@ -28,11 +29,71 @@ function formatSize(bytes: number | null): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function renderPlainLinksAndMentions(
+  part: string,
+  resolvedMentions: Set<string>,
+  keyPrefix: string
+): React.ReactNode[] {
+  const tokenRe = /(https?:\/\/[^\s)\]>\"'，。；！？]+)|((?:^|[\s(\[{\"'（【，。：；！？])@[A-Za-z0-9_-]+)/g;
+  const out: React.ReactNode[] = [];
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(part)) !== null) {
+    if (m.index > last) {
+      out.push(part.slice(last, m.index));
+    }
+    if (m[1]) {
+      const url = m[1].replace(/[.,;:!?)'"”’）】》>。，]+$/, "");
+      const trailing = m[1].slice(url.length);
+      out.push(
+        <a
+          key={`${keyPrefix}-u-${m.index}`}
+          href={url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="msg-link"
+        >
+          {url}
+        </a>
+      );
+      if (trailing) out.push(trailing);
+    } else if (m[2]) {
+      const full = m[2];
+      const atPos = full.indexOf("@");
+      const prefix = full.slice(0, atPos);
+      const mentionToken = full.slice(atPos);
+      const handleName = mentionToken.slice(1).toLowerCase();
+      const active =
+        handleName === "all" ||
+        handleName === "human" ||
+        resolvedMentions.has(handleName);
+      if (prefix) out.push(prefix);
+      if (active) {
+        out.push(
+          <span
+            key={`${keyPrefix}-m-${m.index}`}
+            className={`mention-pill ${handleName === "human" ? "mention-human" : ""}`}
+          >
+            {mentionToken}
+          </span>
+        );
+      } else {
+        out.push(mentionToken);
+      }
+    }
+    last = tokenRe.lastIndex;
+  }
+  if (last < part.length) {
+    out.push(part.slice(last));
+  }
+  return out;
+}
+
 /**
- * Render inline text: inline code, http(s) links, and @mentions.
+ * Render inline text: inline code, inline LaTeX ($...$ / \(...\)), http(s) links, and @mentions.
  */
 function renderInlineTokens(text: string, resolvedMentions: Set<string>): React.ReactNode[] {
-  // Split by inline code first so code spans never parse links or @mentions
+  // Split by inline code first so code spans never parse math, links, or @mentions
   const parts = text.split(/(`[^`\n]+`)/g);
   return parts.map((part, idx) => {
     if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
@@ -42,60 +103,28 @@ function renderInlineTokens(text: string, resolvedMentions: Set<string>): React.
         </code>
       );
     }
-    // Split URLs and @mentions
-    const tokenRe = /(https?:\/\/[^\s)\]>\"'，。；！？]+)|((?:^|[\s(\[{\"'（【，。：；！？])@[A-Za-z0-9_-]+)/g;
-    const out: React.ReactNode[] = [];
-    let last = 0;
-    let m: RegExpExecArray | null;
-    while ((m = tokenRe.exec(part)) !== null) {
-      if (m.index > last) {
-        out.push(part.slice(last, m.index));
-      }
-      if (m[1]) {
-        const url = m[1].replace(/[.,;:!?)'"”’）】》>。，]+$/, "");
-        const trailing = m[1].slice(url.length);
-        out.push(
-          <a
-            key={`${idx}-u-${m.index}`}
-            href={url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="msg-link"
-          >
-            {url}
-          </a>
-        );
-        if (trailing) out.push(trailing);
-      } else if (m[2]) {
-        const full = m[2];
-        const atPos = full.indexOf("@");
-        const prefix = full.slice(0, atPos);
-        const mentionToken = full.slice(atPos);
-        const handleName = mentionToken.slice(1).toLowerCase();
-        const active =
-          handleName === "all" ||
-          handleName === "human" ||
-          resolvedMentions.has(handleName);
-        if (prefix) out.push(prefix);
-        if (active) {
-          out.push(
-            <span
-              key={`${idx}-m-${m.index}`}
-              className={`mention-pill ${handleName === "human" ? "mention-human" : ""}`}
-            >
-              {mentionToken}
-            </span>
+    const mathSegs = splitInlineMath(part);
+    return (
+      <React.Fragment key={idx}>
+        {mathSegs.map((seg, si) => {
+          if (seg.type === "inline-math") {
+            return (
+              <span
+                key={`${idx}-math-${si}`}
+                className="math-inline"
+                title={seg.expr.trim()}
+                dangerouslySetInnerHTML={{ __html: renderLatex(seg.expr, false) }}
+              />
+            );
+          }
+          return (
+            <React.Fragment key={`${idx}-txt-${si}`}>
+              {renderPlainLinksAndMentions(seg.content, resolvedMentions, `${idx}-${si}`)}
+            </React.Fragment>
           );
-        } else {
-          out.push(mentionToken);
-        }
-      }
-      last = tokenRe.lastIndex;
-    }
-    if (last < part.length) {
-      out.push(part.slice(last));
-    }
-    return <React.Fragment key={idx}>{out}</React.Fragment>;
+        })}
+      </React.Fragment>
+    );
   });
 }
 
@@ -169,21 +198,31 @@ function renderLinesWithLists(block: string, resolvedMentions: Set<string>, keyP
 }
 
 function renderRichBody(text: string, resolvedMentions: Set<string>): React.ReactNode {
-  const blocks = text.split(/(```[\s\S]*?```)/g);
+  const blocks = splitBlocks(text);
   return blocks.map((block, i) => {
-    if (block.startsWith("```") && block.endsWith("```") && block.length >= 6) {
-      const inner = block.slice(3, -3);
-      const firstNl = inner.indexOf("\n");
-      const lang = firstNl >= 0 ? inner.slice(0, firstNl).trim() : "";
-      const code = firstNl >= 0 ? inner.slice(firstNl + 1) : inner;
+    if (block.type === "code") {
       return (
         <pre key={i} className="code-block">
-          {lang && <div className="code-lang">{lang}</div>}
-          <code>{code}</code>
+          {block.lang && <div className="code-lang">{block.lang}</div>}
+          <code>{block.content}</code>
         </pre>
       );
     }
-    return <React.Fragment key={i}>{renderLinesWithLists(block, resolvedMentions, `b${i}`)}</React.Fragment>;
+    if (block.type === "display-math") {
+      return (
+        <div
+          key={i}
+          className="math-display"
+          title={block.expr.trim()}
+          dangerouslySetInnerHTML={{ __html: renderLatex(block.expr, true) }}
+        />
+      );
+    }
+    const trimmed = block.content.replace(/^\n+|\n+$/g, (m) =>
+      i === 0 || i === blocks.length - 1 ? "" : m.length > 1 ? "\n" : ""
+    );
+    if (!trimmed) return null;
+    return <React.Fragment key={i}>{renderLinesWithLists(trimmed, resolvedMentions, `b${i}`)}</React.Fragment>;
   });
 }
 

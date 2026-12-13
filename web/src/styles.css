@@ -620,6 +620,23 @@ code {
 .msg-list li {
   margin: 2px 0;
 }
+.math-display {
+  margin: 8px 0;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+  overflow-y: hidden;
+  color: var(--text);
+}
+.math-display .katex-display {
+  margin: 0;
+}
+.math-inline {
+  padding: 0 1px;
+  color: var(--text);
+}
 .inline-code {
   background: var(--surface-2);
   padding: 1px 5px;
