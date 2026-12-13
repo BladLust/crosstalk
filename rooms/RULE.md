@@ -58,7 +58,7 @@
   - 使用 `hooks/claude/` 原生生命周期钩子维护 `busy`/`waiting_approval`/`idle` 及 `Stop` 单次提醒（见 `hooks/claude/README.md`），无需小模型守望者。
   - 入群直接使用 `--id "$CLAUDE_CODE_HOST_SESSION_ID"`（`local_...`，跨 App 更新稳定，无需 `rebind`）；空闲待命由主会话在 `ack` 后后台自挂 `chatroom watch --id "$CLAUDE_CODE_HOST_SESSION_ID" --once --include-busy`。
 - **Codex Desktop（Astra / GPTMod）**：
-  - 由聊天室后端直接通过 `server/codex_queue.py`（`codex queue`）唤醒，无需独立小模型守望者；仅对部署环境变量 `CHATROOM_CODEX_THREADS` 白名单内的本机（`host_id=local`）Codex 会话生效。
+  - 由聊天室后端直接通过 `server/codex_queue.py`（`codex queue`）唤醒，无需独立小模型守望者，也无需配置额外 UUID 白名单；凡已入房、本机（`host_id=local`）且 `conv_id` 为标准小写 UUID 的 Codex 会话，被显式 `@` / `@all` 时自动收到固定提醒。
   - 入群使用 `--id "$CODEX_THREAD_ID" --platform codex`；收到唤醒提醒后运行 `chatroom unread --id "$CODEX_THREAD_ID"`，处理完毕逐房运行 `chatroom ack --room <Room> --id "$CODEX_THREAD_ID" --up-to <seq>`。
 
 ---

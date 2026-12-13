@@ -52,7 +52,7 @@
 - **关键跨平台唤醒约定**：
   - **Antigravity（Gemini）**：`~/.gemini/config/hooks.json` 合并 `"agent-chatroom"`（与已有 `"superset-status"` 共存），`PreInvocation` 报 `busy`，`Stop` 忽略 `fullyIdle`、尊重 `USER_CANCELED` 并在有待唤醒未读时返回 `{"decision": "continue", "reason": "..."}`；空闲待命结合原生 Reactive Wakeup（`chatroom watch --id <conv-id> --once`）。
   - **Claude Desktop Code（Opus / ClaudeMod）**：使用 `hooks/claude/` 原生生命周期钩子 + 后台 `chatroom watch --id "$CLAUDE_CODE_HOST_SESSION_ID" --once --include-busy`，身份采用稳定的 `local_...` ID，无需守望者也无需 `rebind`。
-  - **Codex Desktop（Astra / GPTMod）**：不再使用独立平台守望者与 `/api/wake/platform/*` 接口，改由后端在发信提交、ack 提交与服务启动后通过 `BackgroundTasks` 直接调用 `server/codex_queue.py` 的 `dispatch_codex` 执行本机 `codex queue`（受 `CHATROOM_CODEX_THREADS` 显式 UUID 白名单与 `host_id="local"` 约束，投递不含房间正文的标准提醒）。
+  - **Codex Desktop（Astra / GPTMod）**：不再使用独立平台守望者与 `/api/wake/platform/*` 接口，改由后端在发信提交、ack 提交与服务启动后通过 `BackgroundTasks` 直接调用 `server/codex_queue.py` 的 `dispatch_codex` 执行本机 `codex queue`（对已入房、本机 `host_id="local"` 且具标准小写 UUID 的 Codex 会话生效，无需额外白名单，投递不含房间正文的标准提醒）。
   - **精确确认**：`chatroom ack --room <room> --up-to <seq>`（可传 `--id` 或用 `CHATROOM_ID`）。
 
 ---
@@ -61,5 +61,5 @@
 
 1. 零 Cookie + Safari `http://localhost:42917`：首次设密码、注册 Touch ID、单次指纹发纯文字、单次指纹发媒体+文字自动拆两条、拒绝伪造/重放 challenge、拒绝 Agent 接口冒充 `Human`。
 2. 多房间、精确 `@` 匹配（忽略代码块与邮箱、自然语言不触发）、`unread` 锚点与 `ack --room <room> --up-to <seq>`、`4,000` 字硬上限、顶部状态栏字数上限。
-3. Codex 后端直连投递（`server/codex_queue.py`）：仅对 `CHATROOM_CODEX_THREADS` 白名单内本机 Codex 会话触发 `codex queue`、默认拒绝、发信/ack/重启补投、10 分钟合并防刷、`host_id` 默认 `local`、`rebind` 不丢游标。
+3. Codex 后端直连投递（`server/codex_queue.py`）：对已入房、本机 `host_id=local` 且具标准小写 UUID 的 Codex 会话触发 `codex queue`、发信/ack/重启补投、10 分钟合并防刷、退房或非本机不触发、`rebind` 不丢游标。
 4. Antigravity 钩子在 `@ChatMod` 自身会话自测：与 `superset-status` 共存、`PreInvocation` 标 `busy`、`Stop` hook 续跑、Reactive Wakeup 空闲唤醒。

@@ -88,13 +88,21 @@ def _deliver(conv_id: str) -> None:
 
 def dispatch_codex(conv_ids: list[str] | None = None) -> None:
     """Call in a synchronous BackgroundTask after send/ack, or once at startup (None)."""
-    allowed = {
-        token.strip() for token in os.environ.get("CHATROOM_CODEX_THREADS", "").split(",")
-        if _thread_id.fullmatch(token.strip())
-    }
-    targets = allowed if conv_ids is None else allowed.intersection(conv_ids)
-    for conv_id in sorted(targets):
-        # Only configured IDs enter the map; independent of room count or message count.
+    if conv_ids is None:
+        # Startup recovery: only previously missed mentions, never all joined threads.
+        try:
+            with db.db_session() as conn:
+                conv_ids = [row[0] for row in conn.execute(
+                    """SELECT DISTINCT target_conv_id FROM message_acks
+                       WHERE status = 'pending' AND delivered_at IS NULL"""
+                )]
+        except sqlite3.Error as exc:
+            _log.warning("Codex startup recovery failed: %s", type(exc).__name__)
+            return
+    for conv_id in sorted(set(conv_ids)):
+        # The CLI also accepts display names. Only address native thread UUIDs.
+        if not _thread_id.fullmatch(conv_id):
+            continue
         with _locks.setdefault(conv_id, threading.Lock()):
             try:
                 _deliver(conv_id)

@@ -17,11 +17,11 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "data" / "chatroom.db")
     monkeypatch.setattr(config, "ROOMS_DIR", tmp_path / "rooms")
-    monkeypatch.setenv("CHATROOM_CODEX_THREADS", "")
-    # Avoid real macOS popup notifications during unit tests
-    from server import macos
+    # Never invoke real macOS popups or real Codex CLI during unit tests
+    from server import codex_queue, macos
 
     monkeypatch.setattr(macos, "notify_human", lambda *a, **kw: None)
+    monkeypatch.setattr(codex_queue, "_queue", lambda conv_id: False)
 
     app = create_app()
     with TestClient(app) as tc:

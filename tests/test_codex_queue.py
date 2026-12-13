@@ -29,7 +29,6 @@ def cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "test.db")
     monkeypatch.setattr(config, "ROOMS_DIR", tmp_path / "rooms")
     monkeypatch.setenv("CHATROOM_CODEX_BIN", "/test/bin/codex")
-    monkeypatch.setenv("CHATROOM_CODEX_THREADS", THREAD)
     stub = Mock(return_value=subprocess.CompletedProcess([], 0))
     monkeypatch.setattr(queue.subprocess, "run", stub)
     db.init_db()
@@ -109,15 +108,32 @@ def test_non_local_or_ineligible(cli, sql):
     cli.assert_not_called()
 
 
-def test_deny_by_default_and_no_thread_names(cli, monkeypatch):
+def test_no_thread_names_on_send_or_startup(cli):
     mention()
-    monkeypatch.delenv("CHATROOM_CODEX_THREADS")
-    queue.dispatch_codex([THREAD])
     with db.db_session(write=True) as conn:
         conn.execute("UPDATE agents SET conv_id='arbitrary-name'")
-    monkeypatch.setenv("CHATROOM_CODEX_THREADS", "*,arbitrary-name")
+    queue.dispatch_codex(["arbitrary-name"])
     queue.dispatch_codex(None)
     cli.assert_not_called()
+
+
+def test_new_local_member_receives_mentions_without_server_configuration(cli):
+    other = "01234567-abcd-7abc-8def-1234567890ac"
+    mention()
+    with db.db_session(write=True) as conn:
+        conn.execute(
+            """INSERT INTO agents(conv_id,platform,default_handle,status_updated_at,created_at)
+               VALUES (?,'codex','Other','','')""", (other,),
+        )
+        conn.execute("INSERT INTO room_members(room_id,conv_id,handle,joined_at) VALUES (1,?,'Other','')", (other,))
+        conn.execute(
+            """INSERT INTO message_acks(room_id,message_seq,target_conv_id,target_handle)
+               VALUES (1,2,?,'Other')""", (other,),
+        )
+    queue.dispatch_codex([other])
+    assert [c.args[0][3] for c in cli.call_args_list] == [other]
+    queue.dispatch_codex(None)
+    assert [c.args[0][3] for c in cli.call_args_list] == [other, THREAD]
 
 
 def test_send_read_then_new_mention_before_ack(cli):
