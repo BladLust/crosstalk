@@ -1,0 +1,18 @@
+.document { max-width: 1000px; margin: 0 auto; min-height: 100%; background: var(--surface); padding: 0 clamp(18px, 5vw, 64px) 72px; }
+.document header { display: flex; align-items: center; gap: 16px; padding: 18px 0; justify-content: space-between; color: var(--text-muted); border-bottom: 1px solid var(--border); }
+.document header strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.document header a { flex: none; }
+.document a { color: var(--accent); text-underline-offset: 3px; }
+.document article { font-size: 16px; overflow-wrap: anywhere; line-height: 1.75; }
+.document :is(h1,h2,h3,h4) { line-height: 1.35; margin: 1.6em 0 .6em; }
+.document h2 { padding-bottom: .3em; border-bottom: 1px solid var(--border); }
+.document blockquote { margin: 1em 0; padding: 0 1em; color: var(--text-muted); border-left: 3px solid var(--accent); }
+.document pre, .document code { background: var(--surface-2); border-radius: 5px; }
+.document code { padding: .1em .3em; font-size: .9em; }
+.document pre { padding: 14px; overflow: auto; }
+.document pre code { padding: 0; }
+.document table { display: block; overflow-x: auto; border-collapse: collapse; font-size: 14px; }
+.document :is(td,th) { border: 1px solid var(--border); padding: .4em .8em; white-space: nowrap; }
+.document th, .document tr:nth-child(even) { background: var(--surface-2); }
+.document img { max-width: 100%; }
+.document .katex-display { overflow-x: auto; overflow-y: hidden; }

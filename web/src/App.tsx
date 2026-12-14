@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { AuthModal } from "./components/AuthModal";
 import { BoardBar } from "./components/BoardBar";
@@ -70,6 +70,17 @@ export const App: React.FC = () => {
   const [touchIdReady, setTouchIdReady] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const resize = () => {
+      el.style.height = "auto";
+      if (el.value) el.style.height = `${el.scrollHeight}px`;
+    };
+    resize();
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, [text, activeSlug]);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const activeSlugRef = useRef(activeSlug);
   activeSlugRef.current = activeSlug;

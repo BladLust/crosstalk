@@ -252,6 +252,7 @@ const FileChip: React.FC<{ fileRef: FileRef }> = ({ fileRef }) => {
   };
 
   const isProtected = Boolean(fileRef.protected);
+  const preview = !isProtected && fileRef.exists && !fileRef.is_dir && /\.(md|markdown)$/i.test(fileRef.name);
 
   return (
     <div className={`file-chip ${isProtected ? "file-chip-protected" : ""}`} title={fileRef.path}>
@@ -261,7 +262,12 @@ const FileChip: React.FC<{ fileRef: FileRef }> = ({ fileRef }) => {
           <path d="M9 1.8V5.2h3.5" />
         </svg>
       </span>
-      <span className="file-chip-name">{fileRef.name}</span>
+      {preview ? (
+        <a className="file-chip-name" href={api.markdownUrl(fileRef.path)}
+           target="_blank" rel="noopener noreferrer" title="在新标签页预览 Markdown">
+          {fileRef.name}
+        </a>
+      ) : <span className="file-chip-name">{fileRef.name}</span>}
       {isProtected && (
         <span className="file-protected-tag" title="受保护的系统或凭证目录，聊天室接口禁止读取">
           受保护
@@ -289,9 +295,9 @@ const FileChip: React.FC<{ fileRef: FileRef }> = ({ fileRef }) => {
               target="_blank"
               rel="noopener noreferrer"
               className="chip-btn"
-              title="在新标签页打开"
+              title={preview ? "在新标签页查看 Markdown 原文" : "在新标签页打开"}
             >
-              新标签
+              {preview ? "原文" : "新标签"}
             </a>
           </>
         )}
@@ -319,6 +325,7 @@ interface Props {
 export const MessageItem: React.FC<Props> = ({ msg, highlighted }) => {
   const [copiedMedia, setCopiedMedia] = useState<string | null>(null);
   const isHuman = msg.verified_human || msg.sender_role === "human";
+  const isAlarm = Boolean(msg.mentions?.alarm_id && !msg.sender_conv_id && !isHuman);
   const resolvedSet = new Set((msg.mentions?.resolved || []).map((h) => h.toLowerCase()));
 
   const copyPath = async (p: string) => {
@@ -339,7 +346,9 @@ export const MessageItem: React.FC<Props> = ({ msg, highlighted }) => {
       {/* Server-isolated sender metadata header */}
       <header className="msg-header">
         <div className="msg-sender-group">
-          {isHuman ? (
+          {isAlarm ? (
+            <span className="sender-badge agent-badge">系统 · 闹钟</span>
+          ) : isHuman ? (
             <span className="sender-badge human-badge" title="服务端逐条验证的人类账号">
               <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
                 <path d="M8 1.2 2.5 3.6v4.1c0 3.4 2.3 6.2 5.5 7.1 3.2-.9 5.5-3.7 5.5-7.1V3.6L8 1.2Zm-1 9.5L4.7 8.4l1-1L7 8.7l3.3-3.4 1 1L7 10.7Z" />
@@ -411,7 +420,7 @@ export const MessageItem: React.FC<Props> = ({ msg, highlighted }) => {
         ) : (
           <>
             {msg.text_body && (
-              <div className="msg-text">{renderRichBody(msg.text_body, resolvedSet)}</div>
+              <div className="msg-text">{isAlarm ? msg.text_body : renderRichBody(msg.text_body, resolvedSet)}</div>
             )}
             {msg.file_refs.length > 0 && (
               <div className="file-chip-list">

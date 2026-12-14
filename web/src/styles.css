@@ -705,6 +705,8 @@ code {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+a.file-chip-name { color: var(--accent); text-decoration: none; }
+a.file-chip-name:hover { text-decoration: underline; }
 .file-chip-size {
   color: var(--text-muted);
   font-size: 11px;
@@ -905,7 +907,9 @@ code {
   font-family: inherit;
   font-size: 14px;
   min-height: 54px;
-  max-height: 220px;
+  line-height: 1.5;
+  max-height: min(45vh, 560px);
+  overflow-y: auto;
 }
 .composer-toolbar {
   display: flex;

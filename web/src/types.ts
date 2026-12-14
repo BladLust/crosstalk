@@ -65,6 +65,7 @@ export interface ChatMessage {
   file_refs: FileRef[];
   media_items: MediaItem[];
   mentions: {
+    alarm_id?: number;
     raw?: string[];
     resolved?: string[];
     is_all?: boolean;

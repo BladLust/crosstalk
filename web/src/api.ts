@@ -137,6 +137,7 @@ export const api = {
       body: JSON.stringify({ path }),
     }),
   fileRawUrl: (path: string) => `/api/files/raw?path=${encodeURIComponent(path)}`,
+  markdownUrl: (path: string) => `/markdown?path=${encodeURIComponent(path)}`,
 
   setBoardItem: (
     slug: string,
