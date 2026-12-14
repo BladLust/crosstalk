@@ -508,6 +508,16 @@ def cmd_pending(args: argparse.Namespace) -> None:
         )
 
 
+def _check_server_health(base_url: str | None) -> bool:
+    url = get_base_url(base_url) + "/api/health"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 def cmd_watch(args: argparse.Namespace) -> None:
     timeout_param = args.timeout
     retry_interval = 0.0 if args.no_retry else max(0.0, float(args.retry_interval))
@@ -531,6 +541,34 @@ def cmd_watch(args: argparse.Namespace) -> None:
             remaining_timeout = max(1, int(rem))
             http_timeout = rem + 15.0
 
+        # While recovering from an outage, verify /api/health BEFORE entering blocking /wait
+        # so outage_started is cleared as soon as the server comes back up (even if /wait then
+        # holds open for hours until the next restart).
+        if outage_started is not None:
+            if _check_server_health(args.url):
+                outage_started = None
+            else:
+                now = time.monotonic()
+                if max_retry_seconds > 0 and (now - outage_started) >= max_retry_seconds:
+                    print(
+                        f"Error: chatroom 服务持续不可达超过 {int(max_retry_seconds)}s (health check failed)",
+                        file=sys.stderr,
+                    )
+                    sys.exit(2)
+                sleep_for = retry_interval
+                if overall_deadline is not None:
+                    rem = overall_deadline - now
+                    if rem <= 0:
+                        data = {"woken": False, "timed_out": True, "items": []}
+                        if args.json:
+                            print(json.dumps(data, ensure_ascii=False, indent=2), flush=True)
+                        else:
+                            print("Watch ended without wake event.", flush=True)
+                        return
+                    sleep_for = min(sleep_for, rem)
+                time.sleep(sleep_for)
+                continue
+
         conv_id = resolve_conv_id(args.id)
         qs = urllib.parse.urlencode(
             {
@@ -545,6 +583,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
         req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
         transient_error: str | None = None
         data: dict[str, Any] | None = None
+        attempt_started = time.monotonic()
 
         try:
             with urllib.request.urlopen(req, timeout=http_timeout) as resp:
@@ -553,6 +592,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 outage_started = None
                 retried_500 = False
         except urllib.error.HTTPError as e:
+            if (time.monotonic() - attempt_started) >= 2.0:
+                retried_500 = False
             # Uvicorn may return HTTP 500 for the in-flight GET when its graceful
             # shutdown timeout cancels a long poll. Don't mask a persistent 500.
             if retry_interval > 0 and (e.code in (502, 503, 504) or (e.code == 500 and not retried_500)):

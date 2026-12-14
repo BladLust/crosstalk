@@ -239,8 +239,9 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
         assert w_data["woken"] is True
         assert w_data["items"][0]["trigger_seqs"] == [3]
 
-        # Ack #3, start a new watcher with short retry-interval, restart the server mid-watch,
-        # then send #4 and verify the watcher survives the restart and wakes cleanly!
+        # Ack #3, start a new watcher with short retry-interval and max-retry-seconds=2.0,
+        # restart the server TWICE separated by >2.0s (regression test for stale outage_started),
+        # then send #4 and verify the watcher survives both restarts and wakes cleanly!
         assert _run_cli(["ack", "--room", "RLGrasp", "--id", "agy-chatmod-1", "--up-to", "3"], base_url).returncode == 0
         watcher2 = subprocess.Popen(
             [
@@ -251,9 +252,11 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
                 "agy-chatmod-1",
                 "--once",
                 "--timeout",
-                "15",
+                "25",
                 "--retry-interval",
-                "0.3",
+                "0.25",
+                "--max-retry-seconds",
+                "2.0",
                 "--json",
             ],
             env={**os.environ, "CHATROOM_URL": base_url},
@@ -261,36 +264,37 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
             stderr=subprocess.PIPE,
             text=True,
         )
-        time.sleep(0.4)
-        srv.terminate()
-        srv.wait(timeout=5)
-        time.sleep(0.4)
-        assert watcher2.poll() is None, watcher2.communicate(timeout=1)
+        for restart_idx in range(2):
+            time.sleep(0.4 if restart_idx == 0 else 2.4)
+            srv.terminate()
+            srv.wait(timeout=5)
+            time.sleep(0.3)
+            assert watcher2.poll() is None, (restart_idx, watcher2.communicate(timeout=1))
 
-        # Bring server back up on same port & DB
-        srv = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "uvicorn",
-                "server.app:app",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                "--timeout-graceful-shutdown",
-                "1",
-            ],
-            cwd=str(PROJECT_ROOT),
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
-            if _run_cli(["rooms"], base_url).returncode == 0:
-                break
-            time.sleep(0.15)
+            # Bring server back up on same port & DB
+            srv = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "uvicorn",
+                    "server.app:app",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--timeout-graceful-shutdown",
+                    "1",
+                ],
+                cwd=str(PROJECT_ROOT),
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                if _run_cli(["rooms"], base_url).returncode == 0:
+                    break
+                time.sleep(0.15)
         time.sleep(0.5)
         assert (
             _run_cli(
