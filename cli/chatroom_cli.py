@@ -6,6 +6,7 @@ import getpass
 import http.client
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -91,6 +92,8 @@ def format_message(msg: dict[str, Any], highlight_pending: bool = False) -> str:
     ts = msg["created_at"]
     if msg.get("verified_human") or msg.get("sender_role") == "human":
         who = f"VERIFIED_HUMAN: {msg['sender_handle']}"
+    elif msg.get("mentions", {}).get("alarm_id") and not msg.get("sender_conv_id"):
+        who = "SYSTEM: alarm"
     else:
         cid = msg.get("sender_conv_id") or ""
         short_cid = cid[:12] + ("…" if len(cid) > 12 else "")
@@ -511,6 +514,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
     max_retry_seconds = max(0.0, float(args.max_retry_seconds))
     overall_deadline = (time.monotonic() + timeout_param) if timeout_param > 0 else None
     outage_started: float | None = None
+    retried_500 = False
 
     while True:
         remaining_timeout = 0
@@ -547,9 +551,14 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 raw = resp.read().decode("utf-8")
                 data = json.loads(raw) if raw else {}
                 outage_started = None
+                retried_500 = False
         except urllib.error.HTTPError as e:
-            if e.code in (502, 503, 504) and retry_interval > 0:
+            # Uvicorn may return HTTP 500 for the in-flight GET when its graceful
+            # shutdown timeout cancels a long poll. Don't mask a persistent 500.
+            if retry_interval > 0 and (e.code in (502, 503, 504) or (e.code == 500 and not retried_500)):
+                retried_500 |= e.code == 500
                 transient_error = f"HTTP {e.code}"
+                e.close()
             else:
                 raw = e.read().decode("utf-8", errors="replace")
                 try:
@@ -628,10 +637,82 @@ def cmd_mark_delivered(args: argparse.Namespace) -> None:
     print(json.dumps(data, ensure_ascii=False) if args.json else f"Marked delivered: {data['updated']} rows")
 
 
+def duration(value: str) -> int:
+    match = re.fullmatch(r"([1-9][0-9]*)([smhd]?)", value)
+    if not match:
+        raise argparse.ArgumentTypeError("请输入正整数秒或 30s / 40m / 4h / 1d")
+    return int(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]]
+
+
+def cmd_alarm(args: argparse.Namespace) -> None:
+    op = args.alarm_cmd
+    cid = resolve_conv_id(args.id) if op != "trigger" else None
+    slug = args.room or resolve_room(None, cid, args.url)
+    path = f"/api/rooms/{urllib.parse.quote(slug, safe='')}/alarms"
+    if op == "trigger":
+        data = api_request("POST", path + "/trigger", {"name": args.value, "event_id": args.event_id}, args.url)
+    elif op == "list":
+        query = urllib.parse.urlencode({"conv_id": cid, "history": str(args.history).lower()})
+        data = api_request("GET", path + "?" + query, base_url=args.url)
+    elif op == "cancel":
+        query = urllib.parse.urlencode({"conv_id": cid})
+        data = api_request("DELETE", f"{path}/{args.value}?{query}", base_url=args.url)
+    else:
+        key = {"in": "after", "on": "name"}.get(op, op)
+        data = api_request("POST", path, {
+            "conv_id": cid, "target": args.to, "message": args.message, key: args.value,
+            "count": getattr(args, "count", None), "timeout": getattr(args, "timeout", None),
+        }, args.url)
+    if args.json or op == "trigger":
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    items = data["alarms"] if op == "list" else [data]
+    if not items:
+        print("No alarms.")
+    for job in items:
+        details = " ".join(f"{k}={job[k]}" for k in (
+            "next_at", "name", "period", "remaining", "last_result", "reason"
+        ) if job[k] is not None)
+        print(f"#{job['id']} {job['state']} {job['room']} → @{job['target']} {details} {job['message']}")
+
+
+def add_alarm_commands(sub) -> None:
+    parser = sub.add_parser("alarm", help="Schedule a one-shot, recurring or named wake")
+    alarms = parser.add_subparsers(dest="alarm_cmd", required=True)
+    for op, hint in (
+        ("in", "Wake after 40m / 4h / 30s"), ("at", "Wake at HH:MM (Taipei) or ISO datetime"),
+        ("every", "Wake periodically, optionally --count N times"),
+        ("on", "Wait for a named trigger"), ("trigger", "Signal a name in --room"),
+        ("list", "List active alarms"), ("cancel", "Cancel an alarm by ID"),
+    ):
+        cmd = alarms.add_parser(op, help=hint)
+        cmd.set_defaults(func=cmd_alarm)
+        cmd.add_argument("--room", required=op == "trigger")
+        cmd.add_argument("--json", action="store_true")
+        if op != "trigger":
+            cmd.add_argument("--id", help="Your conversation ID (or CHATROOM_ID)")
+        if op == "list":
+            cmd.add_argument("--history", action="store_true")
+        else:
+            cmd.add_argument("value", metavar={"cancel": "ID", "trigger": "NAME", "on": "NAME",
+                "at": "TIME"}.get(op, "DURATION"), type={"in": duration, "every": duration,
+                "cancel": int}.get(op, str))
+        if op in ("in", "at", "every", "on"):
+            cmd.add_argument("--to", help="Target member handle (default: self)")
+            cmd.add_argument("--message", "-m", default="", help="Optional short reminder")
+        if op == "every":
+            cmd.add_argument("--count", type=int)
+        if op == "on":
+            cmd.add_argument("--timeout", type=duration, help="Report a missed signal after this duration")
+        if op == "trigger":
+            cmd.add_argument("--event-id", help="Idempotency key for retried requests")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="chatroom", description="Agent Chatroom CLI")
     p.add_argument("--url", default=None, help="Override chatroom server URL (default http://127.0.0.1:42917)")
     sub = p.add_subparsers(dest="cmd", required=True)
+    add_alarm_commands(sub)
 
     sp = sub.add_parser("serve", help="Start the local Agent Chatroom server")
     sp.add_argument("--host", default=os.environ.get("CHATROOM_HOST", DEFAULT_HOST))

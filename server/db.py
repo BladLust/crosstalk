@@ -147,6 +147,37 @@ CREATE TABLE IF NOT EXISTS message_acks (
 CREATE INDEX IF NOT EXISTS idx_message_acks_target_status
     ON message_acks(target_conv_id, status);
 
+CREATE TABLE IF NOT EXISTS alarms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id INTEGER NOT NULL REFERENCES rooms(id),
+    creator TEXT NOT NULL REFERENCES agents(conv_id) ON UPDATE CASCADE,
+    target TEXT NOT NULL REFERENCES agents(conv_id) ON UPDATE CASCADE,
+    message TEXT NOT NULL,
+    name TEXT,
+    next_at REAL,
+    period INTEGER,
+    remaining INTEGER,
+    state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','done','cancelled'))
+);
+CREATE INDEX IF NOT EXISTS alarm_clock ON alarms(state,next_at);
+CREATE INDEX IF NOT EXISTS alarm_signal ON alarms(room_id,name,state);
+
+CREATE TABLE IF NOT EXISTS alarm_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    alarm_id INTEGER NOT NULL REFERENCES alarms(id),
+    due_at REAL NOT NULL,
+    state TEXT NOT NULL DEFAULT 'sending' CHECK(state IN ('sending','sent','missed')),
+    reason TEXT,
+    UNIQUE(alarm_id,due_at)
+);
+
+CREATE TABLE IF NOT EXISTS alarm_signals (
+    room_id INTEGER NOT NULL REFERENCES rooms(id),
+    name TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY(room_id,name,event_id)
+);
+
 CREATE TABLE IF NOT EXISTS human_alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,

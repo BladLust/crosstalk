@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, codex_queue, config, db, macos, mentions
+from . import alarms, auth, codex_queue, config, db, macos, mentions
 from .events import broker
 
 ROOM_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
@@ -247,6 +247,7 @@ def _query_agent_pending(
         JOIN room_members rm ON rm.room_id = ma.room_id AND rm.conv_id = ma.target_conv_id
         JOIN messages m ON m.room_id = ma.room_id AND m.seq = ma.message_seq
         WHERE ma.target_conv_id = ? AND ma.status = 'pending' AND r.archived = 0
+          AND NOT (m.sender_role='agent' AND m.sender_conv_id IS NULL AND m.sender_handle='System')
         ORDER BY ma.room_id ASC, ma.message_seq ASC
         """,
         (conv_id,),
@@ -424,11 +425,15 @@ class MarkDeliveredReq(BaseModel):
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     broker.reset_shutdown()
     db.init_db()
+    scheduler = _app.state.alarms = alarms.Scheduler()
+    runner = asyncio.create_task(scheduler.run())
     threading.Thread(target=codex_queue.dispatch_codex, args=(None,), daemon=True).start()
     try:
         yield
     finally:
         broker.begin_shutdown()
+        await scheduler.close()
+        await runner
 
 
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1", "testserver"}
@@ -485,6 +490,7 @@ def _validate_servable_file(raw_path: str) -> Path:
 
 def create_app() -> FastAPI:
     app = FastAPI(title="Agent Chatroom", version="0.1.0", lifespan=lifespan)
+    app.include_router(alarms.router)
 
     @app.exception_handler(HTTPException)
     async def utf8_http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
@@ -1062,7 +1068,11 @@ def create_app() -> FastAPI:
         return {"ok": True, "conv_id": conv_id, "status": status, "status_updated_at": now}
 
     @app.get("/api/agents/{conv_id}/unread")
-    def get_agent_unread(conv_id: str, room: str | None = None) -> dict[str, Any]:
+    async def get_agent_unread(conv_id: str, request: Request, room: str | None = None) -> dict[str, Any]:
+        await request.app.state.alarms.before_read(conv_id)
+        return await asyncio.to_thread(read_unread, conv_id, room)
+
+    def read_unread(conv_id: str, room: str | None) -> dict[str, Any]:
         with db.db_session() as conn:
             agent_row = conn.execute("SELECT * FROM agents WHERE conv_id = ?", (conv_id,)).fetchone()
             if agent_row is None:
@@ -1690,7 +1700,7 @@ def create_app() -> FastAPI:
         deadline = (asyncio.get_running_loop().time() + timeout) if timeout > 0 else None
         try:
             while True:
-                if broker.shutting_down:
+                if broker.shutting_down or await request.is_disconnected():
                     return {"woken": False, "disconnected": True, "items": []}
                 ev.clear()
                 with db.db_session() as conn:
@@ -1698,11 +1708,10 @@ def create_app() -> FastAPI:
                 if res.get("registered"):
                     agent = res["agent"]
                     ready = (not only_idle) or (agent["status"] != "busy")
+                    if ready:
+                        request.app.state.alarms.collect(conv_id, ev, res)
                     if ready and res["items"]:
                         return {"woken": True, **res}
-                if broker.shutting_down or await request.is_disconnected():
-                    return {"woken": False, "disconnected": True, "items": []}
-
                 wait_slice = 25.0
                 if deadline is not None:
                     remaining = deadline - asyncio.get_running_loop().time()

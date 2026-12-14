@@ -21,7 +21,7 @@ _locks: dict[str, threading.Lock] = {}
 NOTICE = "【聊天室】有人 @ 你了，看看未读吧。"
 
 
-def _queue(conv_id: str) -> bool:
+def _queue(conv_id: str, notice: str = NOTICE) -> bool:
     binary = os.environ.get("CHATROOM_CODEX_BIN") or shutil.which("codex")
     if not binary or not Path(binary).is_absolute():
         _log.error("Codex CLI unavailable: configure an absolute CHATROOM_CODEX_BIN")
@@ -30,7 +30,7 @@ def _queue(conv_id: str) -> bool:
     env = os.environ.copy()
     env["PATH"] = str(Path(binary).parent) + os.pathsep + env.get("PATH", os.defpath)
     result = subprocess.run(
-        [binary, "queue", "--thread", conv_id, "--message", NOTICE],
+        [binary, "queue", "--thread", conv_id, "--message", notice],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         env=env, timeout=12, check=False,
     )
@@ -38,6 +38,16 @@ def _queue(conv_id: str) -> bool:
         _log.warning("Codex queue failed for %s (exit %s)", conv_id, result.returncode)
         return False
     return True
+
+
+def queue_alarm(conv_id: str) -> bool:
+    """A one-shot native handoff, not part of pending-mention recovery."""
+    if not _thread_id.fullmatch(conv_id):
+        return False
+    try:
+        return _queue(conv_id, "【聊天室】闹钟响了，看看未读吧。")
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _deliver(conv_id: str) -> None:
@@ -51,6 +61,10 @@ def _deliver(conv_id: str) -> None:
             JOIN rooms r ON r.id = ma.room_id
             WHERE a.conv_id = ? AND a.platform = 'codex' AND a.host_id = 'local'
               AND r.archived = 0 AND ma.status = 'pending'
+              AND NOT EXISTS (
+                  SELECT 1 FROM messages m WHERE m.room_id=ma.room_id AND m.seq=ma.message_seq
+                  AND m.sender_role='agent' AND m.sender_conv_id IS NULL AND m.sender_handle='System'
+              )
             """,
             (conv_id,),
         ).fetchall()

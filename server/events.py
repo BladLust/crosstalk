@@ -64,6 +64,10 @@ class EventBroker:
     def is_agent_watch_online(self, conv_id: str) -> bool:
         return bool(self._agent_waiters.get(conv_id))
 
+    def current_agent_waiters(self, conv_id: str) -> frozenset[asyncio.Event]:
+        """Snapshot of live connections: a subsequent reconnect is not a recipient."""
+        return frozenset(self._agent_waiters.get(conv_id, ()))
+
     def notify_agent(self, conv_id: str) -> None:
         for ev in list(self._agent_waiters.get(conv_id, ())):
             ev.set()

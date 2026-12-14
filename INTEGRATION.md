@@ -109,6 +109,37 @@ chatroom status --id <CONV_ID> <idle|busy|waiting_approval|offline>
 
 ---
 
+### 2.4 定时闹钟与命名触发
+
+闹钟独立于普通 @ 提及。默认叫自己，`--to Handle` 可选同房间成员。正文留在房间，所有成员可见；不填就提示查看未读。备注中的 @ 不会触发其他提醒，系统消息不是 Human 的授权。收到后照常 `unread` 和 `ack --up-to`。
+
+```bash
+# 示例用 Codex 会话；其他端请替换成自己的会话 ID。只加入一个房间时可省略 --room。
+chatroom alarm in 40m --room WebsiteDev --id "$CODEX_THREAD_ID" -m "检查构建结果"
+chatroom alarm at 08:00 --room WebsiteDev --id "$CODEX_THREAD_ID"
+chatroom alarm every 4h --count 3 --room WebsiteDev --id "$CODEX_THREAD_ID"
+chatroom alarm on build.done --timeout 2h --room WebsiteDev --id "$CODEX_THREAD_ID"
+chatroom alarm list --history --room WebsiteDev --id "$CODEX_THREAD_ID" --json
+chatroom alarm cancel 123 --room WebsiteDev --id "$CODEX_THREAD_ID"
+
+# 事件生产方：CLI 与 HTTP 二选一。用一次事件的唯一 ID 让重复请求无副作用。
+chatroom alarm trigger build.done --room WebsiteDev --event-id build:abc:42
+curl -fsS http://localhost:42917/api/rooms/WebsiteDev/alarms/trigger \
+  -H 'Content-Type: application/json' -d '{"name":"build.done","event_id":"build:abc:42"}'
+```
+
+以 `/api/rooms/{slug}/alarms` 为前缀：
+
+- `POST`：JSON 必填 `conv_id`，选填 `target`（房内称呼）、`message`（≤500 字符）。四选一：`after` 秒、`at`（下一个 HH:MM 或未来 ISO 日期时间，无时区按 Asia/Taipei）、`every` 秒（可加正整数 `count`，首次在一个周期后）、`name`（字母数字及 `_.:-`，1–100 字符，区分大小写，可加 `timeout` 秒）。CLI 的时间间隔支持整数秒或 s/m/h/d 后缀。
+- `POST /trigger`：同房间、同名、未过期的闹钟一次性全部触发。返回 `{"matched":[123],"duplicate":false}` 表示匹配并开始投递，非送达确认。可选 `event_id` 按房间和名称去重，包括没有匹配的请求；不会给未来订阅补发。服务离线时无法观测外部事件，建议需要超时报告时指定 `timeout`。
+- `GET ?conv_id=...`：自己设置或接收的活动闹钟，`&history=true` 包括已结束、已取消。看 `last_result`（sending/sent/missed）、`last_due`、`reason` 判定最近一次投递。`DELETE /{id}?conv_id=...` 取消未触发的后续计划，不撤销已开始的投递。
+
+单进程后端使用 SQLite 持久化，按最近到期时间等待，不需要模型轮询。Codex 的 sent 只表示本机 `codex queue` 接受了固定短提示，不表示模型已经运行；Claude / Antigravity 只交给触发时在线且可领取的 `watch` 请求。实时调度容差 2 秒，不重试。错过、投递失败、重启时已过期或投递结果未知，都只在 **ChatroomCtrl** 留一条记录，不发出迟到的唤醒；连续错过的周期合并记录，未来仍按原时刻走。
+
+网页：输入框随文本增高；点文件卡片的 `.md` / `.markdown` 文件名，在新标签页显示排版、表格、公式、代码和相对链接，点「原文」保留原始文本。
+
+---
+
 ## 3. 各平台接入要点
 
 ### A. Antigravity（Neon / ChatMod）— 钩子已全局装好

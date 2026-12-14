@@ -265,7 +265,7 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
         srv.terminate()
         srv.wait(timeout=5)
         time.sleep(0.4)
-        assert watcher2.poll() is None, "watch exited prematurely during server restart"
+        assert watcher2.poll() is None, watcher2.communicate(timeout=1)
 
         # Bring server back up on same port & DB
         srv = subprocess.Popen(
@@ -304,6 +304,24 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
         w2_data = json.loads(w2_out)
         assert w2_data["woken"] is True
         assert w2_data["items"][0]["trigger_seqs"] == [4]
+
+        # Exercise the installed CLI contract against HTTP, without waking real threads.
+        owner = ["--id", "agy-chatmod-1", "--json"]
+        def alarm(*args):
+            r = _run_cli(["alarm", *args], base_url)
+            assert r.returncode == 0, r.stderr
+            return json.loads(r.stdout)
+
+        scheduled = alarm("every", "4h", "--count", "3", *owner)
+        assert scheduled["period"] == 14400 and scheduled["remaining"] == 3
+        assert alarm("cancel", str(scheduled["id"]), *owner)["state"] == "cancelled"
+        named = alarm("on", "ready", "--to", "Astra", "-m", "检查新报告", *owner)
+        assert named["target"] == "Astra" and named["message"] == "检查新报告"
+        assert alarm("list", *owner)["alarms"] == [named]
+        signal = ["trigger", "ready", "--room", "RLGrasp", "--event-id", "evt:2"]
+        assert alarm(*signal)["matched"] == [named["id"]]
+        assert alarm(*signal)["duplicate"]
+        assert alarm("list", *owner)["alarms"] == []
     finally:
         srv.terminate()
         try:
