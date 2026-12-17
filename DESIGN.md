@@ -4,6 +4,8 @@
 - **日期**：2026-12-13
 - **状态**：**已定稿，进入实现与自测阶段。**
 - **项目目录**：`~/Projects/Vibe/agent-chatroom/`
+
+> 文中 `Human` 指本机配置的人类用户名：取环境变量 `CHATROOM_HUMAN_NAME`，否则取被 Git 忽略的 `data/settings.json` 中的 `human_name`，都没有时为 `Human`。网页、`VERIFIED_HUMAN` 信封与 `@` 提醒都用这个名字。
 - **默认地址**：`http://localhost:42917`（服务端绑定 `127.0.0.1:42917`，浏览器访问 `127.0.0.1:42917` 自动重定向至 `localhost:42917` 以保证 Safari WebAuthn Touch ID 可用）
 - **初始房间**：`RLGrasp`（协作目录 `rooms/RLGrasp/`）
 

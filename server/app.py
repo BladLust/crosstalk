@@ -1237,7 +1237,7 @@ def create_app() -> FastAPI:
             if member is None:
                 raise HTTPException(
                     status_code=403,
-                    detail=f"会话 {conv_id} 未加入房间 {room_row['slug']}，请先由 Human 授权后 join",
+                    detail=f"会话 {conv_id} 未加入房间 {room_row['slug']}，请先由 {config.HUMAN_HANDLE} 授权后 join",
                 )
             if member["handle"].lower() in config.RESERVED_HANDLES:
                 raise HTTPException(status_code=403, detail="禁止使用保留名称发言")
@@ -1278,7 +1278,7 @@ def create_app() -> FastAPI:
         background_tasks: BackgroundTasks,
     ) -> dict[str, Any]:
         """
-        Human human send endpoint:
+        Human send endpoint:
         - ZERO cookies. Every call verifies Touch ID (single-use WebAuthn challenge) or password.
         - If both media_paths and text_body/file_refs are provided, atomically splits into:
             1) one pure media message
@@ -1646,7 +1646,7 @@ def create_app() -> FastAPI:
         broker.publish_sse("board_updated", {"room": board["room"], "board": board})
         return board
 
-    # ---- Human Alerts (@Human) ----
+    # ---- Human Alerts (@human) ----
 
     @app.get("/api/alerts")
     def list_alerts() -> dict[str, Any]:

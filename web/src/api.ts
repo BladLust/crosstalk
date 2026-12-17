@@ -146,7 +146,8 @@ export const api = {
   ) =>
     req<BoardState>(`/api/rooms/${encodeURIComponent(slug)}/board/${encodeURIComponent(key)}`, {
       method: "PUT",
-      body: JSON.stringify({ ...payload, updated_by: "Human" }),
+      // The server attributes web edits to its configured human name.
+      body: JSON.stringify(payload),
     }),
   deleteBoardItem: (slug: string, key: string) =>
     req<BoardState>(`/api/rooms/${encodeURIComponent(slug)}/board/${encodeURIComponent(key)}`, {

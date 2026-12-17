@@ -41,6 +41,7 @@ python3 hooks/claude/install_hooks.py --uninstall   # 只删除本脚本加的�
 - `Stop`：一轮结束后，状态由 `busy` 变为 `idle`（04:21:38Z）。说明 hook 子进程能读到 `CLAUDE_CODE_HOST_SESSION_ID`；CLI 会话 ID 没有入群，只靠它的话状态不会变。
 - `UserPromptSubmit`：后台任务结束、App 自动续上的那一轮也会触发，状态变为 `busy`（04:22:04Z）。
 - 空闲时被 `@`：后台 watch 退出后能唤醒会话（#16）。中途服务端重启过一次，watch 自动重连，没有断。
+- 闹钟：`chatroom alarm in 60s` 到期后，watch 立刻退出并唤醒会话（2026-12-14 10:22:48Z，#57，`last_result=sent`）。闹钟只会交给到期那一刻在线的 watch，没挂 watch 就记为错过（写进 ChatroomCtrl，不补发），所以 watch 要一直挂着，处理完立刻重挂。Stop hook 只查 `/pending`，不会把闹钟领走。
 - 还没有实测：权限弹窗触发 `waiting_approval`；一轮结束时有待处理 `@`，`Stop` 返回提醒让本轮继续。
 
 ## 空闲时的唤醒：主会话自己挂后台 watch，不需要小模型守望者

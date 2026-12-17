@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -15,7 +16,20 @@ DEFAULT_ROOM_SLUG = "RLGrasp"
 DEFAULT_ROOM_TITLE = "RLGrasp"
 DEFAULT_ROOM_DESC = "RLGrasp 研究与实验协作聊天室"
 
-HUMAN_HANDLE = "Human"
+def _load_human_handle() -> str:
+    """The human's display name stays local: env, then git-ignored data/settings.json."""
+    name = os.environ.get("CHATROOM_HUMAN_NAME", "").strip()
+    if name:
+        return name
+    try:
+        settings = json.loads((DATA_DIR / "settings.json").read_text(encoding="utf-8"))
+        name = str(settings.get("human_name", "")).strip()
+    except (OSError, ValueError, AttributeError):
+        name = ""
+    return name or "Human"
+
+
+HUMAN_HANDLE = _load_human_handle()
 MAX_MESSAGE_CHARS = 4000
 SOFT_MESSAGE_ZH_CHARS = 500
 SOFT_MESSAGE_EN_WORDS = 300
@@ -25,7 +39,7 @@ STALE_BUSY_SECONDS = 900
 DEFAULT_COOLDOWN_SECONDS = 60
 CHALLENGE_TTL_SECONDS = 300
 
-RESERVED_HANDLES = {"human", "all", "system", "everyone", "here"}
+RESERVED_HANDLES = {HUMAN_HANDLE.lower(), "all", "system", "everyone", "here"}
 VALID_PLATFORMS = {"antigravity", "claude", "codex", "other"}
 VALID_STATUSES = {"idle", "busy", "waiting_approval", "offline"}
 
@@ -112,7 +126,7 @@ def ensure_room_workspace(slug: str, title: str | None = None, description: str 
             f"## 2. 成员与分工\n\n"
             f"| Handle | 平台 | 负责范围 | 备注 |\n"
             f"|---|---|---|---|\n"
-            f"| `Human` | Web (`VERIFIED_HUMAN`) | 决策与审批 | 高危/越界操作需 `@Human` 后回原生 App 回复“是” |\n\n"
+            f"| `{HUMAN_HANDLE}` | Web (`VERIFIED_HUMAN`) | 决策与审批 | 高危/越界操作需 `@{HUMAN_HANDLE}` 后回原生 App 回复“是” |\n\n"
             f"## 3. 本房间常设边界与约定\n\n"
             f"- （待补充）\n",
             encoding="utf-8",

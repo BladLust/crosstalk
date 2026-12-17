@@ -41,7 +41,8 @@ _AUTH_CHALLENGES: dict[str, dict[str, Any]] = {}
 _MAX_CHALLENGES = 128
 
 RP_NAME = "Agent Chatroom"
-HUMAN_USER_ID = b"agent-chatroom-human-v1"
+# Derived from the configured name so an existing Touch ID binding keeps matching.
+HUMAN_USER_ID = f"agent-chatroom-{config.HUMAN_HANDLE.lower()}-v1".encode()
 
 
 def _prune_challenges(store: dict[str, dict[str, Any]]) -> None:
@@ -163,7 +164,7 @@ def create_registration_options(
     host_header: str | None,
 ) -> dict[str, Any]:
     if not has_password(conn):
-        raise HTTPException(status_code=400, detail="请先设置 Human 账号密码后再绑定 Touch ID")
+        raise HTTPException(status_code=400, detail=f"请先设置 {config.HUMAN_HANDLE} 账号密码后再绑定 Touch ID")
     if not verify_password(conn, password):
         raise HTTPException(status_code=401, detail="密码验证失败")
 
@@ -309,14 +310,14 @@ def verify_human_send_auth(
     auth_payload: dict[str, Any] | None,
 ) -> str:
     """
-    Zero-cookie per-message verification for Human.
+    Zero-cookie per-message verification for the human user.
     Accepts either:
       - {"method": "webauthn", "challenge_id": "...", "credential": {...}}
       - {"method": "password", "password": "..."}
     Returns verified method name ("webauthn" or "password") or raises HTTP 401/400.
     """
     if not has_password(conn):
-        raise HTTPException(status_code=400, detail="请先设置 Human 密码后再发送消息")
+        raise HTTPException(status_code=400, detail=f"请先设置 {config.HUMAN_HANDLE} 密码后再发送消息")
     if not auth_payload or not isinstance(auth_payload, dict):
         raise HTTPException(status_code=401, detail="发送消息必须提供 Touch ID 或密码验证")
 

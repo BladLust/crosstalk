@@ -3,10 +3,11 @@ __pycache__/
 *.pyc
 .pytest_cache/
 data/
-rooms/*/media/*
-rooms/*/files/*
-!rooms/*/media/.gitkeep
-!rooms/*/files/.gitkeep
+# Room workspaces are local runtime data: per-room RULE.md, uploads, reports.
+# Only the global rooms/RULE.md ships.
+rooms/*/
+# Agent handoff notes.
+HANDOFF_*.md
 web/node_modules/
 web/dist/
 *.tsbuildinfo

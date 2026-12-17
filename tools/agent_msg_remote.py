@@ -1,4 +1,6 @@
-"""Run over ssh stdin on inbox-host. Nothing is installed on the remote machine."""
+"""Run over ssh stdin on the inbox host. Nothing is installed on the remote machine.
+
+The caller sends the inbox path and the receipt label with every request."""
 import datetime
 import fcntl
 import hashlib
@@ -8,16 +10,16 @@ import re
 import stat
 import sys
 
-PATH = "/path/to/agent_msg.txt"
-RECEIPT = re.compile(rb"^\[agent:inbox-host:[0-9a-f]{12}:(received|done)\] ")
-
 
 def fingerprint(lines):
     return hashlib.sha256(b"\n".join(lines)).hexdigest()
 
 
-def transact(req, path=PATH):
+def transact(req, path=None):
+    path = path or req["path"]
     op = req["op"]
+    tag = req["label"]
+    receipt = re.compile(rb"^\[agent:" + re.escape(tag.encode()) + rb":[0-9a-f]{12}:(received|done)\] ")
     reply = op in ("received", "done")
     flags = (os.O_RDWR | os.O_APPEND) if reply else os.O_RDONLY
     fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -32,7 +34,7 @@ def transact(req, path=PATH):
         if (current.st_mtime_ns, current.st_size) != (before.st_mtime_ns, len(raw)):
             raise RuntimeError("File changed during read; check again")
         lines = [line.strip() for line in raw.splitlines()
-                 if line.strip() and not RECEIPT.match(line)]
+                 if line.strip() and not receipt.match(line)]
         ver = {"sha": fingerprint(lines), "n": len(lines)}
         result = {"version": ver, "mtime_ns": current.st_mtime_ns}
         if op == "read":
@@ -47,7 +49,7 @@ def transact(req, path=PATH):
             note = req["note"].strip()
             if not re.fullmatch("[0-9a-f]{12}", ticket) or not note or len(note.splitlines()) != 1:
                 raise ValueError("Expected ticket and a single non-empty line")
-            mark = f"[agent:inbox-host:{ticket}:{op}] ".encode()
+            mark = f"[agent:{tag}:{ticket}:{op}] ".encode()
             if not any(line.startswith(mark) for line in raw.splitlines()):
                 ts = datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
                 label = "收到" if op == "received" else "处理结束"

@@ -12,7 +12,9 @@ def inbox(tmp_path, monkeypatch):
     file = tmp_path / "mailbox"
     file.touch()
     path = tmp_path / "state.json"
-    monkeypatch.setattr(bridge, "remote", lambda **kw: transact(kw, file))
+    monkeypatch.setenv("AGENT_MSG_SSH_HOST", "gpuhost")
+    monkeypatch.setenv("AGENT_MSG_REMOTE_PATH", "/srv/inbox.txt")
+    monkeypatch.setattr(bridge, "remote", lambda **kw: transact({**kw, "label": bridge.label()}, file))
     calls = Mock()
     monkeypatch.setattr(bridge, "alarm", calls)
     monkeypatch.setenv("CODEX_THREAD_ID", "test-id")
@@ -47,7 +49,7 @@ def test_touch_receipts_and_silent_restart(inbox, capsys):
     assert json.loads(capsys.readouterr().out)["external_request"] == ["请腾一张卡"]
     cli("received", tick, "正在处理")
     assert cli("done", tick, "已完成")["armed"] == 7
-    assert file.read_text().count("[agent:inbox-host:") == 2
+    assert file.read_text().count("[agent:gpuhost:") == 2
     file.touch()
     assert cli("once")["armed"] == 7
     file.write_text("请腾一张卡\n\n")
@@ -88,7 +90,7 @@ def test_receipt_order_and_owner(inbox):
             cli(*cmd)
     assert file.read_text() == "message"
     # The previous write succeeded but the SSH response never arrived.
-    transact({"op": "received", "ticket": tick, "note": "received"}, file)
+    transact({"op": "received", "ticket": tick, "note": "received", "label": "gpuhost"}, file)
     cli("received", tick, "received")
     assert file.read_text().count(":received]") == 1
 
@@ -111,3 +113,17 @@ def test_uncertain_trigger_never_replays_and_rearm_is_recoverable(inbox):
     assert cli("arm", "--room", "Demo")["armed"] == 7
     assert cli("once")["armed"] == 7
     assert file.read_text().count(":done]") == 1
+
+
+def test_host_and_path_come_from_local_config(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_MSG_SSH_HOST", raising=False)
+    monkeypatch.delenv("AGENT_MSG_REMOTE_PATH", raising=False)
+    monkeypatch.setattr(bridge, "CONFIG", tmp_path / "agent_msg.json")
+    with pytest.raises(ValueError):
+        bridge.settings()
+    bridge.CONFIG.write_text(json.dumps({"ssh_host": "lab box", "remote_path": "/srv/inbox.txt"}))
+    assert bridge.settings() == ("lab box", "/srv/inbox.txt")
+    assert bridge.event() == "gpu.lab-box.agent-msg"
+    assert bridge.state_path().name == "agent-msg-lab-box.json"
+    monkeypatch.setenv("AGENT_MSG_SSH_HOST", "other")
+    assert bridge.label() == "other"

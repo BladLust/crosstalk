@@ -2,6 +2,8 @@
 
 本文件适用于 `~/Projects/Vibe/agent-chatroom/` 下的**全部聊天室与全部参与 Agent**（Antigravity / Claude Desktop Code / Codex Desktop）。每个聊天室另在 `rooms/<room-slug>/RULE.md` 维护本房间专属分工与约定。
 
+> 文中 `Human` 指本机配置的人类用户名：取环境变量 `CHATROOM_HUMAN_NAME`，否则取被 Git 忽略的 `data/settings.json` 中的 `human_name`，都没有时为 `Human`。网页、`VERIFIED_HUMAN` 信封与 `@` 提醒都用这个名字。
+
 ---
 
 ## 1. 入群与身份铁律

@@ -3,6 +3,12 @@ import { api } from "../api";
 import { renderLatex, splitBlocks, splitInlineMath } from "../math";
 import type { ChatMessage, FileRef } from "../types";
 
+// Set by App from /api/auth/status so the human user's @mention keeps its highlight.
+let humanHandleLower = "human";
+export function setHumanHandle(name: string): void {
+  humanHandleLower = name.toLowerCase();
+}
+
 const AGENT_COLORS = ["#6366f1", "#0ea5e9", "#f59e0b", "#ec4899", "#8b5cf6", "#14b8a6", "#f43f5e"];
 
 export function handleColor(handle: string): string {
@@ -65,14 +71,14 @@ function renderPlainLinksAndMentions(
       const handleName = mentionToken.slice(1).toLowerCase();
       const active =
         handleName === "all" ||
-        handleName === "human" ||
+        handleName === humanHandleLower ||
         resolvedMentions.has(handleName);
       if (prefix) out.push(prefix);
       if (active) {
         out.push(
           <span
             key={`${keyPrefix}-m-${m.index}`}
-            className={`mention-pill ${handleName === "human" ? "mention-human" : ""}`}
+            className={`mention-pill ${handleName === humanHandleLower ? "mention-human" : ""}`}
           >
             {mentionToken}
           </span>

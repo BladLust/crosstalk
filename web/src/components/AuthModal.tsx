@@ -32,6 +32,7 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
   const [busy, setBusy] = useState(false);
 
   if (!open || !authStatus) return null;
+  const humanName = authStatus.human_handle || "Human";
 
   const isLocalhost = window.location.hostname === "localhost";
   const webauthnOk = isWebAuthnSupported() && isLocalhost;
@@ -54,7 +55,7 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
       setRegPw(setupPw1);
       setSetupPw1("");
       setSetupPw2("");
-      setStatusMsg("Human 密码已初始化！现在可以在下方绑定 Apple Touch ID。");
+      setStatusMsg(`${humanName} 密码已初始化！现在可以在下方绑定 Apple Touch ID。`);
       await onUpdated();
     } catch (ex) {
       setErrMsg(ex instanceof Error ? ex.message : String(ex));
@@ -156,7 +157,7 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div>
-            <h2>Human 身份安全设置</h2>
+            <h2>{humanName} 身份安全设置</h2>
             <p className="modal-sub">
               零 Cookie 架构 · 仅在发送消息时逐条验证 Touch ID 或密码
             </p>
@@ -171,7 +172,7 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
 
         {!authStatus.password_configured ? (
           <form className="auth-section" onSubmit={handleSetupPassword}>
-            <h3>第一步：设置 Human 密码</h3>
+            <h3>第一步：设置 {humanName} 密码</h3>
             <p className="muted-sm">密码仅存加盐 scrypt 哈希，任何 Agent 无法接触明文。</p>
             <input
               type="password"
@@ -252,7 +253,7 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
                   <input
                     type="password"
                     autoComplete="current-password"
-                    placeholder="输入当前 Human 密码以授权绑定指纹"
+                    placeholder={`输入当前 ${humanName} 密码以授权绑定指纹`}
                     value={regPw}
                     onChange={(e) => setRegPw(e.target.value)}
                     className="input-md"

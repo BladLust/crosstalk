@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { api } from "./api";
 import { AuthModal } from "./components/AuthModal";
 import { BoardBar } from "./components/BoardBar";
-import { handleColor, MessageItem } from "./components/MessageItem";
+import { handleColor, MessageItem, setHumanHandle } from "./components/MessageItem";
 import type {
   AuthStatus,
   BoardState,
@@ -36,6 +36,8 @@ export const App: React.FC = () => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [alerts, setAlerts] = useState<HumanAlert[]>([]);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const humanName = authStatus?.human_handle || "Human";
+  setHumanHandle(humanName);
   const [sseConnected, setSseConnected] = useState(false);
 
   // Composer state
@@ -796,7 +798,7 @@ export const App: React.FC = () => {
                 ? "Touch ID 已启用"
                 : authStatus?.password_configured
                   ? "密码已启用 · 绑定指纹"
-                  : "初始化 Human 密码"}
+                  : `初始化 ${humanName} 密码`}
             </span>
             <span className="zero-cookie-pill">零 Cookie</span>
           </button>
@@ -805,13 +807,13 @@ export const App: React.FC = () => {
 
       {/* Main Column */}
       <main className="main-col">
-        {/* @Human Human Alerts Strip */}
+        {/* Human Alerts Strip */}
         {alerts.length > 0 && (
           <div className="alerts-strip">
             {alerts.map((a) => (
               <div key={a.id} className="alert-banner">
                 <button type="button" className="alert-jump" onClick={() => jumpToAlert(a)}>
-                  <strong>@Human 待确认</strong> · #{a.room} #{a.message_seq} (@{a.sender_handle}):{" "}
+                  <strong>@{humanName} 待确认</strong> · #{a.room} #{a.message_seq} (@{a.sender_handle}):{" "}
                   <span>{a.preview}</span>
                 </button>
                 <button
@@ -829,7 +831,7 @@ export const App: React.FC = () => {
         {/* First-time password setup nudge */}
         {authStatus && !authStatus.password_configured && (
           <div className="setup-nudge">
-            <span>首次使用请先设置 Human 密码并绑定 Safari Touch ID（全程零 Cookie）。</span>
+            <span>首次使用请先设置 {humanName} 密码并绑定 Safari Touch ID（全程零 Cookie）。</span>
             <button type="button" className="btn-primary-xs" onClick={() => setAuthModalOpen(true)}>
               立即设置
             </button>
@@ -1124,7 +1126,7 @@ export const App: React.FC = () => {
             onSubmit={handlePasswordSendSubmit}
           >
             <div className="modal-header">
-              <h2>验证 Human 密码发送</h2>
+              <h2>验证 {humanName} 密码发送</h2>
               <button type="button" className="btn-ghost-xs" onClick={() => setPwPromptOpen(false)}>
                 取消
               </button>
@@ -1136,7 +1138,7 @@ export const App: React.FC = () => {
               type="text"
               name="username"
               autoComplete="username"
-              value="Human"
+              value={humanName}
               readOnly
               hidden
             />
@@ -1144,7 +1146,7 @@ export const App: React.FC = () => {
               type="password"
               name="password"
               autoComplete="current-password"
-              placeholder="输入 Human 密码（支持钥匙串指纹填充）"
+              placeholder={`输入 ${humanName} 密码（支持钥匙串指纹填充）`}
               value={sendPassword}
               onChange={(e) => setSendPassword(e.target.value)}
               className="input-md"

@@ -5,9 +5,11 @@ import sys
 import threading
 from pathlib import Path
 
+from . import config
+
 
 def notify_human(room: str, sender: str, preview: str) -> None:
-    """Fire a non-blocking macOS system notification when @Human is mentioned."""
+    """Fire a non-blocking macOS system notification when the human user is mentioned."""
     if sys.platform != "darwin":
         return
     clean_preview = (preview or "").replace("\n", " ").strip()
@@ -29,7 +31,7 @@ def notify_human(room: str, sender: str, preview: str) -> None:
                 script,
                 clean_preview or f"@{sender} mentioned you",
                 f"Agent Chatroom · #{room}",
-                f"来自 @{sender} 的 @Human 提醒",
+                f"来自 @{sender} 的 @{config.HUMAN_HANDLE} 提醒",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

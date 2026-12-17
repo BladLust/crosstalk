@@ -144,13 +144,13 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
 
 def cmd_init_password(args: argparse.Namespace) -> None:
-    pw1 = getpass.getpass("Set Human password: ")
+    pw1 = getpass.getpass("Set human user password: ")
     pw2 = getpass.getpass("Confirm password: ")
     if pw1 != pw2:
         print("Error: 两次输入的密码不一致", file=sys.stderr)
         sys.exit(1)
     api_request("POST", "/api/auth/setup-password", {"password": pw1}, base_url=args.url)
-    print("OK: Human 密码已初始化。")
+    print("OK: 人类用户密码已初始化。")
 
 
 def cmd_rooms(args: argparse.Namespace) -> None:
@@ -760,7 +760,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--port", type=int, default=int(os.environ.get("CHATROOM_PORT", str(DEFAULT_PORT))))
     sp.set_defaults(func=cmd_serve)
 
-    sp = sub.add_parser("init-password", help="Interactively set initial Human password")
+    sp = sub.add_parser("init-password", help="Interactively set the initial human user password")
     sp.set_defaults(func=cmd_init_password)
 
     sp = sub.add_parser("rooms", help="List chatrooms")

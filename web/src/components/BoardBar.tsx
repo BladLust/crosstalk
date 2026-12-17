@@ -4,7 +4,7 @@ import type { BoardItem, BoardState } from "../types";
 /**
  * Extensible custom icon registry for Pinned Board items.
  * New items without a matched icon automatically render a crisp text placeholder badge.
- * Human can @ChatMod anytime to add new custom icons right here!
+ * The human user can @ChatMod anytime to add new custom icons right here!
  */
 export const BOARD_ICONS: Record<string, { svg: React.ReactNode; color: string }> = {
   gpu: {

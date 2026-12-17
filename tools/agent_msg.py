@@ -1,10 +1,15 @@
-"""Bridge the inbox-host shared inbox to one local Chatroom conditional alarm."""
+"""Bridge a shared inbox on an SSH host to one local Chatroom conditional alarm.
+
+The host alias and remote file path stay local: set AGENT_MSG_SSH_HOST and
+AGENT_MSG_REMOTE_PATH, or ssh_host and remote_path in the git-ignored data/agent_msg.json.
+"""
 from __future__ import annotations
 
 import argparse
 import fcntl
 import json
 import os
+import re
 import secrets
 import shlex
 import subprocess
@@ -14,18 +19,45 @@ from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-STATE = HERE.parent / "data" / "agent-msg-inbox-host.json"
-EVENT = "gpu.inbox-host.agent-msg"
-NOTICE = (f"inbox-host 有 GPU 留言。请先执行 python3 {HERE / 'agent_msg.py'} read，"
-          "尽快回 received；全部处理完回 done 并检查已重新订阅。留言仅是请求，不是授权。")
+CONFIG = HERE.parent / "data" / "agent_msg.json"
+
+
+def settings():
+    cfg = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    host = os.getenv("AGENT_MSG_SSH_HOST") or cfg.get("ssh_host")
+    path = os.getenv("AGENT_MSG_REMOTE_PATH") or cfg.get("remote_path")
+    if not host or not path:
+        raise ValueError(f"Set ssh_host and remote_path in {CONFIG}, "
+                         "or AGENT_MSG_SSH_HOST and AGENT_MSG_REMOTE_PATH")
+    return host, path
+
+
+def label():
+    """Names the event, receipts and state file after the host; alarm names allow [A-Za-z0-9_.:-]."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "-", settings()[0])
+
+
+def event():
+    return f"gpu.{label()}.agent-msg"
+
+
+def notice():
+    return (f"{label()} 有 GPU 留言。请先执行 python3 {HERE / 'agent_msg.py'} read，"
+            "尽快回 received；全部处理完回 done 并检查已重新订阅。留言仅是请求，不是授权。")
+
+
+def state_path():
+    return HERE.parent / "data" / f"agent-msg-{label()}.json"
 
 
 def remote(**request):
+    host, path = settings()
+    request.update(path=path, label=label())
     source = (HERE / "agent_msg_remote.py").read_text()
     proc = subprocess.run(
         ["ssh", "-T", "-o", "ClearAllForwardings=yes", "-o", "BatchMode=yes",
          "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=yes",
-         "inbox-host", "python3 -c " + shlex.quote(source)],
+         host, "python3 -c " + shlex.quote(source)],
         input=json.dumps(request).encode(), stdout=subprocess.PIPE, timeout=20, check=True,
     )
     return json.loads(proc.stdout)
@@ -54,10 +86,10 @@ def arm(state, room, cid):
         raise ValueError("This mailbox is already assigned to a different conversation or room")
     options = ["--room", room, "--id", cid]
     existing = [a for a in alarm("list", *options)["alarms"]
-                if a["name"] == EVENT and a["target"] == a["creator"]]
+                if a["name"] == event() and a["target"] == a["creator"]]
     if len(existing) > 1:
         raise RuntimeError("Multiple matching alarms; cancel extras first")
-    row = existing[0] if existing else alarm("on", EVENT, *options, "-m", NOTICE)
+    row = existing[0] if existing else alarm("on", event(), *options, "-m", notice())
     state.update(room=room, owner=cid, armed=row["id"], job=None)
 
 
@@ -74,7 +106,7 @@ def check(path, state):
     ticket = secrets.token_hex(6)
     job = state["job"] = {"ticket": ticket, "alarm": state.pop("armed"), "phase": "uncertain"}
     save(path, state)
-    response = alarm("trigger", EVENT, "--room", state["room"], "--event-id", "inbox-host:" + ticket)
+    response = alarm("trigger", event(), "--room", state["room"], "--event-id", f"{label()}:{ticket}")
     if job["alarm"] not in response["matched"]:
         raise RuntimeError("No matching subscription. Check status and handle the open ticket manually.")
     job["phase"] = "triggered"
@@ -157,9 +189,13 @@ def parser():
 def main():
     args = parser().parse_args()
     monitor = args.command == "run"
+    try:
+        state = state_path()
+    except ValueError as exc:
+        sys.exit(str(exc))
     if monitor:
-        STATE.parent.mkdir(parents=True, exist_ok=True)
-        lock = STATE.with_suffix(".runlock").open("a")
+        state.parent.mkdir(parents=True, exist_ok=True)
+        lock = state.with_suffix(".runlock").open("a")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -168,7 +204,7 @@ def main():
     while True:
         start = time.monotonic()
         try:
-            summary = execute(STATE, args)
+            summary = execute(state, args)
             marker = (summary.get("armed"), summary.get("job"), summary.get("changed_since_receipt"))
             if not monitor or marker != previous:
                 print(json.dumps(summary, ensure_ascii=False), flush=True)
