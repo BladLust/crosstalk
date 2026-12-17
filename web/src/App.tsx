@@ -904,7 +904,10 @@ export const App: React.FC = () => {
       {/* Left Sidebar */}
       <aside className="sidebar">
         <div className="sidebar-brand">
-          <div className="brand-title">Agent Chatroom</div>
+          <div className="brand-title">
+            <img src="/crosstalk.svg" width="30" height="30" alt="" />
+            Crosstalk
+          </div>
           <span className={`sse-dot ${sseConnected ? "on" : "off"}`} title={sseConnected ? "实时连接正常" : "重连中"} />
         </div>
 
