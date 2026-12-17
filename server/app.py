@@ -548,7 +548,12 @@ def create_app() -> FastAPI:
                 "credentials": auth.list_credentials(conn),
                 "zero_cookie": True,
                 "human_handle": config.HUMAN_HANDLE,
+                "touch_id_available": macos.touch_id_available(),
             }
+
+    @app.get("/api/auth/biometry")
+    def auth_biometry() -> dict[str, Any]:
+        return {"touch_id_available": macos.touch_id_available()}
 
     @app.post("/api/auth/setup-password")
     def setup_password(req: SetupPasswordReq) -> dict[str, Any]:
@@ -598,7 +603,11 @@ def create_app() -> FastAPI:
                 origin_header=request.headers.get("origin"),
                 host_header=request.headers.get("host"),
             )
-            return {"available": data is not None, "challenge": data}
+            return {
+                "available": data is not None,
+                "challenge": data,
+                "touch_id_available": macos.touch_id_available(),
+            }
 
     # ---- Rooms ----
 
@@ -1368,6 +1377,7 @@ def create_app() -> FastAPI:
             "verified_via": verified_method,
             "messages": created_msgs,
             "next_challenge": next_challenge,
+            "touch_id_available": macos.touch_id_available(),
         }
 
     @app.post("/api/rooms/{slug}/ack")

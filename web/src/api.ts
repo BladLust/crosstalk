@@ -9,13 +9,26 @@ import type {
 } from "./types";
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  const method = (init?.method || "GET").toUpperCase();
+  const opts: RequestInit = {
+    cache: method === "GET" ? "no-store" : init?.cache,
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
       ...(init?.headers || {}),
     },
-  });
+  };
+  let res: Response;
+  try {
+    res = await fetch(path, opts);
+  } catch (err) {
+    // Retry once on transient GET network errors (e.g. Safari reusing a closed HTTP/1.1 keep-alive socket)
+    if (method === "GET" && !(init?.signal && init.signal.aborted)) {
+      res = await fetch(path, opts);
+    } else {
+      throw err;
+    }
+  }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -31,6 +44,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   authStatus: () => req<AuthStatus>("/api/auth/status"),
+  authBiometry: () => req<{ touch_id_available: boolean | null }>("/api/auth/biometry"),
   setupPassword: (password: string) =>
     req<{ ok: boolean }>("/api/auth/setup-password", {
       method: "POST",
@@ -66,6 +80,7 @@ export const api = {
     req<{
       available: boolean;
       challenge: { challenge_id: string; options: Record<string, unknown>; expires_in: number } | null;
+      touch_id_available?: boolean | null;
     }>("/api/auth/webauthn/challenge", { method: "POST" }),
 
   listRooms: () => req<{ rooms: RoomSummary[] }>("/api/rooms"),
@@ -86,16 +101,17 @@ export const api = {
         }),
       }
     ),
-  getRoom: (slug: string) =>
+  getRoom: (slug: string, signal?: AbortSignal) =>
     req<{
       room: RoomSummary;
       members: RoomMember[];
       board: BoardState;
-    }>(`/api/rooms/${encodeURIComponent(slug)}`),
+    }>(`/api/rooms/${encodeURIComponent(slug)}`, signal ? { signal } : undefined),
 
-  listMessages: (slug: string, since = 0, limit = 200) =>
+  listMessages: (slug: string, since = 0, limit = 200, signal?: AbortSignal) =>
     req<{ room: string; messages: ChatMessage[] }>(
-      `/api/rooms/${encodeURIComponent(slug)}/messages?since=${since}&limit=${limit}`
+      `/api/rooms/${encodeURIComponent(slug)}/messages?since=${since}&limit=${limit}`,
+      signal ? { signal } : undefined
     ),
 
   humanSend: (
@@ -112,6 +128,7 @@ export const api = {
       verified_via: string;
       messages: ChatMessage[];
       next_challenge: { challenge_id: string; options: Record<string, unknown>; expires_in: number } | null;
+      touch_id_available?: boolean | null;
     }>(`/api/rooms/${encodeURIComponent(slug)}/human-send`, {
       method: "POST",
       body: JSON.stringify(payload),

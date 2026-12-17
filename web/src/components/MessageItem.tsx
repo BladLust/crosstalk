@@ -328,7 +328,7 @@ interface Props {
   highlighted?: boolean;
 }
 
-export const MessageItem: React.FC<Props> = ({ msg, highlighted }) => {
+export const MessageItem: React.FC<Props> = React.memo(({ msg, highlighted }) => {
   const [copiedMedia, setCopiedMedia] = useState<string | null>(null);
   const isHuman = msg.verified_human || msg.sender_role === "human";
   const isAlarm = Boolean(msg.mentions?.alarm_id && !msg.sender_conv_id && !isHuman);
@@ -462,4 +462,4 @@ export const MessageItem: React.FC<Props> = ({ msg, highlighted }) => {
       )}
     </article>
   );
-};
+});

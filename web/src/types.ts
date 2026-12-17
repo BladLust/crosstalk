@@ -117,6 +117,7 @@ export interface AuthStatus {
   credentials: PasskeyCredentialInfo[];
   zero_cookie: boolean;
   human_handle: string;
+  touch_id_available?: boolean | null;
 }
 
 export interface UploadedItem {

@@ -27,6 +27,13 @@ interface ReadyChallenge {
   expiresAt: number;
 }
 
+interface RoomSnapshot {
+  room: RoomSummary;
+  members: RoomMember[];
+  board: BoardState;
+  messages: ChatMessage[];
+}
+
 export const App: React.FC = () => {
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
   const [activeSlug, setActiveSlug] = useState<string>("RLGrasp");
@@ -34,6 +41,9 @@ export const App: React.FC = () => {
   const [members, setMembers] = useState<RoomMember[]>([]);
   const [board, setBoard] = useState<BoardState | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loadingRoom, setLoadingRoom] = useState<boolean>(false);
+  const [roomLoadError, setRoomLoadError] = useState<string | null>(null);
+  const [roomReloadTick, setRoomReloadTick] = useState<number>(0);
   const [alerts, setAlerts] = useState<HumanAlert[]>([]);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const humanName = authStatus?.human_handle || "Human";
@@ -67,9 +77,12 @@ export const App: React.FC = () => {
   const [highlightSeq, setHighlightSeq] = useState<number | null>(null);
   const [copiedDir, setCopiedDir] = useState(false);
 
-  // Pre-fetched Safari-ready Touch ID challenge
+  // Pre-fetched Safari-ready Touch ID challenge + live macOS biometry availability
   const readyChallengeRef = useRef<ReadyChallenge | null>(null);
   const [touchIdReady, setTouchIdReady] = useState(false);
+  const [touchIdHwAvailable, setTouchIdHwAvailable] = useState<boolean | null>(null);
+  const authInFlightRef = useRef(false);
+  const ignoreEnterUntilRef = useRef(0);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   useLayoutEffect(() => {
@@ -83,10 +96,17 @@ export const App: React.FC = () => {
     window.addEventListener("resize", resize);
     return () => window.removeEventListener("resize", resize);
   }, [text, activeSlug]);
-  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesPaneRef = useRef<HTMLElement | null>(null);
+  const lastScrolledRoomRef = useRef<string>("");
   const activeSlugRef = useRef(activeSlug);
   activeSlugRef.current = activeSlug;
+  const roomsRef = useRef(rooms);
+  roomsRef.current = rooms;
+  const roomCacheRef = useRef<Record<string, RoomSnapshot>>({});
+  const roomLoadSeqRef = useRef(0);
+  const roomAbortRef = useRef<AbortController | null>(null);
   const dragDepthRef = useRef(0);
+  const dragOverRef = useRef(false);
 
   // Bulletproof window-level file-drag handling:
   // - Only activates when dragging actual Files (never text/links/tabs)
@@ -95,23 +115,33 @@ export const App: React.FC = () => {
     const isFileDrag = (e: DragEvent) =>
       Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
 
+    const showDrag = () => {
+      if (!dragOverRef.current) {
+        dragOverRef.current = true;
+        setDragOver(true);
+      }
+    };
+
     const resetDrag = () => {
       dragDepthRef.current = 0;
-      setDragOver(false);
+      if (dragOverRef.current) {
+        dragOverRef.current = false;
+        setDragOver(false);
+      }
     };
 
     const onDragEnter = (e: DragEvent) => {
       if (!isFileDrag(e)) return;
       e.preventDefault();
       dragDepthRef.current += 1;
-      setDragOver(true);
+      showDrag();
     };
 
     const onDragOver = (e: DragEvent) => {
       if (!isFileDrag(e)) return;
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-      setDragOver(true);
+      showDrag();
     };
 
     const onDragLeave = (e: DragEvent) => {
@@ -178,6 +208,15 @@ export const App: React.FC = () => {
     []
   );
 
+  const refreshBiometry = useCallback(async () => {
+    try {
+      const res = await api.authBiometry();
+      setTouchIdHwAvailable(res.touch_id_available);
+    } catch {
+      // Keep last known state
+    }
+  }, []);
+
   const preloadChallenge = useCallback(async () => {
     if (!isWebAuthnSupported() || window.location.hostname !== "localhost") {
       setPreparedChallenge(null);
@@ -185,6 +224,9 @@ export const App: React.FC = () => {
     }
     try {
       const resp = await api.webauthnChallenge();
+      if (resp.touch_id_available !== undefined) {
+        setTouchIdHwAvailable(resp.touch_id_available);
+      }
       if (resp.available && resp.challenge) {
         setPreparedChallenge(resp.challenge);
       } else {
@@ -198,6 +240,9 @@ export const App: React.FC = () => {
   const loadAuth = useCallback(async () => {
     const st = await api.authStatus();
     setAuthStatus(st);
+    if (st.touch_id_available !== undefined) {
+      setTouchIdHwAvailable(st.touch_id_available);
+    }
     if (st.credentials.length > 0) {
       await preloadChallenge();
     } else {
@@ -205,20 +250,73 @@ export const App: React.FC = () => {
     }
   }, [preloadChallenge, setPreparedChallenge]);
 
+  const selectRoom = useCallback((slug: string) => {
+    activeSlugRef.current = slug;
+    setRenameRoomOpen(false);
+    setMentionQuery(null);
+    setRoomLoadError(null);
+    const cached = roomCacheRef.current[slug];
+    if (cached) {
+      setRoomDetail(cached.room);
+      setMembers(cached.members);
+      setBoard(cached.board);
+      setMessages(cached.messages);
+      setLoadingRoom(false);
+    } else {
+      const summary = roomsRef.current.find((r) => r.slug === slug) || null;
+      setRoomDetail(summary);
+      setMembers([]);
+      setBoard(null);
+      setMessages([]);
+      setLoadingRoom(true);
+    }
+    setActiveSlug(slug);
+    setRoomReloadTick((t) => t + 1);
+  }, []);
+
   const loadRooms = useCallback(async () => {
     const res = await api.listRooms();
     setRooms(res.rooms);
     if (res.rooms.length > 0 && !res.rooms.some((r) => r.slug === activeSlugRef.current)) {
-      setActiveSlug(res.rooms[0].slug);
+      selectRoom(res.rooms[0].slug);
     }
-  }, []);
+  }, [selectRoom]);
 
   const loadActiveRoom = useCallback(async (slug: string) => {
-    const [detail, msgs] = await Promise.all([api.getRoom(slug), api.listMessages(slug, 0, 200)]);
-    setRoomDetail(detail.room);
-    setMembers(detail.members);
-    setBoard(detail.board);
-    setMessages(msgs.messages);
+    roomAbortRef.current?.abort();
+    const ac = new AbortController();
+    roomAbortRef.current = ac;
+    const seq = ++roomLoadSeqRef.current;
+
+    if (!roomCacheRef.current[slug]) {
+      setLoadingRoom(true);
+    }
+    setRoomLoadError(null);
+
+    try {
+      const [detail, msgs] = await Promise.all([
+        api.getRoom(slug, ac.signal),
+        api.listMessages(slug, 0, 200, ac.signal),
+      ]);
+      if (seq !== roomLoadSeqRef.current || ac.signal.aborted) return;
+      const snapshot: RoomSnapshot = {
+        room: detail.room,
+        members: detail.members,
+        board: detail.board,
+        messages: msgs.messages,
+      };
+      roomCacheRef.current[slug] = snapshot;
+      setRoomDetail(snapshot.room);
+      setMembers(snapshot.members);
+      setBoard(snapshot.board);
+      setMessages(snapshot.messages);
+      setLoadingRoom(false);
+    } catch (ex) {
+      if (seq !== roomLoadSeqRef.current || ac.signal.aborted) return;
+      if (ex instanceof DOMException && ex.name === "AbortError") return;
+      setLoadingRoom(false);
+      setRoomLoadError(ex instanceof Error ? ex.message : String(ex));
+    }
   }, []);
 
   const loadAlerts = useCallback(async () => {
@@ -237,21 +335,49 @@ export const App: React.FC = () => {
     if (activeSlug) {
       void loadActiveRoom(activeSlug);
     }
-  }, [activeSlug, loadActiveRoom]);
+    return () => {
+      roomAbortRef.current?.abort();
+    };
+  }, [activeSlug, roomReloadTick, loadActiveRoom]);
 
-  // Periodically refresh Touch ID challenge before 5-minute TTL expires
+  // Keep Touch ID hardware availability fresh across lid open/close, display change, and focus
   useEffect(() => {
     if (!authStatus || authStatus.credentials.length === 0) return;
-    const timer = window.setInterval(() => {
+    const check = () => {
+      if (document.visibilityState === "visible") {
+        void refreshBiometry();
+      }
+    };
+    window.addEventListener("focus", check);
+    window.addEventListener("resize", check);
+    document.addEventListener("visibilitychange", check);
+    const bioTimer = window.setInterval(check, 30_000);
+    const challengeTimer = window.setInterval(() => {
       void preloadChallenge();
     }, 210_000);
-    return () => window.clearInterval(timer);
-  }, [authStatus, preloadChallenge]);
+    return () => {
+      window.removeEventListener("focus", check);
+      window.removeEventListener("resize", check);
+      document.removeEventListener("visibilitychange", check);
+      window.clearInterval(bioTimer);
+      window.clearInterval(challengeTimer);
+    };
+  }, [authStatus, preloadChallenge, refreshBiometry]);
 
-  // Auto-scroll when messages arrive
+  // Scroll message pane: jump instantly on room switch, smooth-scroll on new live messages
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, activeSlug]);
+    const pane = messagesPaneRef.current;
+    if (!pane) return;
+    const switched = lastScrolledRoomRef.current !== activeSlug;
+    if (switched) {
+      pane.scrollTop = pane.scrollHeight;
+      if (!loadingRoom) {
+        lastScrolledRoomRef.current = activeSlug;
+      }
+    } else if (messages.length > 0) {
+      pane.scrollTo({ top: pane.scrollHeight, behavior: "smooth" });
+    }
+  }, [messages.length, activeSlug, loadingRoom]);
 
   // Live SSE subscription
   useEffect(() => {
@@ -261,6 +387,10 @@ export const App: React.FC = () => {
 
     es.addEventListener("message", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { room: string; message: ChatMessage };
+      const cached = roomCacheRef.current[data.room];
+      if (cached && !cached.messages.some((m) => m.seq === data.message.seq)) {
+        cached.messages = [...cached.messages, data.message];
+      }
       if (data.room === activeSlugRef.current) {
         setMessages((prev) =>
           prev.some((m) => m.seq === data.message.seq) ? prev : [...prev, data.message]
@@ -276,9 +406,23 @@ export const App: React.FC = () => {
         acked_seqs: number[];
         members: RoomMember[];
       };
+      const ackedSet = new Set(data.acked_seqs);
+      const cached = roomCacheRef.current[data.room];
+      if (cached) {
+        cached.members = data.members;
+        cached.messages = cached.messages.map((m) =>
+          ackedSet.has(m.seq)
+            ? {
+                ...m,
+                acks: m.acks.map((a) =>
+                  a.target_conv_id === data.conv_id ? { ...a, status: "acked" } : a
+                ),
+              }
+            : m
+        );
+      }
       if (data.room === activeSlugRef.current) {
         setMembers(data.members);
-        const ackedSet = new Set(data.acked_seqs);
         setMessages((prev) =>
           prev.map((m) =>
             ackedSet.has(m.seq)
@@ -296,6 +440,8 @@ export const App: React.FC = () => {
 
     es.addEventListener("members_updated", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { room: string; members: RoomMember[] };
+      const cached = roomCacheRef.current[data.room];
+      if (cached) cached.members = data.members;
       if (data.room === activeSlugRef.current) {
         setMembers(data.members);
       }
@@ -316,6 +462,8 @@ export const App: React.FC = () => {
 
     es.addEventListener("board_updated", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { room: string; board: BoardState };
+      const cached = roomCacheRef.current[data.room];
+      if (cached) cached.board = data.board;
       if (data.room === activeSlugRef.current) {
         setBoard(data.board);
       }
@@ -330,9 +478,10 @@ export const App: React.FC = () => {
         old_slug: string;
         room: RoomSummary;
       };
+      delete roomCacheRef.current[data.old_slug];
       void loadRooms();
       if (data.old_slug.toLowerCase() === activeSlugRef.current.toLowerCase()) {
-        setActiveSlug(data.room.slug);
+        selectRoom(data.room.slug);
       }
     });
 
@@ -356,7 +505,7 @@ export const App: React.FC = () => {
     });
 
     return () => es.close();
-  }, [loadAuth, loadRooms]);
+  }, [loadAuth, loadRooms, selectRoom]);
 
   // Mention autocomplete candidates
   const mentionCandidates = useMemo(() => {
@@ -447,6 +596,9 @@ export const App: React.FC = () => {
       setStagedFiles([]);
       setSendPassword("");
       setPwPromptOpen(false);
+      if (resp.touch_id_available !== undefined) {
+        setTouchIdHwAvailable(resp.touch_id_available);
+      }
       if (resp.next_challenge) {
         setPreparedChallenge(resp.next_challenge);
       } else if (authStatus && authStatus.credentials.length > 0) {
@@ -465,8 +617,8 @@ export const App: React.FC = () => {
   /**
    * Safari-safe Touch ID Send:
    * ZERO `await fetch(...)` before `navigator.credentials.get()`!
-   * If Touch ID is unavailable (e.g., MacBook Air lid closed in clamshell mode) or cancelled,
-   * automatically falls back to the password verification modal.
+   * Strictly separates WebAuthn assertion errors from server send so a successful
+   * macOS passcode auth NEVER falsely opens the password fallback modal.
    */
   const openPasswordFallback = (note: string | null = null) => {
     setSendPassword("");
@@ -475,7 +627,7 @@ export const App: React.FC = () => {
   };
 
   const handleTouchIdSend = async () => {
-    if (!hasContent || overHardLimit || sending) return;
+    if (!hasContent || overHardLimit || sending || authInFlightRef.current) return;
     if (!authStatus?.password_configured) {
       setAuthModalOpen(true);
       return;
@@ -486,42 +638,70 @@ export const App: React.FC = () => {
       openPasswordFallback("Touch ID 凭证未就绪，已自动切换为密码验证发送。");
       return;
     }
-    // Consume immediately so it can't be reused
+    // Lock immediately before entering WebAuthn so no Return key from the macOS dialog can re-trigger send
+    authInFlightRef.current = true;
+    setSending(true);
+    textareaRef.current?.blur();
     readyChallengeRef.current = null;
     setTouchIdReady(false);
     setSendError(null);
 
+    let serialized: Record<string, unknown>;
     try {
       const cred = (await navigator.credentials.get({
         publicKey: ch.publicKey,
       })) as PublicKeyCredential | null;
+      ignoreEnterUntilRef.current = Date.now() + 350;
       if (!cred) {
+        authInFlightRef.current = false;
+        setSending(false);
         void preloadChallenge();
         openPasswordFallback("Touch ID 已取消，可直接输入密码发送。");
         return;
       }
-      const serialized = serializeAuthenticationCredential(cred);
+      serialized = serializeAuthenticationCredential(cred);
+    } catch {
+      ignoreEnterUntilRef.current = Date.now() + 350;
+      authInFlightRef.current = false;
+      setSending(false);
+      void preloadChallenge();
+      void refreshBiometry();
+      openPasswordFallback("Touch ID 当前不可用或已取消，已自动切回密码发送。");
+      return;
+    }
+
+    try {
       await commitSend({
         method: "webauthn",
         challenge_id: ch.challengeId,
         credential: serialized,
       });
-    } catch {
-      void preloadChallenge();
-      openPasswordFallback("Touch ID 当前不可用或已取消（如合盖模式），已自动切回密码发送。");
+    } finally {
+      ignoreEnterUntilRef.current = Date.now() + 350;
+      authInFlightRef.current = false;
     }
   };
 
   const handlePasswordSendSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!sendPassword) return;
-    await commitSend({ method: "password", password: sendPassword });
+    if (!sendPassword || sending || authInFlightRef.current) return;
+    authInFlightRef.current = true;
+    try {
+      await commitSend({ method: "password", password: sendPassword });
+    } finally {
+      ignoreEnterUntilRef.current = Date.now() + 350;
+      authInFlightRef.current = false;
+    }
   };
 
   const handlePrimarySend = () => {
-    if (!hasContent || overHardLimit || sending) return;
+    if (!hasContent || overHardLimit || sending || authInFlightRef.current) return;
     if (!authStatus?.password_configured) {
       setAuthModalOpen(true);
+      return;
+    }
+    if (touchIdHwAvailable === false) {
+      openPasswordFallback("当前未检测到可用 Touch ID（如合盖模式），请输入密码发送。");
       return;
     }
     if (touchIdReady && authStatus.credentials.length > 0) {
@@ -625,9 +805,10 @@ export const App: React.FC = () => {
         renameSlug.trim(),
         renameDesc.trim()
       );
+      delete roomCacheRef.current[activeSlug];
       setRenameRoomOpen(false);
       await loadRooms();
-      setActiveSlug(res.room.slug);
+      selectRoom(res.room.slug);
     } catch (ex) {
       alert(ex instanceof Error ? ex.message : String(ex));
     }
@@ -642,7 +823,7 @@ export const App: React.FC = () => {
       setNewRoomDesc("");
       setNewRoomOpen(false);
       await loadRooms();
-      setActiveSlug(res.room.slug);
+      selectRoom(res.room.slug);
     } catch (ex) {
       alert(ex instanceof Error ? ex.message : String(ex));
     }
@@ -650,7 +831,7 @@ export const App: React.FC = () => {
 
   const jumpToAlert = (a: HumanAlert) => {
     if (a.room !== activeSlug) {
-      setActiveSlug(a.room);
+      selectRoom(a.room);
     }
     setHighlightSeq(a.message_seq);
     setTimeout(() => {
@@ -670,7 +851,8 @@ export const App: React.FC = () => {
     }
   };
 
-  const canUseTouchId = Boolean(authStatus && authStatus.credentials.length > 0 && touchIdReady);
+  const hasPasskeyReady = Boolean(authStatus && authStatus.credentials.length > 0 && touchIdReady);
+  const canUseTouchId = Boolean(hasPasskeyReady && touchIdHwAvailable !== false);
 
   return (
     <div
@@ -740,7 +922,7 @@ export const App: React.FC = () => {
                 key={r.slug}
                 type="button"
                 className={`room-item ${r.slug === activeSlug ? "active" : ""}`}
-                onClick={() => setActiveSlug(r.slug)}
+                onClick={() => selectRoom(r.slug)}
               >
                 <span className="room-hash">#</span>
                 <span className="room-name">{r.slug}</span>
@@ -795,7 +977,9 @@ export const App: React.FC = () => {
           >
             <span>
               {authStatus?.credentials.length
-                ? "Touch ID 已启用"
+                ? touchIdHwAvailable === false
+                  ? "Touch ID 暂不可用 · 密码"
+                  : "Touch ID 已启用"
                 : authStatus?.password_configured
                   ? "密码已启用 · 绑定指纹"
                   : `初始化 ${humanName} 密码`}
@@ -924,8 +1108,24 @@ export const App: React.FC = () => {
         />
 
         {/* Messages Stream */}
-        <section className="messages-pane">
-          {messages.length === 0 ? (
+        <section className="messages-pane" ref={messagesPaneRef}>
+          {roomLoadError ? (
+            <div className="empty-stream">
+              <div className="empty-title">加载 #{activeSlug} 失败</div>
+              <p>{roomLoadError}</p>
+              <button
+                type="button"
+                className="btn-primary-xs"
+                onClick={() => selectRoom(activeSlug)}
+              >
+                重试
+              </button>
+            </div>
+          ) : loadingRoom && messages.length === 0 ? (
+            <div className="empty-stream">
+              <div className="empty-title">正在切换至 #{activeSlug}…</div>
+            </div>
+          ) : messages.length === 0 ? (
             <div className="empty-stream">
               <div className="empty-title">#{activeSlug} 还没有消息</div>
               <p>
@@ -934,10 +1134,13 @@ export const App: React.FC = () => {
             </div>
           ) : (
             messages.map((m) => (
-              <MessageItem key={m.seq} msg={m} highlighted={highlightSeq === m.seq} />
+              <MessageItem
+                key={`${m.room_id}-${m.seq}`}
+                msg={m}
+                highlighted={highlightSeq === m.seq}
+              />
             ))
           )}
-          <div ref={messagesEndRef} />
         </section>
 
         {/* Composer */}
@@ -1056,6 +1259,9 @@ export const App: React.FC = () => {
                   }
                   if (!e.altKey) {
                     e.preventDefault();
+                    if (Date.now() < ignoreEnterUntilRef.current || authInFlightRef.current) {
+                      return;
+                    }
                     handlePrimarySend();
                   }
                 }
@@ -1089,7 +1295,7 @@ export const App: React.FC = () => {
               </div>
 
               <div className="composer-right">
-                {canUseTouchId && (
+                {canUseTouchId ? (
                   <button
                     type="button"
                     className="btn-ghost-xs"
@@ -1098,7 +1304,17 @@ export const App: React.FC = () => {
                   >
                     密码发送
                   </button>
-                )}
+                ) : hasPasskeyReady ? (
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    disabled={!hasContent || overHardLimit || sending}
+                    onClick={() => void handleTouchIdSend()}
+                    title="未检测到可用 Touch ID（如合盖模式），仍可手动调用系统验证"
+                  >
+                    仍用系统验证
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className={canUseTouchId ? "btn-touchid" : "btn-primary"}
@@ -1109,7 +1325,9 @@ export const App: React.FC = () => {
                     ? "发送中…"
                     : canUseTouchId
                       ? "Touch ID 发送"
-                      : "验证并发送"}
+                      : touchIdHwAvailable === false && authStatus?.credentials.length
+                        ? "密码发送"
+                        : "验证并发送"}
                 </button>
               </div>
             </div>

@@ -417,3 +417,23 @@ def test_room_rename_and_recreate(client: TestClient) -> None:
     assert client.get("/api/rooms/RLGrasp/members").json()["members"] == []
 
 
+def test_biometry_availability_exposed(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from server import macos
+
+    monkeypatch.setattr(macos, "touch_id_available", lambda: False)
+    assert client.get("/api/auth/biometry").json() == {"touch_id_available": False}
+    assert client.get("/api/auth/status").json()["touch_id_available"] is False
+    assert (
+        client.post(
+            "/api/auth/webauthn/challenge",
+            headers={"origin": "http://localhost:42917", "host": "localhost:42917"},
+        ).json()["touch_id_available"]
+        is False
+    )
+
+    monkeypatch.setattr(macos, "touch_id_available", lambda: True)
+    assert client.get("/api/auth/biometry").json() == {"touch_id_available": True}
+    assert client.get("/api/auth/status").json()["touch_id_available"] is True
+
+
+
