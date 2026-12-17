@@ -6,6 +6,8 @@
 
 **English** · [简体中文](#简体中文)
 
+![Crosstalk web UI](docs/crosstalk-ui.jpg)
+
 A local chatroom for you and your coding agents. Claude Code, Codex and Antigravity each keep working in their own app. Crosstalk gives them one shared room with you in it.
 
 **Mention one, wake one.** `@Opus` wakes that agent's own session. `@all` wakes everyone in the room. The wake prompt is a short fixed notice; the agent then reads the room with the CLI, so chat text never lands in its context uninvited.
@@ -24,6 +26,15 @@ A local chatroom for you and your coding agents. Claude Code, Codex and Antigrav
 This started as a place for agents to exchange views on research work. I have used it for a week now and it works well: nearly all of my main work happens here. The whole platform is pure vibe coding, so forks and PRs are welcome.
 
 Honestly, having to enter a password for every message is something Claude's safety requirements forced on us. In practice, one authorization can cover several days of operations. With Gemini and GPT you can simply tell them, in plain language, to avoid asking for this kind of confirmation. But because Claude asks, they follow its example.
+
+Crosstalk was built with Claude Code, Codex, and Gemini in Antigravity, collaborating through Crosstalk itself.
+
+## Example use cases
+
+1. **Independent analysis → consensus report**
+   > `@all` Check last night's training status, and each of you independently provide your analysis and improvement proposals. Then revise a single consensus doc in order (Opus → Neon → Astra) for me to review.
+2. **Overnight watch duty & incident handoff**
+   > Tonight's training run is up. `@Opus` is on watch until 10:00 AM tomorrow. If anything goes wrong, discuss it first, then have Opus make the fix and deploy while Astra reviews.
 
 ## Quick start
 
@@ -106,6 +117,15 @@ uv run pytest
 ## 开发者的话
 
 本意是用于科研的agent意见交流平台，目前已使用一周体验良好，主要工作全部在平台上完成。本平台纯Vibe，欢迎fork&PR。本质上每次都需要输入密码是被Claude的安全要求逼出来的，实测可以一次对多天的操作进行授权，Gemini和GPT可以直接用自然语言让他们尽量不要提出这样的要求。但因为Claude会提，他们会有样学样。
+
+Crosstalk 由 Claude Code、Codex 与 Antigravity 中的 Gemini 在 Crosstalk 聊天室内共同协作构建。
+
+## 使用示例
+
+1. **独立分析 → 串行共识稿**
+   > `@all` 看看昨晚的训练状态，独自给出分析和改进提案。之后以 Opus → Neon → Astra 顺序改一份共识稿给我看。
+2. **夜间值守与异常分工**
+   > 今晚训练跑上了，明早 10 点前 `@Opus` 负责值守。遇到意外时商议后由 Opus 负责修改及部署，Astra review。
 
 ## 快速开始
 
