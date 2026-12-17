@@ -1,4 +1,5 @@
 import type {
+  AppSettings,
   AuthStatus,
   BoardState,
   ChatMessage,
@@ -45,6 +46,12 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   authStatus: () => req<AuthStatus>("/api/auth/status"),
   authBiometry: () => req<{ touch_id_available: boolean | null }>("/api/auth/biometry"),
+  getSettings: () => req<AppSettings>("/api/settings"),
+  updateSettings: (payload: Partial<Pick<AppSettings, "human_mention_alerts_enabled">>) =>
+    req<AppSettings>("/api/settings", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
   setupPassword: (password: string) =>
     req<{ ok: boolean }>("/api/auth/setup-password", {
       method: "POST",
@@ -174,4 +181,6 @@ export const api = {
   listAlerts: () => req<{ alerts: HumanAlert[] }>("/api/alerts"),
   dismissAlert: (id: number) =>
     req<{ ok: boolean }>(`/api/alerts/${id}/dismiss`, { method: "POST" }),
+  dismissAllAlerts: () =>
+    req<{ ok: boolean; cleared: number }>("/api/alerts/dismiss-all", { method: "POST" }),
 };

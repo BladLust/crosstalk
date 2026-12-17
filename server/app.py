@@ -197,7 +197,7 @@ def _insert_message_tx(
         )
 
     human_alert: dict[str, Any] | None = None
-    if parsed_mentions.get("mentions_human"):
+    if parsed_mentions.get("mentions_human") and config.human_mention_alerts_enabled():
         preview = (body or "").replace("\n", " ").strip()[:200]
         cur = conn.execute(
             """
@@ -418,6 +418,10 @@ class MarkDeliveredReq(BaseModel):
     up_to: int
 
 
+class UpdateSettingsReq(BaseModel):
+    human_mention_alerts_enabled: bool | None = None
+
+
 # ---- FastAPI App ----
 
 
@@ -555,6 +559,27 @@ def create_app() -> FastAPI:
     def auth_biometry() -> dict[str, Any]:
         return {"touch_id_available": macos.touch_id_available()}
 
+    @app.get("/api/settings")
+    def get_settings() -> dict[str, Any]:
+        return {
+            "human_name": config.HUMAN_HANDLE,
+            "human_mention_alerts_enabled": config.human_mention_alerts_enabled(),
+        }
+
+    @app.patch("/api/settings")
+    def patch_settings(req: UpdateSettingsReq) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        if req.human_mention_alerts_enabled is not None:
+            updates["human_mention_alerts_enabled"] = bool(req.human_mention_alerts_enabled)
+        if updates:
+            config.save_settings(updates)
+        payload = {
+            "human_name": config.HUMAN_HANDLE,
+            "human_mention_alerts_enabled": config.human_mention_alerts_enabled(),
+        }
+        broker.publish_sse("settings_updated", payload)
+        return payload
+
     @app.post("/api/auth/setup-password")
     def setup_password(req: SetupPasswordReq) -> dict[str, Any]:
         with db.db_session(write=True) as conn:
@@ -613,6 +638,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/rooms")
     def list_rooms() -> dict[str, Any]:
+        alerts_on = config.human_mention_alerts_enabled()
         with db.db_session() as conn:
             rows = conn.execute(
                 """
@@ -625,7 +651,13 @@ def create_app() -> FastAPI:
                 ORDER BY r.id ASC
                 """
             ).fetchall()
-            return {"rooms": [dict(r) for r in rows]}
+            out = []
+            for r in rows:
+                item = dict(r)
+                if not alerts_on:
+                    item["open_alerts"] = 0
+                out.append(item)
+            return {"rooms": out}
 
     @app.post("/api/rooms")
     def create_room(req: CreateRoomReq) -> dict[str, Any]:
@@ -1660,6 +1692,8 @@ def create_app() -> FastAPI:
 
     @app.get("/api/alerts")
     def list_alerts() -> dict[str, Any]:
+        if not config.human_mention_alerts_enabled():
+            return {"alerts": []}
         with db.db_session() as conn:
             rows = conn.execute(
                 """
@@ -1672,6 +1706,17 @@ def create_app() -> FastAPI:
                 """
             ).fetchall()
             return {"alerts": [dict(r) for r in rows]}
+
+    @app.post("/api/alerts/dismiss-all")
+    def dismiss_all_alerts() -> dict[str, Any]:
+        now = db.utc_now_iso()
+        with db.db_session(write=True) as conn:
+            cur = conn.execute(
+                "UPDATE human_alerts SET dismissed_at = ? WHERE dismissed_at IS NULL",
+                (now,),
+            )
+        broker.publish_sse("alerts_cleared", {"cleared": cur.rowcount})
+        return {"ok": True, "cleared": cur.rowcount}
 
     @app.post("/api/alerts/{alert_id}/dismiss")
     def dismiss_alert(alert_id: int) -> dict[str, Any]:

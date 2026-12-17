@@ -120,6 +120,11 @@ export interface AuthStatus {
   touch_id_available?: boolean | null;
 }
 
+export interface AppSettings {
+  human_name: string;
+  human_mention_alerts_enabled: boolean;
+}
+
 export interface UploadedItem {
   path: string;
   name: string;

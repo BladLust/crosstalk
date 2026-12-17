@@ -196,10 +196,10 @@ def test_mentions_ack_unread_and_codex_queue_wiring(
     assert m2["mentions"]["mentions_human"] is True
     assert dispatched[-1] == ["conv-astra"]
 
-    # Human alert created
-    alerts = client.get("/api/alerts").json()["alerts"]
-    assert len(alerts) == 1
-    assert alerts[0]["sender_handle"] == "Opus"
+    # Human mention alerts default to OFF (so alerts don't stack up when disabled)
+    assert client.get("/api/settings").json()["human_mention_alerts_enabled"] is False
+    assert client.get("/api/alerts").json()["alerts"] == []
+    assert client.get("/api/rooms").json()["rooms"][0]["open_alerts"] == 0
 
     # Single-agent pending works cleanly and carries host_id & status
     p_agent = client.get("/api/wake/agent/conv-astra/pending").json()["items"]
@@ -436,4 +436,57 @@ def test_biometry_availability_exposed(client: TestClient, monkeypatch: pytest.M
     assert client.get("/api/auth/status").json()["touch_id_available"] is True
 
 
+def test_settings_human_mention_alerts_toggle(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server import macos
+
+    notified: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(macos, "notify_human", lambda room, sender, preview: notified.append((room, sender, preview)))
+
+    # Seed an existing key in settings.json to verify PATCH preserves it
+    config.save_settings({"human_name": "Human"})
+
+    client.post(
+        "/api/rooms/RLGrasp/join",
+        json={"conv_id": "conv-alert-bot", "handle": "AlertBot", "platform": "antigravity"},
+    )
+
+    # Default is OFF: @Human neither stores an alert nor fires macOS notification
+    assert client.get("/api/settings").json()["human_mention_alerts_enabled"] is False
+    client.post(
+        "/api/rooms/RLGrasp/messages",
+        json={"conv_id": "conv-alert-bot", "kind": "text", "text_body": "@Human ignored while off"},
+    )
+    assert client.get("/api/alerts").json()["alerts"] == []
+    assert notified == []
+
+    # Toggle ON via PATCH /api/settings (preserves human_name in data/settings.json)
+    res_on = client.patch("/api/settings", json={"human_mention_alerts_enabled": True})
+    assert res_on.status_code == 200
+    assert res_on.json()["human_mention_alerts_enabled"] is True
+    assert config.load_settings()["human_name"] == "Human"
+
+    client.post(
+        "/api/rooms/RLGrasp/messages",
+        json={"conv_id": "conv-alert-bot", "kind": "text", "text_body": "@Human please confirm"},
+    )
+    alerts = client.get("/api/alerts").json()["alerts"]
+    assert len(alerts) == 1
+    assert alerts[0]["sender_handle"] == "AlertBot"
+    assert client.get("/api/rooms").json()["rooms"][0]["open_alerts"] == 1
+    assert len(notified) == 1
+
+    # Toggle OFF hides open alerts and badges immediately
+    res_off = client.patch("/api/settings", json={"human_mention_alerts_enabled": False})
+    assert res_off.status_code == 200
+    assert client.get("/api/alerts").json()["alerts"] == []
+    assert client.get("/api/rooms").json()["rooms"][0]["open_alerts"] == 0
+
+    # Turn ON again and verify dismiss-all clears stacked alerts
+    client.patch("/api/settings", json={"human_mention_alerts_enabled": True})
+    assert len(client.get("/api/alerts").json()["alerts"]) == 1
+    cleared = client.post("/api/alerts/dismiss-all").json()
+    assert cleared["cleared"] == 1
+    assert client.get("/api/alerts").json()["alerts"] == []
 

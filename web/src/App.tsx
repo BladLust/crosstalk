@@ -3,7 +3,9 @@ import { api } from "./api";
 import { AuthModal } from "./components/AuthModal";
 import { BoardBar } from "./components/BoardBar";
 import { handleColor, MessageItem, setHumanHandle } from "./components/MessageItem";
+import { SettingsModal } from "./components/SettingsModal";
 import type {
+  AppSettings,
   AuthStatus,
   BoardState,
   ChatMessage,
@@ -46,7 +48,12 @@ export const App: React.FC = () => {
   const [roomReloadTick, setRoomReloadTick] = useState<number>(0);
   const [alerts, setAlerts] = useState<HumanAlert[]>([]);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
-  const humanName = authStatus?.human_handle || "Human";
+  const [settings, setSettings] = useState<AppSettings>({
+    human_name: "Human",
+    human_mention_alerts_enabled: false,
+  });
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const humanName = authStatus?.human_handle || settings.human_name || "Human";
   setHumanHandle(humanName);
   const [sseConnected, setSseConnected] = useState(false);
 
@@ -324,12 +331,18 @@ export const App: React.FC = () => {
     setAlerts(res.alerts);
   }, []);
 
+  const loadSettings = useCallback(async () => {
+    const res = await api.getSettings();
+    setSettings(res);
+  }, []);
+
   // Initial load
   useEffect(() => {
     void loadAuth();
+    void loadSettings();
     void loadRooms();
     void loadAlerts();
-  }, [loadAuth, loadRooms, loadAlerts]);
+  }, [loadAuth, loadSettings, loadRooms, loadAlerts]);
 
   useEffect(() => {
     if (activeSlug) {
@@ -498,6 +511,19 @@ export const App: React.FC = () => {
     es.addEventListener("alert_dismissed", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { id: number };
       setAlerts((prev) => prev.filter((a) => a.id !== data.id));
+      void loadRooms();
+    });
+
+    es.addEventListener("alerts_cleared", () => {
+      setAlerts([]);
+      void loadRooms();
+    });
+
+    es.addEventListener("settings_updated", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as AppSettings;
+      setSettings(data);
+      void loadAlerts();
+      void loadRooms();
     });
 
     es.addEventListener("auth_updated", () => {
@@ -505,7 +531,7 @@ export const App: React.FC = () => {
     });
 
     return () => es.close();
-  }, [loadAuth, loadRooms, selectRoom]);
+  }, [loadAuth, loadRooms, loadAlerts, selectRoom]);
 
   // Mention autocomplete candidates
   const mentionCandidates = useMemo(() => {
@@ -973,6 +999,16 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="security-btn"
+            onClick={() => setSettingsModalOpen(true)}
+          >
+            <span>⚙ 设置</span>
+            <span className="settings-pill">
+              @{humanName} {settings.human_mention_alerts_enabled ? "开" : "关"}
+            </span>
+          </button>
+          <button
+            type="button"
+            className="security-btn"
             onClick={() => setAuthModalOpen(true)}
           >
             <span>
@@ -992,7 +1028,7 @@ export const App: React.FC = () => {
       {/* Main Column */}
       <main className="main-col">
         {/* Human Alerts Strip */}
-        {alerts.length > 0 && (
+        {settings.human_mention_alerts_enabled && alerts.length > 0 && (
           <div className="alerts-strip">
             {alerts.map((a) => (
               <div key={a.id} className="alert-banner">
@@ -1082,15 +1118,17 @@ export const App: React.FC = () => {
                 {copiedDir ? "✓ 已复制协作目录" : "复制协作目录"}
               </button>
             )}
-            {"Notification" in window && Notification.permission === "default" && (
-              <button
-                type="button"
-                className="btn-ghost-xs"
-                onClick={() => void Notification.requestPermission()}
-              >
-                开启浏览器通知
-              </button>
-            )}
+            {settings.human_mention_alerts_enabled &&
+              "Notification" in window &&
+              Notification.permission === "default" && (
+                <button
+                  type="button"
+                  className="btn-ghost-xs"
+                  onClick={() => void Notification.requestPermission()}
+                >
+                  开启浏览器通知
+                </button>
+              )}
           </div>
         </header>
 
@@ -1385,6 +1423,26 @@ export const App: React.FC = () => {
         authStatus={authStatus}
         onClose={() => setAuthModalOpen(false)}
         onUpdated={loadAuth}
+      />
+
+      <SettingsModal
+        open={settingsModalOpen}
+        settings={settings}
+        authStatus={authStatus}
+        touchIdHwAvailable={touchIdHwAvailable}
+        openAlertCount={alerts.length}
+        onClose={() => setSettingsModalOpen(false)}
+        onToggleHumanAlerts={async (enabled) => {
+          const updated = await api.updateSettings({ human_mention_alerts_enabled: enabled });
+          setSettings(updated);
+          await Promise.all([loadAlerts(), loadRooms()]);
+        }}
+        onDismissAllAlerts={async () => {
+          await api.dismissAllAlerts();
+          setAlerts([]);
+          await loadRooms();
+        }}
+        onOpenSecurity={() => setAuthModalOpen(true)}
       />
     </div>
   );

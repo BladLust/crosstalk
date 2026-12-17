@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("CHATROOM_DATA_DIR", str(PROJECT_ROOT / "data")))
@@ -16,16 +18,41 @@ DEFAULT_ROOM_SLUG = "RLGrasp"
 DEFAULT_ROOM_TITLE = "RLGrasp"
 DEFAULT_ROOM_DESC = "RLGrasp 研究与实验协作聊天室"
 
+_SETTINGS_LOCK = threading.Lock()
+
+
+def load_settings() -> dict[str, Any]:
+    path = DATA_DIR / "settings.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
+    with _SETTINGS_LOCK:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        path = DATA_DIR / "settings.json"
+        data = load_settings()
+        data.update(updates)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return data
+
+
+def human_mention_alerts_enabled() -> bool:
+    """Whether @<human> mentions trigger macOS notifications, badges, and top alert banners."""
+    return bool(load_settings().get("human_mention_alerts_enabled", False))
+
+
 def _load_human_handle() -> str:
     """The human's display name stays local: env, then git-ignored data/settings.json."""
     name = os.environ.get("CHATROOM_HUMAN_NAME", "").strip()
     if name:
         return name
-    try:
-        settings = json.loads((DATA_DIR / "settings.json").read_text(encoding="utf-8"))
-        name = str(settings.get("human_name", "")).strip()
-    except (OSError, ValueError, AttributeError):
-        name = ""
+    name = str(load_settings().get("human_name", "")).strip()
     return name or "Human"
 
 
