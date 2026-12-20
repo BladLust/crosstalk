@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -14,9 +15,6 @@ WEB_DIST_DIR = PROJECT_ROOT / "web" / "dist"
 
 DEFAULT_HOST = os.environ.get("CHATROOM_HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.environ.get("CHATROOM_PORT", "42917"))
-DEFAULT_ROOM_SLUG = "RLGrasp"
-DEFAULT_ROOM_TITLE = "RLGrasp"
-DEFAULT_ROOM_DESC = "RLGrasp 研究与实验协作聊天室"
 
 _SETTINGS_LOCK = threading.Lock()
 
@@ -56,7 +54,32 @@ def _load_human_handle() -> str:
     return name or "Human"
 
 
+ROOM_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+DEFAULT_ROOM_FALLBACK = "General"
+
+
+def _load_default_room() -> str:
+    """Initial room slug seeded only on a brand-new empty DB.
+
+    Precedence: CHATROOM_DEFAULT_ROOM env > data/settings.json default_room > 'General'.
+    Invalid values fall back to 'General'.
+    """
+    env_raw = os.environ.get("CHATROOM_DEFAULT_ROOM")
+    if isinstance(env_raw, str) and env_raw.strip():
+        slug = env_raw.strip()
+        return slug if ROOM_SLUG_RE.match(slug) else DEFAULT_ROOM_FALLBACK
+    settings_raw = load_settings().get("default_room")
+    if isinstance(settings_raw, str):
+        slug = settings_raw.strip()
+        if ROOM_SLUG_RE.match(slug):
+            return slug
+    return DEFAULT_ROOM_FALLBACK
+
+
 HUMAN_HANDLE = _load_human_handle()
+DEFAULT_ROOM_SLUG = _load_default_room()
+DEFAULT_ROOM_TITLE = DEFAULT_ROOM_SLUG
+DEFAULT_ROOM_DESC = f"{DEFAULT_ROOM_SLUG} 协作聊天室"
 MAX_MESSAGE_CHARS = 4000
 SOFT_MESSAGE_ZH_CHARS = 500
 SOFT_MESSAGE_EN_WORDS = 300

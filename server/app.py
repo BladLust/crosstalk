@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 from . import alarms, auth, codex_queue, config, db, macos, mentions
 from .events import broker
 
-ROOM_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+ROOM_SLUG_RE = config.ROOM_SLUG_RE
 HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 BOARD_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
 
@@ -536,9 +536,11 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
+        with db.db_session() as conn:
+            default_room = db.resolve_default_room_slug(conn)
         return {
             "ok": True,
-            "default_room": config.DEFAULT_ROOM_SLUG,
+            "default_room": default_room,
             "max_message_chars": config.MAX_MESSAGE_CHARS,
             "soft_zh_chars": config.SOFT_MESSAGE_ZH_CHARS,
             "soft_en_words": config.SOFT_MESSAGE_EN_WORDS,

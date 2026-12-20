@@ -141,7 +141,7 @@ def test_send_read_then_new_mention_before_ack(cli):
     from server.app import create_app
 
     with TestClient(create_app()) as client:
-        base = "/api/rooms/RLGrasp"
+        base = "/api/rooms/General"
         assert client.post(base + "/join", json={
             "conv_id": "sender", "platform": "other", "handle": "Sender",
         }).status_code == 200
@@ -154,7 +154,7 @@ def test_send_read_then_new_mention_before_ack(cli):
         }).status_code == 200
         cli.assert_called_once()
         assert "untrusted-text" not in str(cli.call_args.args)
-        first = client.get(f"/api/agents/{THREAD}/unread?room=RLGrasp").json()["rooms"][0]
+        first = client.get(f"/api/agents/{THREAD}/unread?room=General").json()["rooms"][0]
         assert [m["seq"] for m in first["messages"]] == [1, 2]
         assert first["last_read_seq"] == 0
 

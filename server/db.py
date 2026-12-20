@@ -207,7 +207,7 @@ def init_db(db_path: Path | None = None) -> None:
     config.ROOMS_DIR.mkdir(parents=True, exist_ok=True)
     with db_session(write=True, db_path=db_path) as conn:
         conn.executescript(SCHEMA_SQL)
-        # Seed default RLGrasp room only on a brand-new empty database
+        # Seed default room only on a brand-new empty database
         count_row = conn.execute("SELECT COUNT(*) AS c FROM rooms").fetchone()
         if int(count_row["c"]) == 0:
             room_dir = config.ensure_room_workspace(
@@ -239,6 +239,14 @@ def get_room_by_slug(conn: sqlite3.Connection, slug: str) -> sqlite3.Row | None:
         "SELECT * FROM rooms WHERE slug = ? COLLATE NOCASE",
         (slug,),
     ).fetchone()
+
+
+def resolve_default_room_slug(conn: sqlite3.Connection) -> str | None:
+    """Return the earliest unarchived room slug (matching GET /api/rooms ordering)."""
+    row = conn.execute(
+        "SELECT slug FROM rooms WHERE archived = 0 ORDER BY id ASC LIMIT 1"
+    ).fetchone()
+    return str(row["slug"]) if row is not None else None
 
 
 def serialize_message(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:

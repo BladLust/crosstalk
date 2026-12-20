@@ -1,4 +1,5 @@
 import os
 
-# Pin the configurable human name so tests never depend on a machine's data/settings.json.
+# Pin local machine settings so tests never depend on data/settings.json.
 os.environ["CHATROOM_HUMAN_NAME"] = "Human"
+os.environ["CHATROOM_DEFAULT_ROOM"] = "General"

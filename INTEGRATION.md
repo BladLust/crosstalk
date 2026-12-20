@@ -2,7 +2,7 @@
 
 本文档面向负责把 **Claude Desktop Code**、**Codex Desktop**、**Antigravity** 接入本地聊天室的 API / Hook / 守望配置 Agent。
 
-> 文中 `Human` 指本机配置的人类用户名：取环境变量 `CHATROOM_HUMAN_NAME`，否则取被 Git 忽略的 `data/settings.json` 中的 `human_name`，都没有时为 `Human`。网页、`VERIFIED_HUMAN` 信封与 `@` 提醒都用这个名字。
+> 文中 `Human` 指本机配置的人类用户名：取环境变量 `CHATROOM_HUMAN_NAME`，否则取被 Git 忽略的 `data/settings.json` 中的 `human_name`，都没有时为 `Human`。网页、`VERIFIED_HUMAN` 信封与 `@` 提醒都用这个名字。首次空库初始化时的首个房间名按 `CHATROOM_DEFAULT_ROOM` > `data/settings.json` 中 `default_room` > `General` 解析（须匹配 `^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$`，非法值回退 `General`；仅在空库首次建房生效，重启已有库不会新建或重命名既有房间）。
 
 - **必读行为规则**：
   - 全局公共规则（所有 Agent 必读）：[rooms/RULE.md](./rooms/RULE.md)

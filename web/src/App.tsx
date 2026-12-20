@@ -4,6 +4,13 @@ import { AuthModal } from "./components/AuthModal";
 import { BoardBar } from "./components/BoardBar";
 import { handleColor, MessageItem, setHumanHandle } from "./components/MessageItem";
 import { SettingsModal } from "./components/SettingsModal";
+import {
+  deriveNoRoomView,
+  pickActiveRoomSlug,
+  shouldSyncRoomsOnSseOpen,
+  type RoomListStatus,
+  type RoomSnapshot,
+} from "./roomState";
 import type {
   AppSettings,
   AuthStatus,
@@ -29,16 +36,11 @@ interface ReadyChallenge {
   expiresAt: number;
 }
 
-interface RoomSnapshot {
-  room: RoomSummary;
-  members: RoomMember[];
-  board: BoardState;
-  messages: ChatMessage[];
-}
-
 export const App: React.FC = () => {
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
-  const [activeSlug, setActiveSlug] = useState<string>("RLGrasp");
+  const [roomsStatus, setRoomsStatus] = useState<RoomListStatus>("loading");
+  const [roomsError, setRoomsError] = useState<string | null>(null);
+  const [activeSlug, setActiveSlug] = useState<string>("");
   const [roomDetail, setRoomDetail] = useState<RoomSummary | null>(null);
   const [members, setMembers] = useState<RoomMember[]>([]);
   const [board, setBoard] = useState<BoardState | null>(null);
@@ -109,7 +111,9 @@ export const App: React.FC = () => {
   activeSlugRef.current = activeSlug;
   const roomsRef = useRef(rooms);
   roomsRef.current = rooms;
-  const roomCacheRef = useRef<Record<string, RoomSnapshot>>({});
+  const roomsStatusRef = useRef<RoomListStatus>(roomsStatus);
+  roomsStatusRef.current = roomsStatus;
+  const roomCacheRef = useRef<Map<string, RoomSnapshot>>(new Map());
   const roomLoadSeqRef = useRef(0);
   const roomAbortRef = useRef<AbortController | null>(null);
   const dragDepthRef = useRef(0);
@@ -262,7 +266,7 @@ export const App: React.FC = () => {
     setRenameRoomOpen(false);
     setMentionQuery(null);
     setRoomLoadError(null);
-    const cached = roomCacheRef.current[slug];
+    const cached = roomCacheRef.current.get(slug);
     if (cached) {
       setRoomDetail(cached.room);
       setMembers(cached.members);
@@ -281,13 +285,40 @@ export const App: React.FC = () => {
     setRoomReloadTick((t) => t + 1);
   }, []);
 
-  const loadRooms = useCallback(async () => {
-    const res = await api.listRooms();
-    setRooms(res.rooms);
-    if (res.rooms.length > 0 && !res.rooms.some((r) => r.slug === activeSlugRef.current)) {
-      selectRoom(res.rooms[0].slug);
-    }
-  }, [selectRoom]);
+  const loadRooms = useCallback(
+    async (opts?: { showLoading?: boolean }) => {
+      if (opts?.showLoading) {
+        setRoomsStatus("loading");
+        setRoomsError(null);
+      }
+      try {
+        const res = await api.listRooms();
+        setRooms(res.rooms);
+        setRoomsError(null);
+        setRoomsStatus("ready");
+        const nextSlug = pickActiveRoomSlug(res.rooms, activeSlugRef.current);
+        if (!nextSlug) {
+          activeSlugRef.current = "";
+          setActiveSlug("");
+          setRoomDetail(null);
+          setMembers([]);
+          setBoard(null);
+          setMessages([]);
+          setLoadingRoom(false);
+          setRoomLoadError(null);
+        } else if (nextSlug !== activeSlugRef.current) {
+          selectRoom(nextSlug);
+        }
+      } catch (ex) {
+        const msg = ex instanceof Error ? ex.message : String(ex);
+        setRoomsError(msg);
+        if (!activeSlugRef.current || roomsRef.current.length === 0) {
+          setRoomsStatus("error");
+        }
+      }
+    },
+    [selectRoom]
+  );
 
   const loadActiveRoom = useCallback(async (slug: string) => {
     roomAbortRef.current?.abort();
@@ -295,7 +326,7 @@ export const App: React.FC = () => {
     roomAbortRef.current = ac;
     const seq = ++roomLoadSeqRef.current;
 
-    if (!roomCacheRef.current[slug]) {
+    if (!roomCacheRef.current.has(slug)) {
       setLoadingRoom(true);
     }
     setRoomLoadError(null);
@@ -312,7 +343,7 @@ export const App: React.FC = () => {
         board: detail.board,
         messages: msgs.messages,
       };
-      roomCacheRef.current[slug] = snapshot;
+      roomCacheRef.current.set(slug, snapshot);
       setRoomDetail(snapshot.room);
       setMembers(snapshot.members);
       setBoard(snapshot.board);
@@ -338,10 +369,10 @@ export const App: React.FC = () => {
 
   // Initial load
   useEffect(() => {
-    void loadAuth();
-    void loadSettings();
+    void loadAuth().catch(() => {});
+    void loadSettings().catch(() => {});
     void loadRooms();
-    void loadAlerts();
+    void loadAlerts().catch(() => {});
   }, [loadAuth, loadSettings, loadRooms, loadAlerts]);
 
   useEffect(() => {
@@ -395,12 +426,17 @@ export const App: React.FC = () => {
   // Live SSE subscription
   useEffect(() => {
     const es = new EventSource("/api/events");
-    es.onopen = () => setSseConnected(true);
+    es.onopen = () => {
+      setSseConnected(true);
+      if (shouldSyncRoomsOnSseOpen(roomsStatusRef.current, activeSlugRef.current)) {
+        void loadRooms();
+      }
+    };
     es.onerror = () => setSseConnected(false);
 
     es.addEventListener("message", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { room: string; message: ChatMessage };
-      const cached = roomCacheRef.current[data.room];
+      const cached = roomCacheRef.current.get(data.room);
       if (cached && !cached.messages.some((m) => m.seq === data.message.seq)) {
         cached.messages = [...cached.messages, data.message];
       }
@@ -420,7 +456,7 @@ export const App: React.FC = () => {
         members: RoomMember[];
       };
       const ackedSet = new Set(data.acked_seqs);
-      const cached = roomCacheRef.current[data.room];
+      const cached = roomCacheRef.current.get(data.room);
       if (cached) {
         cached.members = data.members;
         cached.messages = cached.messages.map((m) =>
@@ -453,7 +489,7 @@ export const App: React.FC = () => {
 
     es.addEventListener("members_updated", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { room: string; members: RoomMember[] };
-      const cached = roomCacheRef.current[data.room];
+      const cached = roomCacheRef.current.get(data.room);
       if (cached) cached.members = data.members;
       if (data.room === activeSlugRef.current) {
         setMembers(data.members);
@@ -475,7 +511,7 @@ export const App: React.FC = () => {
 
     es.addEventListener("board_updated", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { room: string; board: BoardState };
-      const cached = roomCacheRef.current[data.room];
+      const cached = roomCacheRef.current.get(data.room);
       if (cached) cached.board = data.board;
       if (data.room === activeSlugRef.current) {
         setBoard(data.board);
@@ -491,7 +527,7 @@ export const App: React.FC = () => {
         old_slug: string;
         room: RoomSummary;
       };
-      delete roomCacheRef.current[data.old_slug];
+      roomCacheRef.current.delete(data.old_slug);
       void loadRooms();
       if (data.old_slug.toLowerCase() === activeSlugRef.current.toLowerCase()) {
         selectRoom(data.room.slug);
@@ -574,7 +610,7 @@ export const App: React.FC = () => {
   // Drag-and-drop & paste upload handler
   const handleFilesAdded = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
-    if (files.length === 0) return;
+    if (!activeSlug || files.length === 0) return;
     setUploading(true);
     setSendError(null);
     try {
@@ -608,6 +644,7 @@ export const App: React.FC = () => {
   const overHardLimit = text.length > HARD_LIMIT;
 
   const commitSend = async (authPayload: Record<string, unknown>) => {
+    if (!activeSlug) return;
     setSending(true);
     setSendError(null);
     try {
@@ -721,7 +758,7 @@ export const App: React.FC = () => {
   };
 
   const handlePrimarySend = () => {
-    if (!hasContent || overHardLimit || sending || authInFlightRef.current) return;
+    if (!activeSlug || !hasContent || overHardLimit || sending || authInFlightRef.current) return;
     if (!authStatus?.password_configured) {
       setAuthModalOpen(true);
       return;
@@ -823,7 +860,7 @@ export const App: React.FC = () => {
 
   const handleRenameRoomSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!renameSlug.trim()) return;
+    if (!activeSlug || !renameSlug.trim()) return;
     try {
       const res = await api.renameRoom(
         activeSlug,
@@ -831,7 +868,7 @@ export const App: React.FC = () => {
         renameSlug.trim(),
         renameDesc.trim()
       );
-      delete roomCacheRef.current[activeSlug];
+      roomCacheRef.current.delete(activeSlug);
       setRenameRoomOpen(false);
       await loadRooms();
       selectRoom(res.room.slug);
@@ -879,6 +916,7 @@ export const App: React.FC = () => {
 
   const hasPasskeyReady = Boolean(authStatus && authStatus.credentials.length > 0 && touchIdReady);
   const canUseTouchId = Boolean(hasPasskeyReady && touchIdHwAvailable !== false);
+  const noRoomView = deriveNoRoomView(roomsStatus, roomsError);
 
   return (
     <div
@@ -892,7 +930,7 @@ export const App: React.FC = () => {
         }
       }}
     >
-      {dragOver && (
+      {dragOver && activeSlug && (
         <div className="drop-overlay">
           <div className="drop-card">
             释放文件以存入 <code>rooms/{activeSlug}/</code>
@@ -946,18 +984,33 @@ export const App: React.FC = () => {
             </form>
           )}
           <nav className="room-list">
-            {rooms.map((r) => (
-              <button
-                key={r.slug}
-                type="button"
-                className={`room-item ${r.slug === activeSlug ? "active" : ""}`}
-                onClick={() => selectRoom(r.slug)}
-              >
-                <span className="room-hash">#</span>
-                <span className="room-name">{r.slug}</span>
-                {!!r.open_alerts && <span className="room-alert-badge">{r.open_alerts}</span>}
-              </button>
-            ))}
+            {rooms.length === 0 && roomsStatus === "error" ? (
+              <div className="muted-xs">
+                加载失败{" "}
+                <button
+                  type="button"
+                  className="btn-ghost-xs"
+                  onClick={() => void loadRooms({ showLoading: true })}
+                >
+                  重试
+                </button>
+              </div>
+            ) : rooms.length === 0 && roomsStatus === "ready" ? (
+              <div className="muted-xs">暂无聊天室</div>
+            ) : (
+              rooms.map((r) => (
+                <button
+                  key={r.slug}
+                  type="button"
+                  className={`room-item ${r.slug === activeSlug ? "active" : ""}`}
+                  onClick={() => selectRoom(r.slug)}
+                >
+                  <span className="room-hash">#</span>
+                  <span className="room-name">{r.slug}</span>
+                  {!!r.open_alerts && <span className="room-alert-badge">{r.open_alerts}</span>}
+                </button>
+              ))
+            )}
           </nav>
         </div>
 
@@ -1093,7 +1146,11 @@ export const App: React.FC = () => {
             </form>
           ) : (
             <div>
-              <h1>#{roomDetail?.slug || activeSlug}</h1>
+              <h1>
+                {roomDetail?.slug || activeSlug
+                  ? `#${roomDetail?.slug || activeSlug}`
+                  : noRoomView.title}
+              </h1>
               {roomDetail?.description && <span className="room-desc">{roomDetail.description}</span>}
             </div>
           )}
@@ -1139,10 +1196,12 @@ export const App: React.FC = () => {
         <BoardBar
           board={board}
           onSave={async (key, label, value, icon) => {
+            if (!activeSlug) return;
             const updated = await api.setBoardItem(activeSlug, key, { label, value, icon });
             setBoard(updated);
           }}
           onDelete={async (key) => {
+            if (!activeSlug) return;
             const updated = await api.deleteBoardItem(activeSlug, key);
             setBoard(updated);
           }}
@@ -1150,7 +1209,30 @@ export const App: React.FC = () => {
 
         {/* Messages Stream */}
         <section className="messages-pane" ref={messagesPaneRef}>
-          {roomLoadError ? (
+          {!activeSlug ? (
+            <div className="empty-stream">
+              <div className="empty-title">{noRoomView.title}</div>
+              {noRoomView.detail && <p>{noRoomView.detail}</p>}
+              {noRoomView.action === "retry" && (
+                <button
+                  type="button"
+                  className="btn-primary-xs"
+                  onClick={() => void loadRooms({ showLoading: true })}
+                >
+                  重试
+                </button>
+              )}
+              {noRoomView.action === "create" && (
+                <button
+                  type="button"
+                  className="btn-primary-xs"
+                  onClick={() => setNewRoomOpen(true)}
+                >
+                  + 新建聊天室
+                </button>
+              )}
+            </div>
+          ) : roomLoadError ? (
             <div className="empty-stream">
               <div className="empty-title">加载 #{activeSlug} 失败</div>
               <p>{roomLoadError}</p>
@@ -1251,7 +1333,12 @@ export const App: React.FC = () => {
               ref={textareaRef}
               className="composer-input"
               rows={3}
-              placeholder={`在 #${activeSlug} 发言…（Enter 发送 · Shift+Enter 换行并自动续写 1. / - 列表 · 拖拽或粘贴文件）`}
+              disabled={!activeSlug}
+              placeholder={
+                activeSlug
+                  ? `在 #${activeSlug} 发言…（Enter 发送 · Shift+Enter 换行并自动续写 1. / - 列表 · 拖拽或粘贴文件）`
+                  : noRoomView.placeholder
+              }
               value={text}
               onChange={(e) => {
                 setText(e.target.value);
@@ -1317,6 +1404,7 @@ export const App: React.FC = () => {
                     type="file"
                     multiple
                     hidden
+                    disabled={!activeSlug || uploading}
                     onChange={(e) => {
                       if (e.target.files?.length) {
                         void handleFilesAdded(e.target.files);
@@ -1340,7 +1428,7 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="btn-ghost-xs"
-                    disabled={!hasContent || overHardLimit || sending}
+                    disabled={!activeSlug || !hasContent || overHardLimit || sending}
                     onClick={() => openPasswordFallback(null)}
                   >
                     密码发送
@@ -1349,7 +1437,7 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="btn-ghost-xs"
-                    disabled={!hasContent || overHardLimit || sending}
+                    disabled={!activeSlug || !hasContent || overHardLimit || sending}
                     onClick={() => void handleTouchIdSend()}
                     title="未检测到可用 Touch ID（如合盖模式），仍可手动调用系统验证"
                   >
@@ -1359,7 +1447,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className={canUseTouchId ? "btn-touchid" : "btn-primary"}
-                  disabled={!hasContent || overHardLimit || sending}
+                  disabled={!activeSlug || !hasContent || overHardLimit || sending}
                   onClick={handlePrimarySend}
                 >
                   {sending
