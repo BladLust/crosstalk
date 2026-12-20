@@ -5,6 +5,12 @@ import { BoardBar } from "./components/BoardBar";
 import { handleColor, MessageItem, setHumanHandle } from "./components/MessageItem";
 import { SettingsModal } from "./components/SettingsModal";
 import {
+  composerPlaceholderForViewport,
+  MOBILE_BREAKPOINT_PX,
+  SHORT_VIEWPORT_HEIGHT_PX,
+  shouldSendOnEnter,
+} from "./mobile";
+import {
   deriveNoRoomView,
   pickActiveRoomSlug,
   shouldSyncRoomsOnSseOpen,
@@ -55,6 +61,10 @@ export const App: React.FC = () => {
     human_mention_alerts_enabled: false,
   });
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [isMobile, setIsMobile] = useState(false);
+  const [isShortViewport, setIsShortViewport] = useState(false);
+  const [isTouchLike, setIsTouchLike] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const humanName = authStatus?.human_handle || settings.human_name || "Human";
   setHumanHandle(humanName);
   const [sseConnected, setSseConnected] = useState(false);
@@ -117,6 +127,11 @@ export const App: React.FC = () => {
   const roomLoadSeqRef = useRef(0);
   const roomAbortRef = useRef<AbortController | null>(null);
   const dragDepthRef = useRef(0);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const mobileCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const newRoomInputRef = useRef<HTMLInputElement | null>(null);
+  const prevMobileNavOpenRef = useRef(false);
   const dragOverRef = useRef(false);
 
   // Bulletproof window-level file-drag handling:
@@ -168,7 +183,10 @@ export const App: React.FC = () => {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") resetDrag();
+      if (e.key === "Escape") {
+        resetDrag();
+        setMobileNavOpen(false);
+      }
     };
 
     window.addEventListener("dragenter", onDragEnter);
@@ -196,6 +214,76 @@ export const App: React.FC = () => {
       document.removeEventListener("visibilitychange", resetDrag);
     };
   }, []);
+
+  // Responsive mobile viewport, short landscape height, and coarse-pointer detection (SSR-safe)
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mobileMq = window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT_PX}px)`);
+    const shortMq = window.matchMedia(`(max-height: ${SHORT_VIEWPORT_HEIGHT_PX}px)`);
+    const touchMq = window.matchMedia("(pointer: coarse)");
+
+    const sync = () => {
+      const mobile = mobileMq.matches;
+      setIsMobile(mobile);
+      setIsShortViewport(shortMq.matches);
+      setIsTouchLike(touchMq.matches);
+      if (!mobile) setMobileNavOpen(false);
+    };
+    sync();
+
+    const bind = (mq: MediaQueryList, fn: () => void) => {
+      if (typeof mq.addEventListener === "function") {
+        mq.addEventListener("change", fn);
+        return () => mq.removeEventListener("change", fn);
+      }
+      mq.addListener(fn);
+      return () => mq.removeListener(fn);
+    };
+
+    const unbindMobile = bind(mobileMq, sync);
+    const unbindShort = bind(shortMq, sync);
+    const unbindTouch = bind(touchMq, sync);
+    return () => {
+      unbindMobile();
+      unbindShort();
+      unbindTouch();
+    };
+  }, []);
+
+  // Keep closed off-canvas mobile drawer non-interactive (inert) and manage focus
+  useEffect(() => {
+    const drawerHidden = isMobile && !mobileNavOpen;
+    const aside = sidebarRef.current as (HTMLElement & { inert?: boolean }) | null;
+    if (aside) {
+      aside.inert = drawerHidden;
+    }
+
+    const wasOpen = prevMobileNavOpenRef.current;
+    prevMobileNavOpenRef.current = mobileNavOpen;
+
+    if (!wasOpen && mobileNavOpen && isMobile) {
+      requestAnimationFrame(() => {
+        if (newRoomOpen && newRoomInputRef.current) {
+          newRoomInputRef.current.focus();
+        } else {
+          mobileCloseBtnRef.current?.focus();
+        }
+      });
+    } else if (wasOpen && !mobileNavOpen && isMobile && !settingsModalOpen && !authModalOpen) {
+      requestAnimationFrame(() => {
+        mobileMenuBtnRef.current?.focus();
+      });
+    }
+  }, [isMobile, mobileNavOpen, newRoomOpen, settingsModalOpen, authModalOpen]);
+
+  const openNewRoomForm = useCallback(() => {
+    setNewRoomOpen(true);
+    if (isMobile) {
+      setMobileNavOpen(true);
+    } else {
+      requestAnimationFrame(() => newRoomInputRef.current?.focus());
+    }
+  }, [isMobile]);
 
   const setPreparedChallenge = useCallback(
     (raw: { challenge_id: string; options: Record<string, unknown>; expires_in: number } | null) => {
@@ -263,6 +351,7 @@ export const App: React.FC = () => {
 
   const selectRoom = useCallback((slug: string) => {
     activeSlugRef.current = slug;
+    setMobileNavOpen(false);
     setRenameRoomOpen(false);
     setMentionQuery(null);
     setRoomLoadError(null);
@@ -917,6 +1006,9 @@ export const App: React.FC = () => {
   const hasPasskeyReady = Boolean(authStatus && authStatus.credentials.length > 0 && touchIdReady);
   const canUseTouchId = Boolean(hasPasskeyReady && touchIdHwAvailable !== false);
   const noRoomView = deriveNoRoomView(roomsStatus, roomsError);
+  const totalOpenAlerts = settings.human_mention_alerts_enabled
+    ? rooms.reduce((sum, r) => sum + (r.open_alerts || 0), 0)
+    : 0;
 
   return (
     <div
@@ -939,17 +1031,42 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {mobileNavOpen && (
+        <div
+          className="sidebar-backdrop"
+          aria-hidden="true"
+          onClick={() => setMobileNavOpen(false)}
+        />
+      )}
+
       {/* Left Sidebar */}
-      <aside className="sidebar">
+      <aside
+        ref={sidebarRef}
+        className={`sidebar ${mobileNavOpen ? "open" : ""}`}
+        aria-label="房间与成员导航"
+        aria-hidden={isMobile && !mobileNavOpen ? true : undefined}
+        inert={isMobile && !mobileNavOpen ? true : undefined}
+      >
         <div className="sidebar-brand">
           <div className="brand-title">
             <img src="/crosstalk.svg" width="30" height="30" alt="" />
             Crosstalk
           </div>
-          <span className={`sse-dot ${sseConnected ? "on" : "off"}`} title={sseConnected ? "实时连接正常" : "重连中"} />
+          <div className="sidebar-brand-right">
+            <span className={`sse-dot ${sseConnected ? "on" : "off"}`} title={sseConnected ? "实时连接正常" : "重连中"} />
+            <button
+              ref={mobileCloseBtnRef}
+              type="button"
+              className="btn-ghost-xs mobile-nav-close"
+              aria-label="关闭侧边栏"
+              onClick={() => setMobileNavOpen(false)}
+            >
+              ×
+            </button>
+          </div>
         </div>
 
-        <div className="sidebar-section">
+        <div className="sidebar-section sidebar-rooms">
           <div className="section-head">
             <span>聊天室</span>
             <button type="button" className="btn-ghost-xs" onClick={() => setNewRoomOpen((v) => !v)}>
@@ -959,6 +1076,7 @@ export const App: React.FC = () => {
           {newRoomOpen && (
             <form className="new-room-form" onSubmit={handleCreateRoom}>
               <input
+                ref={newRoomInputRef}
                 type="text"
                 placeholder="房间名 (如 VisionExp)"
                 value={newRoomSlug}
@@ -1055,7 +1173,10 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="security-btn"
-            onClick={() => setSettingsModalOpen(true)}
+            onClick={() => {
+              setMobileNavOpen(false);
+              setSettingsModalOpen(true);
+            }}
           >
             <span>⚙ 设置</span>
             <span className="settings-pill">
@@ -1065,7 +1186,10 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="security-btn"
-            onClick={() => setAuthModalOpen(true)}
+            onClick={() => {
+              setMobileNavOpen(false);
+              setAuthModalOpen(true);
+            }}
           >
             <span>
               {authStatus?.credentials.length
@@ -1116,85 +1240,107 @@ export const App: React.FC = () => {
 
         {/* Room Header */}
         <header className="room-header">
-          {renameRoomOpen ? (
-            <form className="rename-room-form" onSubmit={handleRenameRoomSubmit}>
-              <input
-                type="text"
-                value={renameSlug}
-                onChange={(e) => setRenameSlug(e.target.value)}
-                placeholder="新房间名"
-                className="input-sm"
-                required
-              />
-              <input
-                type="text"
-                value={renameDesc}
-                onChange={(e) => setRenameDesc(e.target.value)}
-                placeholder="房间简介"
-                className="input-sm rename-desc-in"
-              />
-              <button type="submit" className="btn-primary-xs">
-                保存
-              </button>
-              <button
-                type="button"
-                className="btn-ghost-xs"
-                onClick={() => setRenameRoomOpen(false)}
-              >
-                取消
-              </button>
-            </form>
-          ) : (
-            <div>
-              <h1>
-                {roomDetail?.slug || activeSlug
-                  ? `#${roomDetail?.slug || activeSlug}`
-                  : noRoomView.title}
-              </h1>
-              {roomDetail?.description && <span className="room-desc">{roomDetail.description}</span>}
-            </div>
-          )}
-          <div className="room-header-actions">
-            {!renameRoomOpen && roomDetail && (
-              <button
-                type="button"
-                className="btn-ghost-xs"
-                onClick={() => {
-                  setRenameSlug(roomDetail.slug);
-                  setRenameDesc(roomDetail.description || "");
-                  setRenameRoomOpen(true);
-                }}
-              >
-                重命名
-              </button>
-            )}
-            {roomDetail && (
-              <button
-                type="button"
-                className="btn-ghost-xs"
-                onClick={copyCollabDir}
-                title={roomDetail.collab_dir}
-              >
-                {copiedDir ? "✓ 已复制协作目录" : "复制协作目录"}
-              </button>
-            )}
-            {settings.human_mention_alerts_enabled &&
-              "Notification" in window &&
-              Notification.permission === "default" && (
+          <div className="room-header-left">
+            <button
+              ref={mobileMenuBtnRef}
+              type="button"
+              className="mobile-nav-btn"
+              aria-label="打开房间与成员菜单"
+              aria-expanded={mobileNavOpen}
+              onClick={() => setMobileNavOpen((v) => !v)}
+            >
+              <svg viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                <path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13" />
+              </svg>
+              <span className={`mobile-sse-dot ${sseConnected ? "on" : "off"}`} />
+              {totalOpenAlerts > 0 && (
+                <span className="mobile-alert-badge">{totalOpenAlerts}</span>
+              )}
+            </button>
+            {renameRoomOpen ? (
+              <form className="rename-room-form" onSubmit={handleRenameRoomSubmit}>
+                <input
+                  type="text"
+                  value={renameSlug}
+                  onChange={(e) => setRenameSlug(e.target.value)}
+                  placeholder="新房间名"
+                  className="input-sm"
+                  required
+                />
+                <input
+                  type="text"
+                  value={renameDesc}
+                  onChange={(e) => setRenameDesc(e.target.value)}
+                  placeholder="房间简介"
+                  className="input-sm rename-desc-in"
+                />
+                <button type="submit" className="btn-primary-xs">
+                  保存
+                </button>
                 <button
                   type="button"
                   className="btn-ghost-xs"
-                  onClick={() => void Notification.requestPermission()}
+                  onClick={() => setRenameRoomOpen(false)}
                 >
-                  开启浏览器通知
+                  取消
+                </button>
+              </form>
+            ) : (
+              <div className="room-title-block">
+                <h1>
+                  {roomDetail?.slug || activeSlug
+                    ? `#${roomDetail?.slug || activeSlug}`
+                    : noRoomView.title}
+                </h1>
+                {roomDetail?.description && <span className="room-desc">{roomDetail.description}</span>}
+              </div>
+            )}
+          </div>
+          {!renameRoomOpen && (
+            <div className="room-header-actions">
+              {roomDetail && (
+                <button
+                  type="button"
+                  className="btn-ghost-xs"
+                  onClick={() => {
+                    setRenameSlug(roomDetail.slug);
+                    setRenameDesc(roomDetail.description || "");
+                    setRenameRoomOpen(true);
+                  }}
+                >
+                  重命名
                 </button>
               )}
-          </div>
+              {roomDetail && (
+                <button
+                  type="button"
+                  className="btn-ghost-xs"
+                  onClick={copyCollabDir}
+                  title={roomDetail.collab_dir}
+                >
+                  {copiedDir ? "✓ 已复制协作目录" : "复制协作目录"}
+                </button>
+              )}
+              {settings.human_mention_alerts_enabled &&
+                "Notification" in window &&
+                Notification.permission === "default" && (
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    onClick={() => void Notification.requestPermission()}
+                  >
+                    开启浏览器通知
+                  </button>
+                )}
+            </div>
+          )}
         </header>
 
         {/* General Pinned Board */}
         <BoardBar
+          key={activeSlug || "__no_room__"}
           board={board}
+          isMobile={isMobile || isShortViewport}
           onSave={async (key, label, value, icon) => {
             if (!activeSlug) return;
             const updated = await api.setBoardItem(activeSlug, key, { label, value, icon });
@@ -1226,7 +1372,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="btn-primary-xs"
-                  onClick={() => setNewRoomOpen(true)}
+                  onClick={openNewRoomForm}
                 >
                   + 新建聊天室
                 </button>
@@ -1317,10 +1463,8 @@ export const App: React.FC = () => {
                     key={c.handle}
                     type="button"
                     className={`mention-opt ${idx === mentionIdx ? "active" : ""}`}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      insertMention(c.handle);
-                    }}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => insertMention(c.handle)}
                   >
                     <strong>@{c.handle}</strong>
                     <span>{c.subtitle}</span>
@@ -1332,13 +1476,13 @@ export const App: React.FC = () => {
             <textarea
               ref={textareaRef}
               className="composer-input"
-              rows={3}
+              rows={isMobile || isShortViewport ? 2 : 3}
               disabled={!activeSlug}
-              placeholder={
-                activeSlug
-                  ? `在 #${activeSlug} 发言…（Enter 发送 · Shift+Enter 换行并自动续写 1. / - 列表 · 拖拽或粘贴文件）`
-                  : noRoomView.placeholder
-              }
+              placeholder={composerPlaceholderForViewport(
+                activeSlug,
+                noRoomView.placeholder,
+                { isMobile, isTouchLike }
+              )}
               value={text}
               onChange={(e) => {
                 setText(e.target.value);
@@ -1347,7 +1491,8 @@ export const App: React.FC = () => {
               onPaste={handlePaste}
               onKeyDown={(e) => {
                 // Never intercept Enter during Chinese/Japanese IME composition
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                const composing = e.nativeEvent.isComposing || e.keyCode === 229;
+                if (composing) return;
 
                 if (mentionCandidates.length > 0) {
                   if (e.key === "ArrowDown") {
@@ -1379,13 +1524,21 @@ export const App: React.FC = () => {
                 }
 
                 if (e.key === "Enter") {
-                  if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+                  if ((e.shiftKey || isTouchLike) && !e.metaKey && !e.ctrlKey && !e.altKey) {
                     if (textareaRef.current && handleSmartNewline(textareaRef.current)) {
                       e.preventDefault();
                     }
                     return;
                   }
-                  if (!e.altKey) {
+                  if (
+                    shouldSendOnEnter({
+                      key: e.key,
+                      shiftKey: e.shiftKey,
+                      altKey: e.altKey,
+                      isComposing: composing,
+                      isTouchLike,
+                    })
+                  ) {
                     e.preventDefault();
                     if (Date.now() < ignoreEnterUntilRef.current || authInFlightRef.current) {
                       return;
@@ -1419,7 +1572,9 @@ export const App: React.FC = () => {
                   }`}
                 >
                   {text.length} / {HARD_LIMIT}
-                  {text.length > SOFT_LIMIT && !overHardLimit ? "（长内容建议写进 .md/.html 贴链接）" : ""}
+                  {text.length > SOFT_LIMIT && !overHardLimit && (
+                    <span className="char-counter-hint">（长内容建议写进 .md/.html 贴链接）</span>
+                  )}
                 </span>
               </div>
 
