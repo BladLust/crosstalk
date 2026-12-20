@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -722,21 +723,87 @@ def create_app() -> FastAPI:
                 else:
                     config.ensure_room_workspace(new_slug, title=req.title or new_slug)
 
-                # Rewrite stored file_refs and media_items pointing inside the moved room dir
+                # Rewrite stored file_refs and media_items pointing inside the moved room dir,
+                # and backfill any legacy text_body paths under old_dir that older parsers missed.
                 old_prefix = str(old_dir) + os.sep
                 new_prefix = str(new_dir) + os.sep
+                denied_roots = config.sensitive_roots()
                 msg_rows = conn.execute(
-                    "SELECT id, file_refs_json, media_items_json FROM messages WHERE room_id = ?",
+                    "SELECT id, kind, text_body, file_refs_json, media_items_json FROM messages WHERE room_id = ?",
                     (room_id,),
                 ).fetchall()
                 for mr in msg_rows:
                     frefs = json.loads(mr["file_refs_json"] or "[]")
                     mitems = json.loads(mr["media_items_json"] or "[]")
                     changed = False
+                    seen_fref_paths: set[str] = set()
                     for item in frefs:
+                        if not isinstance(item, dict):
+                            continue
                         p = str(item.get("path") or "")
                         if p.startswith(old_prefix):
-                            item["path"] = new_prefix + p[len(old_prefix) :]
+                            p = new_prefix + p[len(old_prefix) :]
+                            item["path"] = p
+                            changed = True
+                        if p:
+                            seen_fref_paths.add(p)
+                            try:
+                                seen_fref_paths.add(str(Path(p).expanduser().resolve()))
+                            except Exception:
+                                pass
+                    if mr["kind"] == "text" and mr["text_body"]:
+                        for raw_p in mentions.extract_file_paths(mr["text_body"]):
+                            try:
+                                raw_resolved = Path(raw_p).expanduser().resolve()
+                            except Exception:
+                                continue
+                            if _is_under(raw_resolved, old_dir) and raw_resolved != old_dir:
+                                rel = raw_resolved.relative_to(old_dir)
+                            elif (
+                                old_dir.name != new_dir.name
+                                and _is_under(raw_resolved, new_dir)
+                                and raw_resolved != new_dir
+                            ):
+                                rel = raw_resolved.relative_to(new_dir)
+                            else:
+                                continue
+                            migrated_candidate = new_dir / rel
+                            try:
+                                migrated_resolved = migrated_candidate.resolve()
+                            except Exception:
+                                continue
+                            if any(
+                                migrated_resolved == d or _is_under(migrated_resolved, d)
+                                for d in denied_roots
+                            ):
+                                continue
+                            if not _is_under(migrated_resolved, new_dir):
+                                continue
+                            migrated_str = str(migrated_candidate)
+                            resolved_str = str(migrated_resolved)
+                            if migrated_str in seen_fref_paths or resolved_str in seen_fref_paths:
+                                continue
+                            seen_fref_paths.add(migrated_str)
+                            seen_fref_paths.add(resolved_str)
+                            try:
+                                st = os.stat(migrated_str)
+                                exists = True
+                                is_dir = stat.S_ISDIR(st.st_mode)
+                                size = None if is_dir else st.st_size
+                            except OSError:
+                                exists = False
+                                is_dir = False
+                                size = None
+                            frefs.append(
+                                {
+                                    "path": migrated_str,
+                                    "name": migrated_candidate.name or migrated_str,
+                                    "exists": exists,
+                                    "is_dir": is_dir,
+                                    "size": size,
+                                    "ext": migrated_candidate.suffix.lower(),
+                                }
+                            )
                             changed = True
                     for item in mitems:
                         p = str(item.get("path") or "")
@@ -1210,16 +1277,31 @@ def create_app() -> FastAPI:
     def list_messages(
         slug: str,
         since: int = Query(default=0, ge=0),
+        before: int = Query(default=0, ge=0),
         limit: int = Query(default=100, ge=1, le=500),
     ) -> dict[str, Any]:
         with db.db_session() as conn:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
                 raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
-            if since > 0:
+            if since > 0 and before > 0:
+                rows = conn.execute(
+                    "SELECT * FROM messages WHERE room_id = ? AND seq > ? AND seq < ? ORDER BY seq ASC LIMIT ?",
+                    (room_row["id"], since, before, limit),
+                ).fetchall()
+            elif since > 0:
                 rows = conn.execute(
                     "SELECT * FROM messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
                     (room_row["id"], since, limit),
+                ).fetchall()
+            elif before > 0:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM (
+                        SELECT * FROM messages WHERE room_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?
+                    ) sub ORDER BY seq ASC
+                    """,
+                    (room_row["id"], before, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -1236,6 +1318,212 @@ def create_app() -> FastAPI:
                 d["room"] = room_row["slug"]
                 msgs.append(d)
             return {"room": room_row["slug"], "messages": msgs}
+
+    @app.get("/api/rooms/{slug}/reports")
+    def list_room_reports(
+        slug: str,
+        only_mentions_human: bool = Query(default=False),
+        sender: str | None = Query(default=None),
+        include_all_files: bool = Query(default=False),
+        include_human: bool = Query(default=False),
+        q: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        with db.db_session() as conn:
+            room_row = db.get_room_by_slug(conn, slug)
+            if room_row is None:
+                raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
+            rows = conn.execute(
+                """
+                SELECT seq, sender_role, sender_conv_id, sender_handle, text_body,
+                       file_refs_json, mentions_json, created_at
+                FROM messages
+                WHERE room_id = ? AND kind = 'text'
+                ORDER BY seq DESC
+                """,
+                (room_row["id"],),
+            ).fetchall()
+
+        rooms_root = config.ROOMS_DIR.resolve()
+        this_room_dir = Path(room_row["collab_dir"]).expanduser().resolve()
+        denied_roots = config.sensitive_roots()
+        sender_filter = sender.strip().lower() if sender and sender.strip() else None
+        query_filter = q.strip().lower() if q and q.strip() else None
+
+        norm_cache: dict[str, tuple[str, bool, bool] | None] = {}
+        under_rooms_by_norm: dict[str, bool] = {}
+
+        def _resolve_safe(raw_path: str) -> tuple[str, bool, bool] | None:
+            if not raw_path:
+                return None
+            if raw_path in norm_cache:
+                return norm_cache[raw_path]
+            try:
+                resolved = Path(raw_path).expanduser().resolve()
+            except Exception:
+                norm_cache[raw_path] = None
+                return None
+            for denied in denied_roots:
+                if resolved == denied or _is_under(resolved, denied):
+                    norm_cache[raw_path] = None
+                    return None
+            norm = str(resolved)
+            under_rooms = _is_under(resolved, rooms_root)
+            under_this_room = _is_under(resolved, this_room_dir) if under_rooms else False
+            val = (norm, under_rooms, under_this_room)
+            norm_cache[raw_path] = val
+            under_rooms_by_norm[norm] = under_rooms
+            return val
+
+        all_report_paths: set[str] = set()
+        all_senders: set[str] = set()
+        recorded_paths: set[str] = set()
+        grouped: dict[str, dict[str, Any]] = {}
+
+        # Collect recorded paths across all room messages so servable matches /api/files/raw.
+        # Add migrated file_refs_json first (priority + recorded_paths), then backfill any
+        # paths from text_body that older parsers missed (e.g. backtick-wrapped or /home/...
+        # paths) while deduplicating by normalized path and blocking other rooms' collab_dir
+        # paths (such as stale pre-rename slugs).
+        parsed_rows: list[tuple[Any, list[str], bool]] = []
+        for r in rows:
+            raw_refs_json = r["file_refs_json"] or "[]"
+            stored_refs = json.loads(raw_refs_json) if raw_refs_json != "[]" else []
+            seen_in_msg: set[str] = set()
+            msg_paths: list[str] = []
+
+            def _add_path(raw_path: str, is_recorded: bool) -> None:
+                res = _resolve_safe(raw_path)
+                if res is None:
+                    return
+                norm, under_rooms, under_this_room = res
+                if is_recorded:
+                    recorded_paths.add(norm)
+                elif under_rooms and not under_this_room:
+                    # Retroactive text_body match pointing at a different room (e.g. pre-rename slug)
+                    return
+                if norm in seen_in_msg:
+                    return
+                seen_in_msg.add(norm)
+                msg_paths.append(norm)
+
+            for fr in stored_refs:
+                if isinstance(fr, dict):
+                    _add_path(str(fr.get("path") or ""), True)
+
+            if not include_human and r["sender_role"] != "agent":
+                continue
+            if r["sender_role"] == "agent" and r["sender_conv_id"] is None and r["sender_handle"] == "System":
+                continue
+
+            body = r["text_body"] or ""
+            if body:
+                for raw_p in mentions.extract_file_paths(body):
+                    _add_path(raw_p, False)
+
+            if not msg_paths:
+                continue
+            raw_mentions = r["mentions_json"] or "{}"
+            mdata = json.loads(raw_mentions) if raw_mentions != "{}" else {}
+            msg_mentions_human = bool(mdata.get("mentions_human"))
+            parsed_rows.append((r, msg_paths, msg_mentions_human))
+
+        stat_cache: dict[str, tuple[str, str, bool, bool, int | None, bool]] = {}
+
+        def _inspect_path(norm: str) -> tuple[str, str, bool, bool, int | None, bool]:
+            cached = stat_cache.get(norm)
+            if cached is not None:
+                return cached
+            p = Path(norm)
+            try:
+                st = os.stat(norm)
+                exists = True
+                is_dir = stat.S_ISDIR(st.st_mode)
+                size = None if is_dir else st.st_size
+            except OSError:
+                exists = False
+                is_dir = False
+                size = None
+            ext = p.suffix.lower()
+            servable = exists and not is_dir and (norm in recorded_paths or under_rooms_by_norm.get(norm, False))
+            info = (p.name or norm, ext, exists, is_dir, size, servable)
+            stat_cache[norm] = info
+            return info
+
+        for r, msg_paths, msg_mentions_human in parsed_rows:
+            handle = str(r["sender_handle"] or "")
+            seq = int(r["seq"])
+            created_at = str(r["created_at"] or "")
+            conv_id = r["sender_conv_id"]
+            excerpt: str | None = None
+
+            msg_matches_filter = True
+            if only_mentions_human and not msg_mentions_human:
+                msg_matches_filter = False
+            if sender_filter and handle.lower() != sender_filter:
+                msg_matches_filter = False
+
+            for norm in msg_paths:
+                name, ext, exists, is_dir, size, servable = _inspect_path(norm)
+                if is_dir:
+                    continue
+                if not include_all_files and ext not in config.REPORT_EXTS:
+                    continue
+
+                all_report_paths.add(norm)
+                if handle:
+                    all_senders.add(handle)
+
+                if not msg_matches_filter:
+                    continue
+
+                entry = grouped.get(norm)
+                if entry is None:
+                    if excerpt is None:
+                        excerpt_raw = " ".join((r["text_body"] or "").split())
+                        excerpt = (excerpt_raw[:157] + "…") if len(excerpt_raw) > 160 else excerpt_raw
+                    grouped[norm] = {
+                        "path": norm,
+                        "name": name,
+                        "ext": ext,
+                        "exists": exists,
+                        "size": size,
+                        "servable": servable,
+                        "previewable": servable and ext in {".md", ".markdown"},
+                        "latest_seq": seq,
+                        "latest_created_at": created_at,
+                        "latest_sender_handle": handle,
+                        "latest_sender_conv_id": conv_id,
+                        "latest_excerpt": excerpt,
+                        "mentions_human": msg_mentions_human,
+                        "senders": [handle] if handle else [],
+                        "mention_count": 1,
+                        "message_seqs": [seq],
+                    }
+                else:
+                    entry["mention_count"] += 1
+                    entry["message_seqs"].append(seq)
+                    if msg_mentions_human:
+                        entry["mentions_human"] = True
+                    if handle and handle not in entry["senders"]:
+                        entry["senders"].append(handle)
+
+        reports = list(grouped.values())
+        if query_filter:
+            reports = [
+                it
+                for it in reports
+                if query_filter in it["name"].lower()
+                or query_filter in it["path"].lower()
+                or query_filter in it["latest_excerpt"].lower()
+                or any(query_filter in s.lower() for s in it["senders"])
+            ]
+
+        return {
+            "room": room_row["slug"],
+            "total_count": len(all_report_paths),
+            "senders": sorted(all_senders, key=str.lower),
+            "reports": reports,
+        }
 
     @app.post("/api/rooms/{slug}/messages")
     def agent_send_message(

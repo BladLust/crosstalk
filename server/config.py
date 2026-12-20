@@ -113,6 +113,16 @@ VIDEO_EXTS = {
     ".avi",
     ".ogg",
 }
+REPORT_EXTS = {
+    ".md",
+    ".markdown",
+    ".html",
+    ".htm",
+    ".pdf",
+    ".txt",
+    ".csv",
+    ".svg",
+}
 
 
 def sensitive_roots() -> list[Path]:

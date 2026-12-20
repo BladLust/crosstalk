@@ -133,3 +133,29 @@ export interface UploadedItem {
   media_type: "image" | "video" | null;
   size: number;
 }
+
+export interface RoomReportItem {
+  path: string;
+  name: string;
+  ext: string;
+  exists: boolean;
+  size: number | null;
+  servable: boolean;
+  previewable: boolean;
+  latest_seq: number;
+  latest_created_at: string;
+  latest_sender_handle: string;
+  latest_sender_conv_id: string | null;
+  latest_excerpt: string;
+  mentions_human: boolean;
+  senders: string[];
+  mention_count: number;
+  message_seqs: number[];
+}
+
+export interface RoomReportsResponse {
+  room: string;
+  total_count: number;
+  senders: string[];
+  reports: RoomReportItem[];
+}

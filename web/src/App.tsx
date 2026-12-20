@@ -3,6 +3,7 @@ import { api } from "./api";
 import { AuthModal } from "./components/AuthModal";
 import { BoardBar } from "./components/BoardBar";
 import { handleColor, MessageItem, setHumanHandle } from "./components/MessageItem";
+import { ReportsDrawer } from "./components/ReportsDrawer";
 import { SettingsModal } from "./components/SettingsModal";
 import {
   composerPlaceholderForViewport,
@@ -11,7 +12,9 @@ import {
   shouldSendOnEnter,
 } from "./mobile";
 import {
+  computeJumpWindow,
   deriveNoRoomView,
+  mergeMessagesBySeq,
   pickActiveRoomSlug,
   shouldSyncRoomsOnSseOpen,
   type RoomListStatus,
@@ -61,6 +64,8 @@ export const App: React.FC = () => {
     human_mention_alerts_enabled: false,
   });
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [reportsOpen, setReportsOpen] = useState(false);
+  const [reportsRefreshTick, setReportsRefreshTick] = useState(0);
   const [isMobile, setIsMobile] = useState(false);
   const [isShortViewport, setIsShortViewport] = useState(false);
   const [isTouchLike, setIsTouchLike] = useState(false);
@@ -94,6 +99,13 @@ export const App: React.FC = () => {
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [highlightSeq, setHighlightSeq] = useState<number | null>(null);
+  const [jumpBanner, setJumpBanner] = useState<{
+    status: "loading" | "error";
+    room: string;
+    seq: number;
+    error: string | null;
+  } | null>(null);
+  const [gapLoadingKey, setGapLoadingKey] = useState<string | null>(null);
   const [copiedDir, setCopiedDir] = useState(false);
 
   // Pre-fetched Safari-ready Touch ID challenge + live macOS biometry availability
@@ -117,6 +129,7 @@ export const App: React.FC = () => {
   }, [text, activeSlug]);
   const messagesPaneRef = useRef<HTMLElement | null>(null);
   const lastScrolledRoomRef = useRef<string>("");
+  const lastTailSeqRef = useRef<number>(0);
   const activeSlugRef = useRef(activeSlug);
   activeSlugRef.current = activeSlug;
   const roomsRef = useRef(rooms);
@@ -126,6 +139,17 @@ export const App: React.FC = () => {
   const roomCacheRef = useRef<Map<string, RoomSnapshot>>(new Map());
   const roomLoadSeqRef = useRef(0);
   const roomAbortRef = useRef<AbortController | null>(null);
+  const pendingRoomLoadSlugRef = useRef<string | null>(null);
+  const jumpTokenRef = useRef(0);
+  const jumpAbortRef = useRef<AbortController | null>(null);
+  const jumpTimersRef = useRef<number[]>([]);
+  const jumpRafRef = useRef<number | null>(null);
+  const pendingRoomJumpRef = useRef<{ token: number; room: string; seq: number } | null>(null);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const reportsOpenRef = useRef(reportsOpen);
+  reportsOpenRef.current = reportsOpen;
+  const reportsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const dragDepthRef = useRef(0);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -349,30 +373,217 @@ export const App: React.FC = () => {
     }
   }, [preloadChallenge, setPreparedChallenge]);
 
-  const selectRoom = useCallback((slug: string) => {
-    activeSlugRef.current = slug;
-    setMobileNavOpen(false);
-    setRenameRoomOpen(false);
-    setMentionQuery(null);
-    setRoomLoadError(null);
-    const cached = roomCacheRef.current.get(slug);
-    if (cached) {
-      setRoomDetail(cached.room);
-      setMembers(cached.members);
-      setBoard(cached.board);
-      setMessages(cached.messages);
-      setLoadingRoom(false);
-    } else {
-      const summary = roomsRef.current.find((r) => r.slug === slug) || null;
-      setRoomDetail(summary);
-      setMembers([]);
-      setBoard(null);
-      setMessages([]);
-      setLoadingRoom(true);
+  const clearJumpTimers = useCallback(() => {
+    if (jumpRafRef.current !== null) {
+      cancelAnimationFrame(jumpRafRef.current);
+      jumpRafRef.current = null;
     }
-    setActiveSlug(slug);
-    setRoomReloadTick((t) => t + 1);
+    for (const tid of jumpTimersRef.current) {
+      window.clearTimeout(tid);
+    }
+    jumpTimersRef.current = [];
   }, []);
+
+  const cancelPendingJump = useCallback(() => {
+    jumpTokenRef.current += 1;
+    jumpAbortRef.current?.abort();
+    jumpAbortRef.current = null;
+    pendingRoomJumpRef.current = null;
+    clearJumpTimers();
+    setHighlightSeq(null);
+    setJumpBanner(null);
+  }, [clearJumpTimers]);
+
+  const scheduleFocusMessage = useCallback(
+    (seq: number, slug: string, token: number) => {
+      clearJumpTimers();
+      setHighlightSeq(seq);
+      const scrollIfCurrent = () => {
+        if (token !== jumpTokenRef.current || activeSlugRef.current !== slug) return;
+        document.getElementById(`msg-${seq}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+      };
+      jumpRafRef.current = requestAnimationFrame(() => {
+        jumpRafRef.current = null;
+        scrollIfCurrent();
+      });
+      const tScroll = window.setTimeout(scrollIfCurrent, 150);
+      const tClear = window.setTimeout(() => {
+        if (token !== jumpTokenRef.current || activeSlugRef.current !== slug) return;
+        setHighlightSeq((cur) => (cur === seq ? null : cur));
+      }, 3000);
+      jumpTimersRef.current = [tScroll, tClear];
+    },
+    [clearJumpTimers]
+  );
+
+  const jumpToMessage = useCallback(
+    async (targetSeq: number, targetRoom?: string, existingToken?: number) => {
+      const slug = targetRoom || activeSlugRef.current;
+      if (!slug || targetSeq <= 0) return;
+
+      let token: number;
+      if (existingToken !== undefined) {
+        if (existingToken !== jumpTokenRef.current || activeSlugRef.current !== slug) return;
+        jumpAbortRef.current?.abort();
+        jumpAbortRef.current = null;
+        clearJumpTimers();
+        token = existingToken;
+      } else {
+        // Cancel any in-flight historical jump or stale highlight timer even on cache hits
+        cancelPendingJump();
+        token = jumpTokenRef.current;
+      }
+
+      if (activeSlugRef.current !== slug) return;
+
+      if (messagesRef.current.some((m) => m.seq === targetSeq)) {
+        setJumpBanner(null);
+        scheduleFocusMessage(targetSeq, slug, token);
+        return;
+      }
+
+      const ac = new AbortController();
+      jumpAbortRef.current = ac;
+      setJumpBanner({ status: "loading", room: slug, seq: targetSeq, error: null });
+
+      try {
+        const { since, before, limit } = computeJumpWindow(targetSeq);
+        const res = await api.listMessages(slug, since, limit, ac.signal, before);
+        if (ac.signal.aborted || token !== jumpTokenRef.current || activeSlugRef.current !== slug) {
+          return;
+        }
+        if (!res.messages.some((m) => m.seq === targetSeq)) {
+          setJumpBanner({
+            status: "error",
+            room: slug,
+            seq: targetSeq,
+            error: `房间 #${slug} 中未找到消息 #${targetSeq}`,
+          });
+          return;
+        }
+        const mergedNext = mergeMessagesBySeq(messagesRef.current, res.messages);
+        messagesRef.current = mergedNext;
+        setMessages((prev) => {
+          const merged = mergeMessagesBySeq(prev, res.messages);
+          const cached = roomCacheRef.current.get(slug);
+          if (cached) cached.messages = merged;
+          return merged;
+        });
+        setJumpBanner(null);
+        scheduleFocusMessage(targetSeq, slug, token);
+      } catch (ex) {
+        if (ac.signal.aborted || token !== jumpTokenRef.current || activeSlugRef.current !== slug) {
+          return;
+        }
+        if (ex instanceof DOMException && ex.name === "AbortError") return;
+        setJumpBanner({
+          status: "error",
+          room: slug,
+          seq: targetSeq,
+          error: ex instanceof Error ? ex.message : String(ex),
+        });
+      } finally {
+        if (jumpAbortRef.current === ac) {
+          jumpAbortRef.current = null;
+        }
+      }
+    },
+    [cancelPendingJump, clearJumpTimers, scheduleFocusMessage]
+  );
+
+  const loadGapChunk = useCallback(async (afterSeq: number, beforeSeq: number) => {
+    const slug = activeSlugRef.current;
+    if (!slug || beforeSeq - afterSeq <= 1) return;
+    const key = `${slug}:${afterSeq}-${beforeSeq}`;
+    setGapLoadingKey(key);
+    try {
+      const res = await api.listMessages(slug, afterSeq, 100, undefined, beforeSeq);
+      if (activeSlugRef.current !== slug) return;
+      if (res.messages.length > 0) {
+        setMessages((prev) => {
+          const merged = mergeMessagesBySeq(prev, res.messages);
+          const cached = roomCacheRef.current.get(slug);
+          if (cached) cached.messages = merged;
+          return merged;
+        });
+      }
+    } catch (ex) {
+      if (activeSlugRef.current !== slug) return;
+      setJumpBanner({
+        status: "error",
+        room: slug,
+        seq: afterSeq + 1,
+        error: ex instanceof Error ? ex.message : String(ex),
+      });
+    } finally {
+      setGapLoadingKey((cur) => (cur === key ? null : cur));
+    }
+  }, []);
+
+  const selectRoom = useCallback(
+    (slug: string) => {
+      activeSlugRef.current = slug;
+      pendingRoomLoadSlugRef.current = slug;
+      cancelPendingJump();
+      setMobileNavOpen(false);
+      setReportsOpen(false);
+      setRenameRoomOpen(false);
+      setMentionQuery(null);
+      setRoomLoadError(null);
+      const cached = roomCacheRef.current.get(slug);
+      if (cached) {
+        setRoomDetail(cached.room);
+        setMembers(cached.members);
+        setBoard(cached.board);
+        messagesRef.current = cached.messages;
+        setMessages(cached.messages);
+        setLoadingRoom(false);
+      } else {
+        const summary = roomsRef.current.find((r) => r.slug === slug) || null;
+        setRoomDetail(summary);
+        setMembers([]);
+        setBoard(null);
+        messagesRef.current = [];
+        setMessages([]);
+        setLoadingRoom(true);
+      }
+      setActiveSlug(slug);
+      setRoomReloadTick((t) => t + 1);
+    },
+    [cancelPendingJump]
+  );
+
+  const requestRoomJump = useCallback(
+    (targetSeq: number, targetRoom?: string) => {
+      const slug = targetRoom || activeSlugRef.current;
+      if (!slug || targetSeq <= 0) return;
+
+      if (slug !== activeSlugRef.current) {
+        selectRoom(slug);
+        pendingRoomJumpRef.current = {
+          token: jumpTokenRef.current,
+          room: slug,
+          seq: targetSeq,
+        };
+        setJumpBanner({ status: "loading", room: slug, seq: targetSeq, error: null });
+        return;
+      }
+
+      if (pendingRoomLoadSlugRef.current === slug || roomAbortRef.current !== null) {
+        cancelPendingJump();
+        pendingRoomJumpRef.current = {
+          token: jumpTokenRef.current,
+          room: slug,
+          seq: targetSeq,
+        };
+        setJumpBanner({ status: "loading", room: slug, seq: targetSeq, error: null });
+        return;
+      }
+
+      void jumpToMessage(targetSeq, slug);
+    },
+    [cancelPendingJump, jumpToMessage, selectRoom]
+  );
 
   const loadRooms = useCallback(
     async (opts?: { showLoading?: boolean }) => {
@@ -388,6 +599,8 @@ export const App: React.FC = () => {
         const nextSlug = pickActiveRoomSlug(res.rooms, activeSlugRef.current);
         if (!nextSlug) {
           activeSlugRef.current = "";
+          pendingRoomLoadSlugRef.current = null;
+          cancelPendingJump();
           setActiveSlug("");
           setRoomDetail(null);
           setMembers([]);
@@ -406,13 +619,14 @@ export const App: React.FC = () => {
         }
       }
     },
-    [selectRoom]
+    [cancelPendingJump, selectRoom]
   );
 
   const loadActiveRoom = useCallback(async (slug: string) => {
     roomAbortRef.current?.abort();
     const ac = new AbortController();
     roomAbortRef.current = ac;
+    pendingRoomLoadSlugRef.current = slug;
     const seq = ++roomLoadSeqRef.current;
 
     if (!roomCacheRef.current.has(slug)) {
@@ -425,7 +639,12 @@ export const App: React.FC = () => {
         api.getRoom(slug, ac.signal),
         api.listMessages(slug, 0, 200, ac.signal),
       ]);
-      if (seq !== roomLoadSeqRef.current || ac.signal.aborted) return;
+      if (seq !== roomLoadSeqRef.current || ac.signal.aborted || activeSlugRef.current !== slug) {
+        return;
+      }
+      if (pendingRoomLoadSlugRef.current === slug) {
+        pendingRoomLoadSlugRef.current = null;
+      }
       const snapshot: RoomSnapshot = {
         room: detail.room,
         members: detail.members,
@@ -436,15 +655,45 @@ export const App: React.FC = () => {
       setRoomDetail(snapshot.room);
       setMembers(snapshot.members);
       setBoard(snapshot.board);
+      messagesRef.current = snapshot.messages;
       setMessages(snapshot.messages);
       setLoadingRoom(false);
+
+      const pending = pendingRoomJumpRef.current;
+      if (
+        pending &&
+        pending.room === slug &&
+        pending.token === jumpTokenRef.current &&
+        activeSlugRef.current === slug
+      ) {
+        pendingRoomJumpRef.current = null;
+        void jumpToMessage(pending.seq, slug, pending.token);
+      }
     } catch (ex) {
       if (seq !== roomLoadSeqRef.current || ac.signal.aborted) return;
       if (ex instanceof DOMException && ex.name === "AbortError") return;
+      if (pendingRoomLoadSlugRef.current === slug) {
+        pendingRoomLoadSlugRef.current = null;
+      }
+      if (pendingRoomJumpRef.current?.room === slug) {
+        pendingRoomJumpRef.current = null;
+        setJumpBanner(null);
+      }
       setLoadingRoom(false);
       setRoomLoadError(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      if (roomAbortRef.current === ac) {
+        roomAbortRef.current = null;
+      }
+      if (
+        seq === roomLoadSeqRef.current &&
+        !ac.signal.aborted &&
+        pendingRoomLoadSlugRef.current === slug
+      ) {
+        pendingRoomLoadSlugRef.current = null;
+      }
     }
-  }, []);
+  }, [jumpToMessage]);
 
   const loadAlerts = useCallback(async () => {
     const res = await api.listAlerts();
@@ -497,20 +746,31 @@ export const App: React.FC = () => {
     };
   }, [authStatus, preloadChallenge, refreshBiometry]);
 
-  // Scroll message pane: jump instantly on room switch, smooth-scroll on new live messages
+  // Scroll message pane: jump to bottom on room switch (unless a cross-room jump is pending)
+  // and smooth-scroll only when a newer tail message arrives (never fight historical prepends).
   useEffect(() => {
     const pane = messagesPaneRef.current;
     if (!pane) return;
+    const tailSeq = messages.length > 0 ? messages[messages.length - 1].seq : 0;
     const switched = lastScrolledRoomRef.current !== activeSlug;
+    const hasActiveJump = Boolean(
+      pendingRoomJumpRef.current || jumpAbortRef.current || highlightSeq !== null
+    );
     if (switched) {
-      pane.scrollTop = pane.scrollHeight;
+      if (!hasActiveJump) {
+        pane.scrollTop = pane.scrollHeight;
+      }
       if (!loadingRoom) {
         lastScrolledRoomRef.current = activeSlug;
+        lastTailSeqRef.current = tailSeq;
       }
-    } else if (messages.length > 0) {
-      pane.scrollTo({ top: pane.scrollHeight, behavior: "smooth" });
+    } else if (tailSeq > lastTailSeqRef.current) {
+      lastTailSeqRef.current = tailSeq;
+      if (!hasActiveJump) {
+        pane.scrollTo({ top: pane.scrollHeight, behavior: "smooth" });
+      }
     }
-  }, [messages.length, activeSlug, loadingRoom]);
+  }, [messages, activeSlug, loadingRoom, highlightSeq]);
 
   // Live SSE subscription
   useEffect(() => {
@@ -533,6 +793,9 @@ export const App: React.FC = () => {
         setMessages((prev) =>
           prev.some((m) => m.seq === data.message.seq) ? prev : [...prev, data.message]
         );
+        if (reportsOpenRef.current && data.message.kind === "text") {
+          setReportsRefreshTick((t) => t + 1);
+        }
       }
       void loadRooms();
     });
@@ -981,15 +1244,10 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleCloseReports = useCallback(() => setReportsOpen(false), []);
+
   const jumpToAlert = (a: HumanAlert) => {
-    if (a.room !== activeSlug) {
-      selectRoom(a.room);
-    }
-    setHighlightSeq(a.message_seq);
-    setTimeout(() => {
-      document.getElementById(`msg-${a.message_seq}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 150);
-    setTimeout(() => setHighlightSeq(null), 3000);
+    requestRoomJump(a.message_seq, a.room);
   };
 
   const copyCollabDir = async () => {
@@ -1300,6 +1558,17 @@ export const App: React.FC = () => {
             <div className="room-header-actions">
               {roomDetail && (
                 <button
+                  ref={reportsTriggerRef}
+                  type="button"
+                  className="btn-ghost-xs"
+                  onClick={() => setReportsOpen(true)}
+                  title="查看 Agent 在本房间发过的全部报告汇总"
+                >
+                  报告汇总
+                </button>
+              )}
+              {roomDetail && (
+                <button
                   type="button"
                   className="btn-ghost-xs"
                   onClick={() => {
@@ -1353,6 +1622,31 @@ export const App: React.FC = () => {
           }}
         />
 
+        {/* Historical Jump Loading / Error Banner */}
+        {jumpBanner && jumpBanner.room === activeSlug && (
+          <div className={`jump-banner ${jumpBanner.status === "error" ? "is-error" : ""}`}>
+            <span>
+              {jumpBanner.status === "loading"
+                ? `正在定位 #${jumpBanner.seq}…`
+                : `定位 #${jumpBanner.seq} 失败：${jumpBanner.error || "请求失败"}`}
+            </span>
+            <div className="row-gap">
+              {jumpBanner.status === "error" && (
+                <button
+                  type="button"
+                  className="btn-primary-xs"
+                  onClick={() => requestRoomJump(jumpBanner.seq, jumpBanner.room)}
+                >
+                  重试
+                </button>
+              )}
+              <button type="button" className="btn-ghost-xs" onClick={cancelPendingJump}>
+                {jumpBanner.status === "loading" ? "取消" : "关闭"}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Messages Stream */}
         <section className="messages-pane" ref={messagesPaneRef}>
           {!activeSlug ? (
@@ -1402,13 +1696,45 @@ export const App: React.FC = () => {
               </p>
             </div>
           ) : (
-            messages.map((m) => (
-              <MessageItem
-                key={`${m.room_id}-${m.seq}`}
-                msg={m}
-                highlighted={highlightSeq === m.seq}
-              />
-            ))
+            messages.map((m, idx) => {
+              const prev = idx > 0 ? messages[idx - 1] : null;
+              const gapStart = prev && m.seq - prev.seq > 1 ? prev.seq + 1 : null;
+              const gapEnd = gapStart !== null ? m.seq - 1 : null;
+              const gapCount = gapStart !== null && gapEnd !== null ? gapEnd - gapStart + 1 : 0;
+              const gapKey = prev ? `${activeSlug}:${prev.seq}-${m.seq}` : "";
+              return (
+                <React.Fragment key={`${m.room_id}-${m.seq}`}>
+                  {prev && gapStart !== null && gapEnd !== null && (
+                    <div className="history-gap-bar" role="status">
+                      <span>
+                        已跳过 #{gapStart} – #{gapEnd}（共 {gapCount} 条历史消息）
+                      </span>
+                      <div className="row-gap">
+                        <button
+                          type="button"
+                          className="btn-ghost-xs"
+                          disabled={gapLoadingKey === gapKey}
+                          onClick={() => void loadGapChunk(prev.seq, m.seq)}
+                        >
+                          {gapLoadingKey === gapKey ? "加载中…" : "展开更多"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost-xs"
+                          onClick={() => {
+                            const pane = messagesPaneRef.current;
+                            if (pane) pane.scrollTo({ top: pane.scrollHeight, behavior: "smooth" });
+                          }}
+                        >
+                          回到最新
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  <MessageItem msg={m} highlighted={highlightSeq === m.seq} />
+                </React.Fragment>
+              );
+            })
           )}
         </section>
 
@@ -1618,6 +1944,18 @@ export const App: React.FC = () => {
           </div>
         </footer>
       </main>
+
+      {/* Room Reports Summary Modal / Drawer */}
+      <ReportsDrawer
+        key={activeSlug || "__no_room__"}
+        open={reportsOpen && Boolean(activeSlug)}
+        room={activeSlug}
+        humanName={humanName}
+        refreshSignal={reportsRefreshTick}
+        triggerRef={reportsTriggerRef}
+        onClose={handleCloseReports}
+        onJumpToMessage={(seq) => requestRoomJump(seq, activeSlug)}
+      />
 
       {/* Per-message Password Fallback Modal (Zero Cookie) */}
       {pwPromptOpen && (

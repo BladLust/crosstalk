@@ -24,6 +24,35 @@ export function shouldSyncRoomsOnSseOpen(
   return roomsStatus === "error" || (roomsStatus === "ready" && !activeSlug);
 }
 
+/**
+ * Merge newly loaded historical or live messages by seq without losing
+ * concurrent live SSE updates, returning ascending seq order.
+ */
+export function mergeMessagesBySeq(
+  existing: ChatMessage[],
+  incoming: ChatMessage[]
+): ChatMessage[] {
+  const bySeq = new Map<number, ChatMessage>();
+  for (const m of incoming) bySeq.set(m.seq, m);
+  for (const m of existing) bySeq.set(m.seq, m);
+  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+}
+
+/**
+ * Compute a bounded [since, before, limit] window centered around targetSeq
+ * so jumping to any historical message (even #1 in a 10,000-message room)
+ * completes in a single request.
+ */
+export function computeJumpWindow(
+  targetSeq: number,
+  radius = 30
+): { since: number; before: number; limit: number } {
+  const safeTarget = Math.max(1, Math.floor(targetSeq));
+  const since = Math.max(0, safeTarget - radius - 1);
+  const before = safeTarget + radius + 1;
+  return { since, before, limit: before - since };
+}
+
 export interface NoRoomView {
   title: string;
   placeholder: string;

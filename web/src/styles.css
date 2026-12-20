@@ -634,6 +634,39 @@ code {
   font-size: 12px;
 }
 
+/* Jump Status Banner & History Gap Divider */
+.jump-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 16px;
+  font-size: 12.5px;
+  background: var(--accent-soft);
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.jump-banner.is-error {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-bottom-color: var(--danger);
+}
+.history-gap-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px dashed var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
 /* Messages Stream */
 .messages-pane {
   flex: 1 1 0;
@@ -1375,6 +1408,159 @@ button:disabled {
   transform: translateX(18px);
 }
 
+/* Reports Summary Modal */
+.reports-panel {
+  max-width: 660px;
+  max-height: 86vh;
+  max-height: 86dvh;
+  overflow: hidden;
+  gap: 10px;
+}
+.reports-header {
+  flex-shrink: 0;
+}
+.reports-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.reports-search {
+  width: 100%;
+}
+.reports-filter-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.filter-chip {
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  border-radius: 99px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-family: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+.filter-chip.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+.reports-sender-select {
+  min-width: 120px;
+  max-width: 100%;
+}
+.reports-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 2px;
+}
+.reports-empty {
+  margin: auto;
+  padding: 28px 12px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.report-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.report-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.report-title-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.report-title {
+  font-weight: 600;
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+a.report-title-link {
+  color: var(--accent);
+  text-decoration: none;
+}
+a.report-title-link:hover {
+  text-decoration: underline;
+}
+.report-missing-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.report-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11.5px;
+}
+.report-sender {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+}
+.report-meta-muted {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+.report-excerpt {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.report-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
 /* Mobile & Narrow Viewport Adaptation */
 @media (max-width: 768px) {
   .app-shell {
@@ -1701,6 +1887,16 @@ button:disabled {
     padding: 16px;
     border-radius: 12px;
   }
+
+  .filter-chip {
+    min-height: 30px;
+    padding: 5px 11px;
+  }
+
+  .reports-sender-select {
+    flex: 1;
+    min-width: 110px;
+  }
 }
 
 @media (max-width: 480px) {
@@ -1783,5 +1979,13 @@ button:disabled {
     max-height: 90dvh;
     padding: 12px 14px;
     gap: 10px;
+  }
+
+  .reports-panel {
+    overflow-y: auto;
+  }
+
+  .reports-list {
+    min-height: 120px;
   }
 }
