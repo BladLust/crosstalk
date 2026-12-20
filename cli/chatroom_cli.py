@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -28,6 +29,30 @@ def get_base_url(override: str | None = None) -> str:
     return f"http://{DEFAULT_HOST}:{port}"
 
 
+def _is_loopback_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    host = hostname.strip().lower().rstrip(".")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class _LoopbackBypassProxyHandler(urllib.request.ProxyHandler):
+    def proxy_open(self, req: urllib.request.Request, proxy: str, type: str):
+        if _is_loopback_host(urllib.parse.urlparse(req.full_url).hostname):
+            return None
+        return super().proxy_open(req, proxy, type)
+
+
+def _urlopen(req: urllib.request.Request, timeout: float | None = None):
+    opener = urllib.request.build_opener(_LoopbackBypassProxyHandler())
+    return opener.open(req, timeout=timeout)
+
+
 def api_request(
     method: str,
     path: str,
@@ -44,7 +69,7 @@ def api_request(
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
@@ -512,7 +537,7 @@ def _check_server_health(base_url: str | None) -> bool:
     url = get_base_url(base_url) + "/api/health"
     req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=2.0) as resp:
+        with _urlopen(req, timeout=2.0) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -586,7 +611,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
         attempt_started = time.monotonic()
 
         try:
-            with urllib.request.urlopen(req, timeout=http_timeout) as resp:
+            with _urlopen(req, timeout=http_timeout) as resp:
                 raw = resp.read().decode("utf-8")
                 data = json.loads(raw) if raw else {}
                 outage_started = None
