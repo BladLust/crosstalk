@@ -237,6 +237,14 @@ export function deriveMemberQuotaSummary(
 
 export type WeeklyRingPlatform = "claude" | "codex" | "antigravity";
 
+export interface QuotaRingArc {
+  available: boolean;
+  expired: boolean;
+  pct: number;
+  level: QuotaLevel | "none";
+  resetText: string | null;
+}
+
 export interface WeeklyRingQuota {
   platform: WeeklyRingPlatform;
   label: string;
@@ -245,6 +253,8 @@ export interface WeeklyRingQuota {
   pct: number;
   level: QuotaLevel | "none";
   resetText: string | null;
+  weekly: QuotaRingArc;
+  fiveHour: QuotaRingArc;
   title: string;
 }
 
@@ -259,34 +269,80 @@ function isWeeklyWindow(bucket: Pick<QuotaBucket, "window" | "label">): boolean 
   return w === "weekly" || w === "7d" || w === "week";
 }
 
-function selectPrimaryWeeklyBucket(
+function isFiveHourWindow(bucket: Pick<QuotaBucket, "window" | "label">): boolean {
+  const w = (bucket.window || "").trim().toLowerCase();
+  if (w === "5h" || w === "5hr" || w === "5-hour" || w === "5_hour") return true;
+  const label = (bucket.label || "").trim().toLowerCase();
+  return label.startsWith("5h") || label.startsWith("5 小时") || label.startsWith("5-hour");
+}
+
+function emptyRingArc(): QuotaRingArc {
+  return {
+    available: false,
+    expired: false,
+    pct: 0,
+    level: "none",
+    resetText: null,
+  };
+}
+
+function buildRingArc(bucket: QuotaBucket | null, nowMs: number, lang: Language): QuotaRingArc {
+  if (!bucket) return emptyRingArc();
+  const expired = isBucketExpired(bucket, nowMs);
+  const pct = clampPct(bucket.remaining_pct);
+  const resetText = formatResetCountdown(bucket.reset_time, nowMs, lang);
+  return {
+    available: true,
+    expired,
+    pct: expired ? 0 : pct,
+    level: expired ? "stale" : quotaLevel(pct),
+    resetText,
+  };
+}
+
+function selectPrimaryRingBuckets(
   platform: WeeklyRingPlatform,
   provider: QuotaProvider
-): { group: QuotaGroup; bucket: QuotaBucket } | null {
+): { group: QuotaGroup; weekly: QuotaBucket | null; fiveHour: QuotaBucket | null } | null {
   const validGroups = provider.groups.filter((g) => g.buckets.length > 0);
   if (validGroups.length === 0) return null;
 
   let orderedGroups = validGroups;
   if (platform === "antigravity") {
-    const geminiFirst = [
+    orderedGroups = [
       ...validGroups.filter((g) => `${g.id} ${g.name}`.toLowerCase().includes("gemini")),
       ...validGroups.filter((g) => !`${g.id} ${g.name}`.toLowerCase().includes("gemini")),
     ];
-    orderedGroups = geminiFirst;
   } else if (platform === "codex") {
-    const codexFirst = [
+    orderedGroups = [
       ...validGroups.filter((g) => g.id.toLowerCase() === "codex"),
       ...validGroups.filter((g) => g.id.toLowerCase() !== "codex"),
     ];
-    orderedGroups = codexFirst;
   }
 
   for (const grp of orderedGroups) {
     // Claude puts the all-model weekly bucket before any per-model weekly bucket.
-    const weekly = grp.buckets.find((b) => isWeeklyWindow(b));
-    if (weekly) return { group: grp, bucket: weekly };
+    const weekly = grp.buckets.find((b) => isWeeklyWindow(b)) || null;
+    const fiveHour = grp.buckets.find((b) => isFiveHourWindow(b)) || null;
+    if (weekly || fiveHour) return { group: grp, weekly, fiveHour };
   }
   return null;
+}
+
+function formatArcTooltipSegment(
+  windowTag: string,
+  bucket: QuotaBucket | null,
+  arc: QuotaRingArc,
+  lang: Language
+): string | null {
+  if (!bucket || !arc.available) return null;
+  const rawPct = clampPct(bucket.remaining_pct);
+  if (lang === "en") {
+    if (arc.expired) return `${windowTag}: expired (last ${rawPct.toFixed(1)}%)`;
+    return `${windowTag}: ${rawPct.toFixed(1)}% left${arc.resetText ? ` (${arc.resetText})` : ""}`;
+  }
+  if (arc.expired) return `${windowTag} 已过期（旧采样 ${rawPct.toFixed(1)}%）`;
+  return `${windowTag} 剩 ${rawPct.toFixed(1)}%${arc.resetText ? `（${arc.resetText}）` : ""}`;
 }
 
 export function extractWeeklyRingQuotas(
@@ -300,7 +356,8 @@ export function extractWeeklyRingQuotas(
       (p) => normalizePlatformKey(p.platform) === platform
     );
     if (!provider || !provider.available || provider.groups.length === 0) {
-      const reason = provider?.error || (isEn ? "No weekly quota data" : "暂无周额度数据");
+      const reason = provider?.error || (isEn ? "No quota data" : "暂无额度数据");
+      const empty = emptyRingArc();
       return {
         platform,
         label,
@@ -309,14 +366,15 @@ export function extractWeeklyRingQuotas(
         pct: 0,
         level: "none",
         resetText: null,
-        title: isEn
-          ? `${label} weekly quota: unavailable (${reason})`
-          : `${label} 周额度：不可用（${reason}）`,
+        weekly: empty,
+        fiveHour: empty,
+        title: isEn ? `${label} quota: unavailable (${reason})` : `${label} 额度：不可用（${reason}）`,
       };
     }
 
-    const selected = selectPrimaryWeeklyBucket(platform, provider);
+    const selected = selectPrimaryRingBuckets(platform, provider);
     if (!selected) {
+      const empty = emptyRingArc();
       return {
         platform,
         label,
@@ -325,33 +383,37 @@ export function extractWeeklyRingQuotas(
         pct: 0,
         level: "none",
         resetText: null,
+        weekly: empty,
+        fiveHour: empty,
         title: isEn
-          ? `${label} weekly quota: no weekly bucket`
-          : `${label} 周额度：暂无每周额度字段`,
+          ? `${label} quota: no 5h/weekly bucket`
+          : `${label} 额度：暂无 5h / 每周额度字段`,
       };
     }
 
-    const { group, bucket } = selected;
-    const expired = isBucketExpired(bucket, nowMs);
-    const pct = clampPct(bucket.remaining_pct);
-    const resetText = formatResetCountdown(bucket.reset_time, nowMs, lang);
+    const { group, weekly: weeklyBucket, fiveHour: fiveHourBucket } = selected;
+    const weekly = buildRingArc(weeklyBucket, nowMs, lang);
+    const fiveHour = buildRingArc(fiveHourBucket, nowMs, lang);
+    const primary = weekly.available ? weekly : fiveHour;
     const groupSuffix = provider.groups.length > 1 ? ` (${shortGroupName(group)})` : "";
-    const title = expired
-      ? isEn
-        ? `${label}${groupSuffix} weekly quota: expired (last ${pct.toFixed(1)}%, refresh needed)`
-        : `${label}${groupSuffix} 周额度：已过期（旧采样 ${pct.toFixed(1)}%，待刷新）`
-      : isEn
-        ? `${label}${groupSuffix} weekly quota: ${pct.toFixed(1)}% left${resetText ? ` (${resetText})` : ""}`
-        : `${label}${groupSuffix} 周额度：剩余 ${pct.toFixed(1)}%${resetText ? `（${resetText}）` : ""}`;
+    const parts = [
+      formatArcTooltipSegment("5h", fiveHourBucket, fiveHour, lang),
+      formatArcTooltipSegment(isEn ? "7d" : "周", weeklyBucket, weekly, lang),
+    ].filter((part): part is string => Boolean(part));
+    const title = isEn
+      ? `${label}${groupSuffix} · ${parts.join(" · ")}`
+      : `${label}${groupSuffix}：${parts.join(" · ")}`;
 
     return {
       platform,
       label,
-      available: true,
-      expired,
-      pct: expired ? 0 : pct,
-      level: expired ? "stale" : quotaLevel(pct),
-      resetText,
+      available: weekly.available || fiveHour.available,
+      expired: primary.expired,
+      pct: primary.pct,
+      level: primary.level,
+      resetText: primary.resetText,
+      weekly,
+      fiveHour,
       title,
     };
   });

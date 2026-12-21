@@ -22,34 +22,48 @@ interface Props {
   onRefresh: () => void;
 }
 
-const RING_RADIUS = 11;
-const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+const RING_CX = 14;
+const RING_CY = 14;
+const RING_RADIUS = 11.2;
+
+// Split-ring Codex-style gauge:
+// - Bottom 180° arc (9 o'clock -> 6 o'clock -> 3 o'clock, left-to-right): weekly quota
+// - Top 96° arc (±48° around 12 o'clock, left-to-right): 5-hour quota
+// - Symmetric 42° gaps on upper-left & upper-right; all arc ends circular (round caps)
+const WEEKLY_ARC_LENGTH = Math.PI * RING_RADIUS;
+const WEEKLY_ARC_PATH = `M ${(RING_CX - RING_RADIUS).toFixed(3)} ${RING_CY} A ${RING_RADIUS} ${RING_RADIUS} 0 0 0 ${(RING_CX + RING_RADIUS).toFixed(3)} ${RING_CY}`;
+
+const FIVE_HOUR_HALF_RAD = (48 * Math.PI) / 180;
+const FIVE_HOUR_ARC_LENGTH = 2 * FIVE_HOUR_HALF_RAD * RING_RADIUS;
+const FIVE_HOUR_DX = RING_RADIUS * Math.sin(FIVE_HOUR_HALF_RAD);
+const FIVE_HOUR_DY = RING_RADIUS * Math.cos(FIVE_HOUR_HALF_RAD);
+const FIVE_HOUR_ARC_PATH = `M ${(RING_CX - FIVE_HOUR_DX).toFixed(3)} ${(RING_CY - FIVE_HOUR_DY).toFixed(3)} A ${RING_RADIUS} ${RING_RADIUS} 0 0 1 ${(RING_CX + FIVE_HOUR_DX).toFixed(3)} ${(RING_CY - FIVE_HOUR_DY).toFixed(3)}`;
 
 const ProviderCenterLogo: React.FC<{ platform: WeeklyRingPlatform }> = ({ platform }) => {
   if (platform === "claude") {
-    // Claude / Anthropic starburst mark centered in 28x28 ring
+    // Claude / Anthropic starburst mark centered in 28x28 split-ring gauge
     return (
       <g
         className="quota-ring-logo logo-claude"
-        transform="translate(14 14)"
+        transform={`translate(${RING_CX} ${RING_CY})`}
         stroke="currentColor"
-        strokeWidth="1.55"
+        strokeWidth="1.5"
         strokeLinecap="round"
       >
-        <line x1="0" y1="-5.2" x2="0" y2="5.2" />
-        <line x1="-5.2" y1="0" x2="5.2" y2="0" />
-        <line x1="-3.7" y1="-3.7" x2="3.7" y2="3.7" />
-        <line x1="3.7" y1="-3.7" x2="-3.7" y2="3.7" />
-        <circle cx="0" cy="0" r="1.4" fill="currentColor" stroke="none" />
+        <line x1="0" y1="-5.0" x2="0" y2="5.0" />
+        <line x1="-5.0" y1="0" x2="5.0" y2="0" />
+        <line x1="-3.55" y1="-3.55" x2="3.55" y2="3.55" />
+        <line x1="3.55" y1="-3.55" x2="-3.55" y2="3.55" />
+        <circle cx="0" cy="0" r="1.35" fill="currentColor" stroke="none" />
       </g>
     );
   }
   if (platform === "codex") {
-    // OpenAI / Codex hexagonal knot mark centered in 28x28 ring
+    // OpenAI / Codex hexagonal knot mark centered in 28x28 split-ring gauge
     return (
       <g
         className="quota-ring-logo logo-codex"
-        transform="translate(14 14) scale(0.46)"
+        transform={`translate(${RING_CX} ${RING_CY}) scale(0.45)`}
         fill="none"
         stroke="currentColor"
         strokeWidth="2.4"
@@ -67,11 +81,11 @@ const ProviderCenterLogo: React.FC<{ platform: WeeklyRingPlatform }> = ({ platfo
       </g>
     );
   }
-  // Gemini / Antigravity four-point sparkle star centered in 28x28 ring
+  // Gemini / Antigravity four-point sparkle star centered in 28x28 split-ring gauge
   return (
     <path
       className="quota-ring-logo logo-antigravity"
-      d="M14 8.2 C14 11.4 16.6 14 19.8 14 C16.6 14 14 16.6 14 19.8 C14 16.6 11.4 14 8.2 14 C11.4 14 14 11.4 14 8.2 Z"
+      d={`M${RING_CX} ${RING_CY - 5.6} C${RING_CX} ${RING_CY - 2.5} ${RING_CX + 2.5} ${RING_CY} ${RING_CX + 5.6} ${RING_CY} C${RING_CX + 2.5} ${RING_CY} ${RING_CX} ${RING_CY + 2.5} ${RING_CX} ${RING_CY + 5.6} C${RING_CX} ${RING_CY + 2.5} ${RING_CX - 2.5} ${RING_CY} ${RING_CX - 5.6} ${RING_CY} C${RING_CX - 2.5} ${RING_CY} ${RING_CX} ${RING_CY - 2.5} ${RING_CX} ${RING_CY - 5.6} Z`}
       fill="currentColor"
     />
   );
@@ -138,9 +152,10 @@ export const QuotaPanel: React.FC<Props> = ({
             {collapsed ? "▸" : "▾"}
           </span>
           <span className="quota-title-label">{tr(lang, "额度", "QUOTA")}</span>
-          <span className="quota-rings" aria-label={tr(lang, "三平台周额度概览", "Weekly quota overview")}>
+          <span className="quota-rings" aria-label={tr(lang, "三平台 5h 与周额度概览", "5h & weekly quota overview")}>
             {weeklyRings.map((ring) => {
-              const offset = RING_CIRCUMFERENCE * (1 - ring.pct / 100);
+              const weeklyOffset = WEEKLY_ARC_LENGTH * (1 - ring.weekly.pct / 100);
+              const fiveHourOffset = FIVE_HOUR_ARC_LENGTH * (1 - ring.fiveHour.pct / 100);
               return (
                 <span
                   key={ring.platform}
@@ -149,27 +164,43 @@ export const QuotaPanel: React.FC<Props> = ({
                   title={ring.title}
                   aria-label={ring.title}
                 >
-                  <svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true">
-                    <circle
-                      className="quota-ring-track"
-                      cx="14"
-                      cy="14"
-                      r={RING_RADIUS}
+                  <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+                    {/* Top arc (5-hour quota, left -> right) */}
+                    <path
+                      className="quota-ring-track quota-ring-track-5h"
+                      d={FIVE_HOUR_ARC_PATH}
                       fill="none"
                       strokeWidth="2.5"
+                      strokeLinecap="round"
                     />
-                    {ring.available && ring.pct > 0 && (
-                      <circle
-                        className={`quota-ring-arc lvl-${ring.level}`}
-                        cx="14"
-                        cy="14"
-                        r={RING_RADIUS}
+                    {ring.fiveHour.available && ring.fiveHour.pct > 0 && (
+                      <path
+                        className={`quota-ring-arc quota-ring-arc-5h lvl-${ring.fiveHour.level}`}
+                        d={FIVE_HOUR_ARC_PATH}
                         fill="none"
                         strokeWidth="2.5"
                         strokeLinecap="round"
-                        strokeDasharray={RING_CIRCUMFERENCE}
-                        strokeDashoffset={offset}
-                        transform="rotate(-90 14 14)"
+                        strokeDasharray={`${FIVE_HOUR_ARC_LENGTH} ${FIVE_HOUR_ARC_LENGTH + 10}`}
+                        strokeDashoffset={fiveHourOffset}
+                      />
+                    )}
+                    {/* Bottom arc (weekly quota, left -> right) */}
+                    <path
+                      className="quota-ring-track quota-ring-track-weekly"
+                      d={WEEKLY_ARC_PATH}
+                      fill="none"
+                      strokeWidth="2.5"
+                      strokeLinecap="round"
+                    />
+                    {ring.weekly.available && ring.weekly.pct > 0 && (
+                      <path
+                        className={`quota-ring-arc quota-ring-arc-weekly lvl-${ring.weekly.level}`}
+                        d={WEEKLY_ARC_PATH}
+                        fill="none"
+                        strokeWidth="2.5"
+                        strokeLinecap="round"
+                        strokeDasharray={`${WEEKLY_ARC_LENGTH} ${WEEKLY_ARC_LENGTH + 10}`}
+                        strokeDashoffset={weeklyOffset}
                       />
                     )}
                     <ProviderCenterLogo platform={ring.platform} />

@@ -217,15 +217,22 @@ test("member usage bars strictly show per-session context % and never fall back 
   );
 });
 
-test("extractWeeklyRingQuotas picks all-model weekly for Claude, Gemini weekly for Antigravity, and Codex weekly", () => {
+test("extractWeeklyRingQuotas extracts both 5h and weekly buckets per provider", () => {
   const now = Date.parse("2026-12-20T07:40:00Z");
   const rings = extractWeeklyRingQuotas(sampleSnapshot, now);
   assert.deepEqual(
-    rings.map((r) => ({ platform: r.platform, available: r.available, pct: r.pct, level: r.level })),
+    rings.map((r) => ({
+      platform: r.platform,
+      available: r.available,
+      weeklyPct: r.weekly.pct,
+      weeklyLevel: r.weekly.level,
+      fiveHourPct: r.fiveHour.pct,
+      fiveHourLevel: r.fiveHour.level,
+    })),
     [
-      { platform: "claude", available: true, pct: 72, level: "ok" },
-      { platform: "codex", available: true, pct: 93, level: "ok" },
-      { platform: "antigravity", available: true, pct: 85.5, level: "ok" },
+      { platform: "claude", available: true, weeklyPct: 72, weeklyLevel: "ok", fiveHourPct: 64, fiveHourLevel: "ok" },
+      { platform: "codex", available: true, weeklyPct: 93, weeklyLevel: "ok", fiveHourPct: 79, fiveHourLevel: "ok" },
+      { platform: "antigravity", available: true, weeklyPct: 85.5, weeklyLevel: "ok", fiveHourPct: 29.3, fiveHourLevel: "warn" },
     ]
   );
 
@@ -239,18 +246,23 @@ test("extractWeeklyRingQuotas picks all-model weekly for Claude, Gemini weekly f
   );
   assert.equal(partialRings[0].available, false);
   assert.equal(partialRings[0].level, "none");
+  assert.equal(partialRings[0].fiveHour.available, false);
   assert.equal(partialRings[1].available, true);
-  assert.equal(partialRings[1].pct, 93);
+  assert.equal(partialRings[1].weekly.pct, 93);
+  assert.equal(partialRings[1].fiveHour.pct, 79);
   assert.equal(partialRings[2].available, false);
 
-  // Expired weekly bucket marks ring stale with 0 arc
+  // Expired buckets mark both arcs stale with 0 fill
   const expiredRings = extractWeeklyRingQuotas(sampleSnapshot, Date.parse("2026-12-29T00:00:00Z"));
-  assert.equal(expiredRings[0].expired, true);
-  assert.equal(expiredRings[0].pct, 0);
-  assert.equal(expiredRings[0].level, "stale");
+  assert.equal(expiredRings[0].weekly.expired, true);
+  assert.equal(expiredRings[0].weekly.pct, 0);
+  assert.equal(expiredRings[0].weekly.level, "stale");
+  assert.equal(expiredRings[0].fiveHour.expired, true);
+  assert.equal(expiredRings[0].fiveHour.pct, 0);
+  assert.equal(expiredRings[0].fiveHour.level, "stale");
 });
 
-test("QuotaPanel renders compact 额度 header with 3 weekly rings and refresh icon in both expanded and collapsed states", () => {
+test("QuotaPanel renders compact 额度 header with 3 split-ring dual-arc (top 5h + bottom weekly) gauges and refresh icon", () => {
   const noop = () => {};
   const now = Date.parse("2026-12-20T07:40:00Z");
 
@@ -272,6 +284,9 @@ test("QuotaPanel renders compact 额度 header with 3 weekly rings and refresh i
   assert.match(desktopHtml, /data-provider="claude"/);
   assert.match(desktopHtml, /data-provider="codex"/);
   assert.match(desktopHtml, /data-provider="antigravity"/);
+  assert.match(desktopHtml, /quota-ring-arc-5h/);
+  assert.match(desktopHtml, /quota-ring-arc-weekly/);
+  assert.match(desktopHtml, /stroke-linecap="round"/);
   assert.match(desktopHtml, /周·Opus/);
   assert.match(desktopHtml, /Max/);
 
