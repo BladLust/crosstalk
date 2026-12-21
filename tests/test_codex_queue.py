@@ -1,7 +1,8 @@
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -183,3 +184,77 @@ def test_stale_notice_does_not_suppress_new_mentions(cli):
     mention(seq=2)
     queue.dispatch_codex([THREAD])
     cli.assert_called_once()
+
+
+SUBMISSION = "01234567-abcd-7abc-8def-1234567890cd"
+
+
+def _accepted(cli):
+    cli.return_value.stdout = f"Queued message {SUBMISSION} for thread {THREAD}.\n"
+    mention()
+
+
+def test_delayed_wake_same_batch_still_pending(cli, monkeypatch):
+    _accepted(cli)
+    mention(room=2)
+    monkeypatch.setattr(queue, "WAKE_DELAY", 0)
+    resume = AsyncMock(return_value="completed")
+    monkeypatch.setattr(queue.codex_resume, "resume_pending", resume)
+
+    async def scenario():
+        wakeups = queue.Wakeups()
+        await wakeups.dispatch([THREAD])
+        await asyncio.gather(*wakeups.tasks)
+        await wakeups.close()
+
+    asyncio.run(scenario())
+    cli.assert_called_once()
+    resume.assert_awaited_once()
+    assert resume.await_args.args[2:5] == (THREAD, SUBMISSION, queue.NOTICE)
+    assert all(r["status"] == "pending" for r in rows())
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE message_acks SET status='acked'",
+    "DELETE FROM room_members",
+    "UPDATE rooms SET archived=1",
+    "UPDATE agents SET host_id='remote'",
+    "UPDATE agents SET platform='other'",
+])
+def test_no_stale_wake_after_room_or_member_change(cli, monkeypatch, change):
+    _accepted(cli)
+    batch, = queue.dispatch_codex([THREAD])
+    with db.db_session(write=True) as conn:
+        conn.execute(change)
+    mention(seq=2)
+    monkeypatch.setattr(queue, "WAKE_DELAY", 0)
+    resume = AsyncMock()
+    monkeypatch.setattr(queue.codex_resume, "resume_pending", resume)
+    asyncio.run(queue.Wakeups()._check(batch))
+    resume.assert_not_called()
+    cli.assert_called_once()
+
+
+def test_unrecognized_receipt_is_never_requeued(cli):
+    _accepted(cli)
+    cli.return_value.stdout = "unknown output"
+    assert queue.dispatch_codex([THREAD]) == []
+    assert rows()[0]["delivered_at"]
+    assert queue.dispatch_codex() == []
+    cli.assert_called_once()
+
+
+def test_shutdown_cancels_pending_check(cli, monkeypatch):
+    _accepted(cli)
+    resume = AsyncMock()
+    monkeypatch.setattr(queue.codex_resume, "resume_pending", resume)
+
+    async def scenario():
+        wakeups = queue.Wakeups()
+        await wakeups.dispatch()
+        assert len(wakeups.tasks) == 1
+        await wakeups.close()
+        assert not wakeups.tasks
+
+    asyncio.run(scenario())
+    resume.assert_not_called()

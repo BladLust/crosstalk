@@ -535,11 +535,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     db.init_db()
     scheduler = _app.state.alarms = alarms.Scheduler()
     runner = asyncio.create_task(scheduler.run())
-    threading.Thread(target=codex_queue.dispatch_codex, args=(None,), daemon=True).start()
+    wakeups = _app.state.codex = codex_queue.Wakeups()
+    startup = asyncio.create_task(wakeups.dispatch())
     try:
         yield
     finally:
         broker.begin_shutdown()
+        await startup
+        await wakeups.close()
         await scheduler.close()
         await runner
 
@@ -1958,7 +1961,7 @@ def create_app() -> FastAPI:
             broker.notify_agent(t["conv_id"])
         if wake_targets:
             background_tasks.add_task(
-                codex_queue.dispatch_codex, [t["conv_id"] for t in wake_targets]
+                app.state.codex.dispatch, [t["conv_id"] for t in wake_targets]
             )
         if human_alert:
             broker.publish_sse("human_alert", {"alert": human_alert})
@@ -2059,7 +2062,7 @@ def create_app() -> FastAPI:
             broker.notify_agent(t["conv_id"])
         if all_wake_targets:
             background_tasks.add_task(
-                codex_queue.dispatch_codex, [t["conv_id"] for t in all_wake_targets]
+                app.state.codex.dispatch, [t["conv_id"] for t in all_wake_targets]
             )
 
         return {
@@ -2140,7 +2143,7 @@ def create_app() -> FastAPI:
             members,
             committed_seqs[room_id],
         )
-        background_tasks.add_task(codex_queue.dispatch_codex, [conv_id])
+        background_tasks.add_task(app.state.codex.dispatch, [conv_id])
         return {
             "ok": True,
             "room": room_slug,

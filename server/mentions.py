@@ -16,7 +16,7 @@ MENTION_RE = re.compile(r"(?:^|[\s(\[{\"'（【，。：；！？])@([A-Za-z0-9_
 _PATH_STOP = r"\s)\]>\"'”’`（）【】《》「」『』，。、：；！？"
 FILE_URL_RE = re.compile(rf"file://([^{_PATH_STOP}]+)")
 LOCAL_PATH_RE = re.compile(
-    rf"(?:^|[\s(\[{{\"'`（【《「『，。、：；！？])((?:/Users/|/home/|/tmp/|/var/|/opt/|/Volumes/|~/)[^{_PATH_STOP}]+)"
+    rf"(?:^|[\s(\[{{\"'`（【《「『，。、：；！？])((?:/Users/|/home/|/tmp/|/var/|/private/tmp/|/private/var/|/opt/|/Volumes/|~/)[^{_PATH_STOP}]+)"
 )
 TRAILING_PUNCT = ".,;:!?)'\"”’）】》>」』】。，、：；！？"
 
