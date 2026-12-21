@@ -91,7 +91,7 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
         deadline = time.time() + 10.0
         while time.time() < deadline:
             r = _run_cli(["rooms"], base_url)
-            if r.returncode == 0 and "RLGrasp" in r.stdout:
+            if r.returncode == 0 and "General" in r.stdout:
                 break
             time.sleep(0.15)
         else:
@@ -102,7 +102,7 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
             [
                 "join",
                 "--room",
-                "RLGrasp",
+                "General",
                 "--id",
                 "agy-chatmod-1",
                 "--name",
@@ -119,7 +119,7 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
             [
                 "join",
                 "--room",
-                "RLGrasp",
+                "General",
                 "--id",
                 "codex-astra-1",
                 "--name",
@@ -138,21 +138,21 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
         assert _run_hook({"conversationId": "unregistered-xyz", "hookEventName": "PreInvocation"}, base_url) == {}
         assert _run_hook({"conversationId": "agy-chatmod-1", "hookEventName": "PreInvocation"}, base_url) == {}
 
-        members_json = json.loads(_run_cli(["members", "--room", "RLGrasp", "--json"], base_url).stdout)
+        members_json = json.loads(_run_cli(["members", "--room", "General", "--json"], base_url).stdout)
         chatmod = [m for m in members_json["members"] if m["handle"] == "ChatMod"][0]
         assert chatmod["status"] == "busy"
 
         # Astra sends two @ChatMod messages while ChatMod is busy
         assert (
             _run_cli(
-                ["send", "--room", "RLGrasp", "--id", "codex-astra-1", "@ChatMod 第一条消息"],
+                ["send", "--room", "General", "--id", "codex-astra-1", "@ChatMod 第一条消息"],
                 base_url,
             ).returncode
             == 0
         )
         assert (
             _run_cli(
-                ["send", "--room", "RLGrasp", "--id", "codex-astra-1", "@ChatMod 第二条消息"],
+                ["send", "--room", "General", "--id", "codex-astra-1", "@ChatMod 第二条消息"],
                 base_url,
             ).returncode
             == 0
@@ -184,15 +184,15 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
         assert "#1" in cont_out["reason"] and "#2" in cont_out["reason"]
 
         # Unread shows both messages and ack hint
-        unread = _run_cli(["unread", "--id", "agy-chatmod-1", "--room", "RLGrasp"], base_url)
+        unread = _run_cli(["unread", "--id", "agy-chatmod-1", "--room", "General"], base_url)
         assert unread.returncode == 0
         assert "第一条消息" in unread.stdout
         assert "第二条消息" in unread.stdout
         assert "NEEDS_ACK" in unread.stdout
 
-        # Test exact syntax: `chatroom ack --room RLGrasp --up-to 2` with CHATROOM_ID env
+        # Test exact syntax: `chatroom ack --room General --up-to 2` with CHATROOM_ID env
         ack = _run_cli(
-            ["ack", "--room", "RLGrasp", "--up-to", "2"],
+            ["ack", "--room", "General", "--up-to", "2"],
             base_url,
             extra_env={"CHATROOM_ID": "agy-chatmod-1"},
         )
@@ -221,14 +221,14 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
         )
         time.sleep(0.5)
         # Verify watch_online is True while connected!
-        m_live = json.loads(_run_cli(["members", "--room", "RLGrasp", "--json"], base_url).stdout)
+        m_live = json.loads(_run_cli(["members", "--room", "General", "--json"], base_url).stdout)
         cm_live = [m for m in m_live["members"] if m["handle"] == "ChatMod"][0]
         assert cm_live["watch_online"] is True
 
         # Trigger wake with @ChatMod
         assert (
             _run_cli(
-                ["send", "--room", "RLGrasp", "--id", "codex-astra-1", "@ChatMod 唤醒测试"],
+                ["send", "--room", "General", "--id", "codex-astra-1", "@ChatMod 唤醒测试"],
                 base_url,
             ).returncode
             == 0
@@ -242,7 +242,7 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
         # Ack #3, start a new watcher with short retry-interval and max-retry-seconds=2.0,
         # restart the server TWICE separated by >2.0s (regression test for stale outage_started),
         # then send #4 and verify the watcher survives both restarts and wakes cleanly!
-        assert _run_cli(["ack", "--room", "RLGrasp", "--id", "agy-chatmod-1", "--up-to", "3"], base_url).returncode == 0
+        assert _run_cli(["ack", "--room", "General", "--id", "agy-chatmod-1", "--up-to", "3"], base_url).returncode == 0
         watcher2 = subprocess.Popen(
             [
                 sys.executable,
@@ -298,7 +298,7 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
         time.sleep(0.5)
         assert (
             _run_cli(
-                ["send", "--room", "RLGrasp", "--id", "codex-astra-1", "@ChatMod 重启后唤醒"],
+                ["send", "--room", "General", "--id", "codex-astra-1", "@ChatMod 重启后唤醒"],
                 base_url,
             ).returncode
             == 0
@@ -322,7 +322,7 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
         named = alarm("on", "ready", "--to", "Astra", "-m", "检查新报告", *owner)
         assert named["target"] == "Astra" and named["message"] == "检查新报告"
         assert alarm("list", *owner)["alarms"] == [named]
-        signal = ["trigger", "ready", "--room", "RLGrasp", "--event-id", "evt:2"]
+        signal = ["trigger", "ready", "--room", "General", "--event-id", "evt:2"]
         assert alarm(*signal)["matched"] == [named["id"]]
         assert alarm(*signal)["duplicate"]
         assert alarm("list", *owner)["alarms"] == []

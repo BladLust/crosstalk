@@ -1,4 +1,5 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { BoardItem, BoardState } from "../types";
 
 /**
@@ -98,12 +99,68 @@ function renderIconBadge(item: BoardItem) {
 
 interface Props {
   board: BoardState | null;
+  isMobile?: boolean;
   onSave: (key: string, label: string, value: string, icon: string | null) => Promise<void>;
   onDelete: (key: string) => Promise<void>;
 }
 
-export const BoardBar: React.FC<Props> = ({ board, onSave, onDelete }) => {
+export const BoardBar: React.FC<Props> = ({ board, isMobile = false, onSave, onDelete }) => {
   const [editing, setEditing] = useState(false);
+  const [mobileExpanded, setMobileExpanded] = useState(false);
+  const triggerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const modalPanelRef = useRef<HTMLDivElement | null>(null);
+  const keyInputRef = useRef<HTMLInputElement | null>(null);
+  const prevEditingRef = useRef(false);
+
+  useEffect(() => {
+    const wasEditing = prevEditingRef.current;
+    prevEditingRef.current = editing;
+
+    if (editing && isMobile) {
+      requestAnimationFrame(() => {
+        (keyInputRef.current || modalPanelRef.current)?.focus();
+      });
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setEditing(false);
+          return;
+        }
+        if (e.key === "Tab" && modalPanelRef.current) {
+          const panel = modalPanelRef.current;
+          const focusables = Array.from(
+            panel.querySelectorAll<HTMLElement>(
+              'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+            )
+          );
+          if (focusables.length === 0) {
+            e.preventDefault();
+            return;
+          }
+          const active = document.activeElement as HTMLElement | null;
+          if (!active || !panel.contains(active)) {
+            e.preventDefault();
+            focusables[0].focus();
+          } else if (e.shiftKey && active === focusables[0]) {
+            e.preventDefault();
+            focusables[focusables.length - 1].focus();
+          } else if (!e.shiftKey && active === focusables[focusables.length - 1]) {
+            e.preventDefault();
+            focusables[0].focus();
+          }
+        }
+      };
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
+    }
+
+    if (wasEditing && !editing && isMobile) {
+      const trigger = triggerBtnRef.current;
+      if (trigger && trigger.isConnected) {
+        requestAnimationFrame(() => trigger.focus());
+      }
+    }
+  }, [editing, isMobile]);
   const [keyInput, setKeyInput] = useState("");
   const [labelInput, setLabelInput] = useState("");
   const [valueInput, setValueInput] = useState("");
@@ -113,7 +170,8 @@ export const BoardBar: React.FC<Props> = ({ board, onSave, onDelete }) => {
 
   if (!board) return null;
 
-  const startNew = () => {
+  const startNew = (trigger?: HTMLButtonElement | null) => {
+    if (trigger) triggerBtnRef.current = trigger;
     setKeyInput("");
     setLabelInput("");
     setValueInput("");
@@ -122,7 +180,8 @@ export const BoardBar: React.FC<Props> = ({ board, onSave, onDelete }) => {
     setEditing(true);
   };
 
-  const startEdit = (item: BoardItem) => {
+  const startEdit = (item: BoardItem, trigger?: HTMLButtonElement | null) => {
+    if (trigger) triggerBtnRef.current = trigger;
     setKeyInput(item.key);
     setLabelInput(item.label);
     setValueInput(item.value);
@@ -158,102 +217,158 @@ export const BoardBar: React.FC<Props> = ({ board, onSave, onDelete }) => {
   };
 
   const ratio = board.max_chars > 0 ? board.used_chars / board.max_chars : 0;
+  const collapsed = isMobile && !mobileExpanded;
+  const editorForm = (
+    <form className="board-editor" onSubmit={handleSubmit}>
+      <input
+        ref={keyInputRef}
+        type="text"
+        placeholder="key (如 gpu)"
+        value={keyInput}
+        onChange={(e) => setKeyInput(e.target.value)}
+        className="input-sm board-in-key"
+      />
+      <input
+        type="text"
+        placeholder="标题 (如 GPU)"
+        value={labelInput}
+        onChange={(e) => setLabelInput(e.target.value)}
+        className="input-sm board-in-label"
+        required
+      />
+      <input
+        type="text"
+        placeholder="内容 (如 0,1,3,4 → Neon)"
+        value={valueInput}
+        onChange={(e) => setValueInput(e.target.value)}
+        className="input-sm board-in-val"
+        required
+      />
+      <select
+        value={iconInput}
+        onChange={(e) => setIconInput(e.target.value)}
+        className="input-sm board-in-icon"
+        title="选择内置图标，留空使用文字占位"
+      >
+        <option value="">占位符</option>
+        {Object.keys(BOARD_ICONS).map((k) => (
+          <option key={k} value={k}>
+            {k}
+          </option>
+        ))}
+      </select>
+      <div className="board-editor-actions">
+        <button type="submit" className="btn-primary-xs" disabled={busy}>
+          保存
+        </button>
+        <button type="button" className="btn-ghost-xs" onClick={() => setEditing(false)}>
+          取消
+        </button>
+      </div>
+      {err && <span className="board-err">{err}</span>}
+    </form>
+  );
 
   return (
-    <div className="board-bar">
+    <div className={`board-bar ${collapsed ? "is-collapsed" : ""}`}>
       <div className="board-bar-row">
-        <span className="board-bar-title">置顶追踪</span>
-        <div className="board-pills">
-          {board.items.length === 0 ? (
-            <span className="board-empty">暂无条目 — 任意成员可通过 CLI 或右侧按钮记录共享状态</span>
-          ) : (
-            board.items.map((item) => (
-              <div
-                key={item.key}
-                className="board-pill"
-                title={`Key: ${item.key} · 更新人: ${item.updated_by} · ${item.updated_at}`}
-              >
-                {renderIconBadge(item)}
-                <span className="board-pill-label">{item.label}</span>
-                <span className="board-pill-sep">·</span>
-                <span className="board-pill-value">{item.value}</span>
-                <button
-                  type="button"
-                  className="board-pill-btn"
-                  title="编辑"
-                  onClick={() => startEdit(item)}
+        {isMobile ? (
+          <button
+            type="button"
+            className="board-collapse-toggle"
+            aria-expanded={!collapsed}
+            onClick={() => setMobileExpanded((v) => !v)}
+          >
+            <span className="board-bar-title">置顶追踪</span>
+            <span className="board-count-badge">{board.items.length}</span>
+            <span className="board-chevron" aria-hidden="true">
+              {collapsed ? "▾" : "▴"}
+            </span>
+          </button>
+        ) : (
+          <span className="board-bar-title">置顶追踪</span>
+        )}
+        {!collapsed && (
+          <div className="board-pills">
+            {board.items.length === 0 ? (
+              <span className="board-empty">暂无条目 — 任意成员可通过 CLI 或右侧按钮记录共享状态</span>
+            ) : (
+              board.items.map((item) => (
+                <div
+                  key={item.key}
+                  className="board-pill"
+                  title={`Key: ${item.key} · 更新人: ${item.updated_by} · ${item.updated_at}`}
                 >
-                  ✎
-                </button>
-                <button
-                  type="button"
-                  className="board-pill-btn"
-                  title="删除"
-                  onClick={() => onDelete(item.key)}
-                >
-                  ×
-                </button>
-              </div>
-            ))
-          )}
-        </div>
+                  {renderIconBadge(item)}
+                  <span className="board-pill-label">{item.label}</span>
+                  <span className="board-pill-sep">·</span>
+                  <span className="board-pill-value">{item.value}</span>
+                  <button
+                    type="button"
+                    className="board-pill-btn"
+                    title="编辑"
+                    onClick={(e) => startEdit(item, e.currentTarget)}
+                  >
+                    ✎
+                  </button>
+                  <button
+                    type="button"
+                    className="board-pill-btn"
+                    title="删除"
+                    onClick={() => onDelete(item.key)}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        )}
         <div className="board-bar-meta">
           <span className={`board-budget ${ratio > 0.85 ? "warn" : ""}`}>
             {board.used_chars}/{board.max_chars}
           </span>
-          <button type="button" className="btn-ghost-xs" onClick={startNew}>
+          <button
+            type="button"
+            className="btn-ghost-xs"
+            onClick={(e) => startNew(e.currentTarget)}
+          >
             + 条目
           </button>
         </div>
       </div>
 
-      {editing && (
-        <form className="board-editor" onSubmit={handleSubmit}>
-          <input
-            type="text"
-            placeholder="key (如 gpu)"
-            value={keyInput}
-            onChange={(e) => setKeyInput(e.target.value)}
-            className="input-sm board-in-key"
-          />
-          <input
-            type="text"
-            placeholder="标题 (如 GPU)"
-            value={labelInput}
-            onChange={(e) => setLabelInput(e.target.value)}
-            className="input-sm board-in-label"
-            required
-          />
-          <input
-            type="text"
-            placeholder="内容 (如 0,1,3,4 → Neon)"
-            value={valueInput}
-            onChange={(e) => setValueInput(e.target.value)}
-            className="input-sm board-in-val"
-            required
-          />
-          <select
-            value={iconInput}
-            onChange={(e) => setIconInput(e.target.value)}
-            className="input-sm board-in-icon"
-            title="选择内置图标，留空使用文字占位"
-          >
-            <option value="">占位符</option>
-            {Object.keys(BOARD_ICONS).map((k) => (
-              <option key={k} value={k}>
-                {k}
-              </option>
-            ))}
-          </select>
-          <button type="submit" className="btn-primary-xs" disabled={busy}>
-            保存
-          </button>
-          <button type="button" className="btn-ghost-xs" onClick={() => setEditing(false)}>
-            取消
-          </button>
-          {err && <span className="board-err">{err}</span>}
-        </form>
-      )}
+      {editing &&
+        (isMobile
+          ? (() => {
+              const modal = (
+                <div className="modal-backdrop" onClick={() => setEditing(false)}>
+                  <div
+                    ref={modalPanelRef}
+                    tabIndex={-1}
+                    className="modal-panel modal-sm"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="编辑置顶追踪条目"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="modal-header">
+                      <h2>{keyInput ? "编辑置顶条目" : "新增置顶条目"}</h2>
+                      <button
+                        type="button"
+                        className="btn-ghost-xs"
+                        onClick={() => setEditing(false)}
+                      >
+                        关闭
+                      </button>
+                    </div>
+                    {editorForm}
+                  </div>
+                </div>
+              );
+              return typeof document !== "undefined" ? createPortal(modal, document.body) : modal;
+            })()
+          : editorForm)}
     </div>
   );
 };

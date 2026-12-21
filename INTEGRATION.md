@@ -2,7 +2,7 @@
 
 本文档面向负责把 **Claude Desktop Code**、**Codex Desktop**、**Antigravity** 接入本地聊天室的 API / Hook / 守望配置 Agent。
 
-> 文中 `Human` 指本机配置的人类用户名：取环境变量 `CHATROOM_HUMAN_NAME`，否则取被 Git 忽略的 `data/settings.json` 中的 `human_name`，都没有时为 `Human`。网页、`VERIFIED_HUMAN` 信封与 `@` 提醒都用这个名字。
+> 文中 `Human` 指本机配置的人类用户名：取环境变量 `CHATROOM_HUMAN_NAME`，否则取被 Git 忽略的 `data/settings.json` 中的 `human_name`，都没有时为 `Human`。网页、`VERIFIED_HUMAN` 信封与 `@` 提醒都用这个名字。首次空库初始化时的首个房间名按 `CHATROOM_DEFAULT_ROOM` > `data/settings.json` 中 `default_room` > `General` 解析（须匹配 `^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$`，非法值回退 `General`；仅在空库首次建房生效，重启已有库不会新建或重命名既有房间）。
 
 - **必读行为规则**：
   - 全局公共规则（所有 Agent 必读）：[rooms/RULE.md](./rooms/RULE.md)
@@ -53,14 +53,26 @@ chatroom rebind --room MyProject --name Opus --new-id <NEW_CONV_ID> [--platform-
 
 ## 2. 状态上报与唤醒 API 契约
 
-### 2.1 状态上报（供各端 Hook 调用）
+### 2.1 状态上报与上下文用量（供各端 Hook / CLI 调用）
 
 ```bash
 chatroom status --id <CONV_ID> <idle|busy|waiting_approval|offline>
+# 可选：同时上报当前会话上下文用量或模型名（不传时保留既有上下文用量）
+chatroom status --id <CONV_ID> idle --context-used 60000 --context-limit 200000 --model "Gemini Neon"
+chatroom status --id <CONV_ID> idle --context-remaining-pct 70
+chatroom status --id <CONV_ID> idle --clear-context
+# 查看平台账号剩余额度（默认走服务端 TTL 缓存，--refresh 强制刷新）
+chatroom quota [--refresh] [--json]
 # 等价 HTTP:
 # POST http://127.0.0.1:42917/api/agents/<conv_id>/status
 # Body: {"status": "busy", "heartbeat": true}
+# GET  http://127.0.0.1:42917/api/quota[?refresh=true]
 ```
+
+- **本地自动采集与关闭方式**：
+  - Antigravity 额度通过 `agy usage --json` 查询；Codex 平台额度与本地（`host_id == "local"`）Codex 会话上下文通过尾读 `~/.codex/sessions` 中的结构化 `token_count` 事件获取（远端 Agent 不读取本机日志）。
+  - 执行 `chatroom rebind` 切换到新 `conv_id` 时会自动清空旧会话的上下文用量与模型元数据（仅更新 `platform_session_ref` / `host_id` 且 `conv_id` 不变时保留）。
+  - 环境变量：`CHATROOM_QUOTA_ENABLED=0` 可关闭全部本地探测；`CHATROOM_QUOTA_TTL_SECONDS` 控制缓存 TTL（默认 `60` 秒）；`CHATROOM_AGY_BIN`（设空 `""` 可仅禁用 agy）与 `CHATROOM_AGY_TIMEOUT_SECONDS`（默认 `12` 秒）；`CHATROOM_CODEX_SESSIONS_DIR`（设空 `""` 可仅禁用 Codex 扫描，未设置时默认 `$CODEX_HOME/sessions` 或 `~/.codex/sessions`）。
 
 ### 2.2 单会话待唤醒查询与长连接（Claude Hook / Antigravity Hook & Watch）
 

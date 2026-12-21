@@ -1,6 +1,6 @@
-.document { max-width: 1000px; margin: 0 auto; min-height: 100%; background: var(--surface); padding: 0 clamp(18px, 5vw, 64px) 72px; }
-.document header { display: flex; align-items: center; gap: 16px; padding: 18px 0; justify-content: space-between; color: var(--text-muted); border-bottom: 1px solid var(--border); }
-.document header strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.document { max-width: 1000px; margin: 0 auto; min-height: 100%; background: var(--surface); padding: env(safe-area-inset-top, 0px) clamp(14px, 4.5vw, 64px) calc(56px + env(safe-area-inset-bottom, 0px)); }
+.document header { display: flex; align-items: center; gap: 12px; padding: 14px 0; justify-content: space-between; color: var(--text-muted); border-bottom: 1px solid var(--border); }
+.document header strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .document header a { flex: none; }
 .document a { color: var(--accent); text-underline-offset: 3px; }
 .document article { font-size: 16px; overflow-wrap: anywhere; line-height: 1.75; }

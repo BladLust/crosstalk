@@ -54,14 +54,14 @@ def server(tmp_path: Path):
         deadline = time.time() + 10
         while time.time() < deadline:
             r = _cli(["rooms"], url)
-            if r.returncode == 0 and "RLGrasp" in r.stdout:
+            if r.returncode == 0 and "General" in r.stdout:
                 break
             time.sleep(0.15)
         else:
             pytest.fail("server did not start")
         for args in (["--id", "local_claude_t", "--name", "ClaudeMod", "--platform", "claude"],
                      ["--id", "codex-t", "--name", "GPTMod", "--platform", "codex"]):
-            assert _cli(["join", "--room", "RLGrasp", *args, "--from-start"], url).returncode == 0
+            assert _cli(["join", "--room", "General", *args, "--from-start"], url).returncode == 0
         yield url
     finally:
         srv.terminate()
@@ -69,7 +69,7 @@ def server(tmp_path: Path):
 
 
 def _status(url: str, handle: str) -> str:
-    members = json.loads(_cli(["members", "--room", "RLGrasp", "--json"], url).stdout)["members"]
+    members = json.loads(_cli(["members", "--room", "General", "--json"], url).stdout)["members"]
     return [m for m in members if m["handle"] == handle][0]["status"]
 
 
@@ -98,15 +98,15 @@ def test_lifecycle_with_stable_host_id(server):
     assert _status(url, "ClaudeMod") == "idle"
 
     # a mention arrives -> Stop blocks once with a content-free reminder, then cooldown suppresses repeats
-    assert _cli(["send", "--room", "RLGrasp", "--id", "codex-t", "@ClaudeMod secret-body-text"], url).returncode == 0
+    assert _cli(["send", "--room", "General", "--id", "codex-t", "@ClaudeMod secret-body-text"], url).returncode == 0
     out = json.loads(_hook({"session_id": stdin_id, "hook_event_name": "Stop", "stop_hook_active": False}, url, "local_claude_t"))
     assert out["decision"] == "block"
-    assert "#RLGrasp" in out["reason"] and "chatroom unread --room RLGrasp --id local_claude_t" in out["reason"]
+    assert "#General" in out["reason"] and "chatroom unread --room General --id local_claude_t" in out["reason"]
     assert "secret-body-text" not in out["reason"]
     assert _hook({"session_id": stdin_id, "hook_event_name": "Stop", "stop_hook_active": False}, url, "local_claude_t") == ""
 
     # a second mention while the hook-forced continuation is still running: never chain, just go idle
-    assert _cli(["send", "--room", "RLGrasp", "--id", "codex-t", "@ClaudeMod second"], url).returncode == 0
+    assert _cli(["send", "--room", "General", "--id", "codex-t", "@ClaudeMod second"], url).returncode == 0
     assert _hook({"session_id": stdin_id, "hook_event_name": "Stop", "stop_hook_active": True}, url, "local_claude_t") == ""
     assert _status(url, "ClaudeMod") == "idle"
 

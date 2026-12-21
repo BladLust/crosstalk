@@ -3,13 +3,41 @@ import { api } from "./api";
 import { AuthModal } from "./components/AuthModal";
 import { BoardBar } from "./components/BoardBar";
 import { handleColor, MessageItem, setHumanHandle } from "./components/MessageItem";
+import { QuotaPanel } from "./components/QuotaPanel";
+import { ReportsDrawer } from "./components/ReportsDrawer";
 import { SettingsModal } from "./components/SettingsModal";
+import {
+  composerPlaceholderForViewport,
+  MOBILE_BREAKPOINT_PX,
+  SHORT_VIEWPORT_HEIGHT_PX,
+  shouldSendOnEnter,
+} from "./mobile";
+import { deriveMemberQuotaSummary } from "./quotaFormat";
+import {
+  computeJumpWindow,
+  countRefreshNewMessages,
+  decideResizeReaction,
+  decideTailArrivalAction,
+  deriveNoRoomView,
+  formatNewMessagesBadge,
+  insertLiveMessage,
+  isNearBottom,
+  mergeMessagesBySeq,
+  mergeRoomLoadSnapshot,
+  pickActiveRoomSlug,
+  shouldReleaseBottomOnGapLoad,
+  shouldSyncRoomsOnSseOpen,
+  type PendingRoomAck,
+  type RoomListStatus,
+  type RoomSnapshot,
+} from "./roomState";
 import type {
   AppSettings,
   AuthStatus,
   BoardState,
   ChatMessage,
   HumanAlert,
+  QuotaSnapshot,
   RoomMember,
   RoomSummary,
   UploadedItem,
@@ -29,16 +57,11 @@ interface ReadyChallenge {
   expiresAt: number;
 }
 
-interface RoomSnapshot {
-  room: RoomSummary;
-  members: RoomMember[];
-  board: BoardState;
-  messages: ChatMessage[];
-}
-
 export const App: React.FC = () => {
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
-  const [activeSlug, setActiveSlug] = useState<string>("RLGrasp");
+  const [roomsStatus, setRoomsStatus] = useState<RoomListStatus>("loading");
+  const [roomsError, setRoomsError] = useState<string | null>(null);
+  const [activeSlug, setActiveSlug] = useState<string>("");
   const [roomDetail, setRoomDetail] = useState<RoomSummary | null>(null);
   const [members, setMembers] = useState<RoomMember[]>([]);
   const [board, setBoard] = useState<BoardState | null>(null);
@@ -53,6 +76,16 @@ export const App: React.FC = () => {
     human_mention_alerts_enabled: false,
   });
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [reportsOpen, setReportsOpen] = useState(false);
+  const [reportsRefreshTick, setReportsRefreshTick] = useState(0);
+  const [quotaSnapshot, setQuotaSnapshot] = useState<QuotaSnapshot | null>(null);
+  const [quotaStatus, setQuotaStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [quotaError, setQuotaError] = useState<string | null>(null);
+  const [quotaRefreshing, setQuotaRefreshing] = useState(false);
+  const [isMobile, setIsMobile] = useState(false);
+  const [isShortViewport, setIsShortViewport] = useState(false);
+  const [isTouchLike, setIsTouchLike] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const humanName = authStatus?.human_handle || settings.human_name || "Human";
   setHumanHandle(humanName);
   const [sseConnected, setSseConnected] = useState(false);
@@ -82,6 +115,14 @@ export const App: React.FC = () => {
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [highlightSeq, setHighlightSeq] = useState<number | null>(null);
+  const [jumpBanner, setJumpBanner] = useState<{
+    status: "loading" | "error";
+    room: string;
+    seq: number;
+    error: string | null;
+  } | null>(null);
+  const [gapLoadingKey, setGapLoadingKey] = useState<string | null>(null);
+  const [unseenNewCount, setUnseenNewCount] = useState(0);
   const [copiedDir, setCopiedDir] = useState(false);
 
   // Pre-fetched Safari-ready Touch ID challenge + live macOS biometry availability
@@ -104,15 +145,59 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("resize", resize);
   }, [text, activeSlug]);
   const messagesPaneRef = useRef<HTMLElement | null>(null);
+  const messagesContentRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledRoomRef = useRef<string>("");
+  const isAtBottomRef = useRef<boolean>(true);
+  const autoScrollingToBottomRef = useRef<boolean>(false);
+  const autoScrollLastTopRef = useRef<number>(0);
+  const lastScrollTopRef = useRef<number>(0);
+  const lastScrollHeightRef = useRef<number>(0);
+  const autoScrollTimerRef = useRef<number | null>(null);
+  const pendingLiveArrivalCountRef = useRef<number>(0);
+  const forceScrollToBottomRef = useRef<boolean>(false);
+  const pinBottomOnRenderRef = useRef<boolean>(false);
+  const bottomIntentSeqRef = useRef<number>(0);
+  const inFlightRoomLoadRef = useRef<{
+    slug: string;
+    liveMessages: ChatMessage[];
+    acks: PendingRoomAck[];
+  } | null>(null);
+  const highlightSeqRef = useRef<number | null>(highlightSeq);
+  highlightSeqRef.current = highlightSeq;
   const activeSlugRef = useRef(activeSlug);
   activeSlugRef.current = activeSlug;
   const roomsRef = useRef(rooms);
   roomsRef.current = rooms;
-  const roomCacheRef = useRef<Record<string, RoomSnapshot>>({});
+  const roomsStatusRef = useRef<RoomListStatus>(roomsStatus);
+  roomsStatusRef.current = roomsStatus;
+  const roomCacheRef = useRef<Map<string, RoomSnapshot>>(new Map());
   const roomLoadSeqRef = useRef(0);
   const roomAbortRef = useRef<AbortController | null>(null);
+  const pendingRoomLoadSlugRef = useRef<string | null>(null);
+  const memberVersionByRoomRef = useRef<Map<string, number>>(new Map());
+  const jumpTokenRef = useRef(0);
+  const jumpAbortRef = useRef<AbortController | null>(null);
+  const jumpTimersRef = useRef<number[]>([]);
+  const jumpRafRef = useRef<number | null>(null);
+  const pendingRoomJumpRef = useRef<{ token: number; room: string; seq: number } | null>(null);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const membersRef = useRef(members);
+  membersRef.current = members;
+  const reportsOpenRef = useRef(reportsOpen);
+  reportsOpenRef.current = reportsOpen;
+  const reportsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const quotaAbortRef = useRef<AbortController | null>(null);
+  const quotaReqSeqRef = useRef(0);
+  const quotaRefreshingRef = useRef(false);
+  const quotaSnapshotRef = useRef<QuotaSnapshot | null>(null);
+  quotaSnapshotRef.current = quotaSnapshot;
   const dragDepthRef = useRef(0);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const mobileCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const newRoomInputRef = useRef<HTMLInputElement | null>(null);
+  const prevMobileNavOpenRef = useRef(false);
   const dragOverRef = useRef(false);
 
   // Bulletproof window-level file-drag handling:
@@ -164,7 +249,10 @@ export const App: React.FC = () => {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") resetDrag();
+      if (e.key === "Escape") {
+        resetDrag();
+        setMobileNavOpen(false);
+      }
     };
 
     window.addEventListener("dragenter", onDragEnter);
@@ -192,6 +280,76 @@ export const App: React.FC = () => {
       document.removeEventListener("visibilitychange", resetDrag);
     };
   }, []);
+
+  // Responsive mobile viewport, short landscape height, and coarse-pointer detection (SSR-safe)
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mobileMq = window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT_PX}px)`);
+    const shortMq = window.matchMedia(`(max-height: ${SHORT_VIEWPORT_HEIGHT_PX}px)`);
+    const touchMq = window.matchMedia("(pointer: coarse)");
+
+    const sync = () => {
+      const mobile = mobileMq.matches;
+      setIsMobile(mobile);
+      setIsShortViewport(shortMq.matches);
+      setIsTouchLike(touchMq.matches);
+      if (!mobile) setMobileNavOpen(false);
+    };
+    sync();
+
+    const bind = (mq: MediaQueryList, fn: () => void) => {
+      if (typeof mq.addEventListener === "function") {
+        mq.addEventListener("change", fn);
+        return () => mq.removeEventListener("change", fn);
+      }
+      mq.addListener(fn);
+      return () => mq.removeListener(fn);
+    };
+
+    const unbindMobile = bind(mobileMq, sync);
+    const unbindShort = bind(shortMq, sync);
+    const unbindTouch = bind(touchMq, sync);
+    return () => {
+      unbindMobile();
+      unbindShort();
+      unbindTouch();
+    };
+  }, []);
+
+  // Keep closed off-canvas mobile drawer non-interactive (inert) and manage focus
+  useEffect(() => {
+    const drawerHidden = isMobile && !mobileNavOpen;
+    const aside = sidebarRef.current as (HTMLElement & { inert?: boolean }) | null;
+    if (aside) {
+      aside.inert = drawerHidden;
+    }
+
+    const wasOpen = prevMobileNavOpenRef.current;
+    prevMobileNavOpenRef.current = mobileNavOpen;
+
+    if (!wasOpen && mobileNavOpen && isMobile) {
+      requestAnimationFrame(() => {
+        if (newRoomOpen && newRoomInputRef.current) {
+          newRoomInputRef.current.focus();
+        } else {
+          mobileCloseBtnRef.current?.focus();
+        }
+      });
+    } else if (wasOpen && !mobileNavOpen && isMobile && !settingsModalOpen && !authModalOpen) {
+      requestAnimationFrame(() => {
+        mobileMenuBtnRef.current?.focus();
+      });
+    }
+  }, [isMobile, mobileNavOpen, newRoomOpen, settingsModalOpen, authModalOpen]);
+
+  const openNewRoomForm = useCallback(() => {
+    setNewRoomOpen(true);
+    if (isMobile) {
+      setMobileNavOpen(true);
+    } else {
+      requestAnimationFrame(() => newRoomInputRef.current?.focus());
+    }
+  }, [isMobile]);
 
   const setPreparedChallenge = useCallback(
     (raw: { challenge_id: string; options: Record<string, unknown>; expires_in: number } | null) => {
@@ -257,45 +415,504 @@ export const App: React.FC = () => {
     }
   }, [preloadChallenge, setPreparedChallenge]);
 
-  const selectRoom = useCallback((slug: string) => {
-    activeSlugRef.current = slug;
-    setRenameRoomOpen(false);
-    setMentionQuery(null);
-    setRoomLoadError(null);
-    const cached = roomCacheRef.current[slug];
-    if (cached) {
-      setRoomDetail(cached.room);
-      setMembers(cached.members);
-      setBoard(cached.board);
-      setMessages(cached.messages);
-      setLoadingRoom(false);
-    } else {
-      const summary = roomsRef.current.find((r) => r.slug === slug) || null;
-      setRoomDetail(summary);
-      setMembers([]);
-      setBoard(null);
-      setMessages([]);
-      setLoadingRoom(true);
+  const clearAutoScrollTimer = useCallback(() => {
+    if (autoScrollTimerRef.current !== null) {
+      window.clearTimeout(autoScrollTimerRef.current);
+      autoScrollTimerRef.current = null;
     }
-    setActiveSlug(slug);
-    setRoomReloadTick((t) => t + 1);
   }, []);
 
-  const loadRooms = useCallback(async () => {
-    const res = await api.listRooms();
-    setRooms(res.rooms);
-    if (res.rooms.length > 0 && !res.rooms.some((r) => r.slug === activeSlugRef.current)) {
-      selectRoom(res.rooms[0].slug);
+  const cancelAutoScroll = useCallback(() => {
+    clearAutoScrollTimer();
+    autoScrollingToBottomRef.current = false;
+  }, [clearAutoScrollTimer]);
+
+  const syncIsAtBottom = useCallback(() => {
+    const pane = messagesPaneRef.current;
+    if (!pane) return;
+    lastScrollTopRef.current = pane.scrollTop;
+    lastScrollHeightRef.current = pane.scrollHeight;
+    const atBottom = isNearBottom(pane.scrollTop, pane.clientHeight, pane.scrollHeight);
+    isAtBottomRef.current = atBottom;
+    if (atBottom) {
+      setUnseenNewCount(0);
     }
-  }, [selectRoom]);
+  }, []);
+
+  const armAutoScrollIdleTimer = useCallback(() => {
+    clearAutoScrollTimer();
+    autoScrollTimerRef.current = window.setTimeout(() => {
+      autoScrollTimerRef.current = null;
+      autoScrollingToBottomRef.current = false;
+      syncIsAtBottom();
+    }, 450);
+  }, [clearAutoScrollTimer, syncIsAtBottom]);
+
+  const scrollToBottom = useCallback(
+    (behavior: ScrollBehavior = "smooth") => {
+      const pane = messagesPaneRef.current;
+      if (!pane) return;
+      clearAutoScrollTimer();
+      const reduceMotion =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const effectiveBehavior: ScrollBehavior = reduceMotion ? "auto" : behavior;
+      isAtBottomRef.current = true;
+      if (effectiveBehavior === "auto" || typeof pane.scrollTo !== "function") {
+        autoScrollingToBottomRef.current = false;
+        pane.scrollTop = pane.scrollHeight;
+        lastScrollTopRef.current = pane.scrollTop;
+        lastScrollHeightRef.current = pane.scrollHeight;
+        return;
+      }
+      autoScrollingToBottomRef.current = true;
+      autoScrollLastTopRef.current = pane.scrollTop;
+      lastScrollTopRef.current = pane.scrollTop;
+      lastScrollHeightRef.current = pane.scrollHeight;
+      armAutoScrollIdleTimer();
+      pane.scrollTo({ top: pane.scrollHeight, behavior: "smooth" });
+    },
+    [armAutoScrollIdleTimer, clearAutoScrollTimer]
+  );
+
+  const handleMessagesScroll = useCallback(() => {
+    const pane = messagesPaneRef.current;
+    if (!pane) return;
+    const prevScrollTop = lastScrollTopRef.current;
+    const prevScrollHeight = lastScrollHeightRef.current;
+    const curTop = pane.scrollTop;
+    const curHeight = pane.scrollHeight;
+    lastScrollTopRef.current = curTop;
+    lastScrollHeightRef.current = curHeight;
+
+    const distance = Math.max(0, curHeight - (curTop + pane.clientHeight));
+    const atBottom = isNearBottom(curTop, pane.clientHeight, curHeight);
+    if (atBottom) {
+      if (!isAtBottomRef.current) {
+        bottomIntentSeqRef.current += 1;
+      }
+      isAtBottomRef.current = true;
+      setUnseenNewCount(0);
+      if (autoScrollingToBottomRef.current) {
+        if (distance <= 1) {
+          cancelAutoScroll();
+        } else {
+          autoScrollLastTopRef.current = curTop;
+          armAutoScrollIdleTimer();
+        }
+      }
+      return;
+    }
+    if (autoScrollingToBottomRef.current) {
+      if (curTop < autoScrollLastTopRef.current - 2) {
+        // User scrolled upward manually during smooth auto-scroll: yield immediately
+        cancelAutoScroll();
+        isAtBottomRef.current = false;
+      } else {
+        autoScrollLastTopRef.current = curTop;
+        armAutoScrollIdleTimer();
+        isAtBottomRef.current = true;
+      }
+      return;
+    }
+    // If content grew on the same frame as a non-upward scroll tick (e.g. delayed image
+    // loading before ResizeObserver runs), preserve bottom-sticky intent for ResizeObserver.
+    if (isAtBottomRef.current && curHeight > prevScrollHeight && curTop >= prevScrollTop - 2) {
+      return;
+    }
+    isAtBottomRef.current = false;
+  }, [armAutoScrollIdleTimer, cancelAutoScroll]);
+
+  useEffect(() => () => clearAutoScrollTimer(), [clearAutoScrollTimer]);
+
+  // Keep bottom-sticky intent and unseen badge accurate across layout/content resizes
+  // that do not emit a scroll event (e.g. BoardBar toggle, window resize, delayed images).
+  useEffect(() => {
+    const pane = messagesPaneRef.current;
+    const content = messagesContentRef.current;
+    if (!pane || typeof ResizeObserver === "undefined") return;
+    const handleResize = () => {
+      const curPane = messagesPaneRef.current;
+      if (!curPane) return;
+      const hasActiveJump = Boolean(
+        pendingRoomJumpRef.current || jumpAbortRef.current || highlightSeqRef.current !== null
+      );
+      const reaction = decideResizeReaction({
+        wasAtBottom: isAtBottomRef.current,
+        hasActiveJump,
+        scrollTop: curPane.scrollTop,
+        clientHeight: curPane.clientHeight,
+        scrollHeight: curPane.scrollHeight,
+      });
+      if (reaction.kind === "stick_bottom") {
+        if (autoScrollingToBottomRef.current) {
+          scrollToBottom("smooth");
+        } else {
+          scrollToBottom("auto");
+        }
+        setUnseenNewCount(0);
+      } else if (reaction.kind === "reached_bottom") {
+        const dist = Math.max(0, curPane.scrollHeight - (curPane.scrollTop + curPane.clientHeight));
+        if (dist <= 1) {
+          cancelAutoScroll();
+        }
+        if (!isAtBottomRef.current) {
+          bottomIntentSeqRef.current += 1;
+        }
+        isAtBottomRef.current = true;
+        setUnseenNewCount(0);
+      }
+      lastScrollTopRef.current = curPane.scrollTop;
+      lastScrollHeightRef.current = curPane.scrollHeight;
+    };
+    const observer = new ResizeObserver(handleResize);
+    observer.observe(pane);
+    if (content) observer.observe(content);
+    return () => observer.disconnect();
+  }, [cancelAutoScroll, scrollToBottom]);
+
+  const clearJumpTimers = useCallback(() => {
+    if (jumpRafRef.current !== null) {
+      cancelAnimationFrame(jumpRafRef.current);
+      jumpRafRef.current = null;
+    }
+    for (const tid of jumpTimersRef.current) {
+      window.clearTimeout(tid);
+    }
+    jumpTimersRef.current = [];
+  }, []);
+
+  const cancelPendingJump = useCallback(() => {
+    jumpTokenRef.current += 1;
+    jumpAbortRef.current?.abort();
+    jumpAbortRef.current = null;
+    pendingRoomJumpRef.current = null;
+    clearJumpTimers();
+    setHighlightSeq(null);
+    setJumpBanner(null);
+  }, [clearJumpTimers]);
+
+  const jumpToLatest = useCallback(() => {
+    bottomIntentSeqRef.current += 1;
+    cancelPendingJump();
+    pendingLiveArrivalCountRef.current = 0;
+    setUnseenNewCount(0);
+    scrollToBottom("smooth");
+  }, [cancelPendingJump, scrollToBottom]);
+
+  const scheduleFocusMessage = useCallback(
+    (seq: number, slug: string, token: number) => {
+      cancelAutoScroll();
+      clearJumpTimers();
+      setHighlightSeq(seq);
+      const scrollIfCurrent = () => {
+        if (token !== jumpTokenRef.current || activeSlugRef.current !== slug) return;
+        document.getElementById(`msg-${seq}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+        syncIsAtBottom();
+      };
+      jumpRafRef.current = requestAnimationFrame(() => {
+        jumpRafRef.current = null;
+        scrollIfCurrent();
+      });
+      const tScroll = window.setTimeout(scrollIfCurrent, 150);
+      const tClear = window.setTimeout(() => {
+        if (token !== jumpTokenRef.current || activeSlugRef.current !== slug) return;
+        setHighlightSeq((cur) => (cur === seq ? null : cur));
+        syncIsAtBottom();
+      }, 3000);
+      jumpTimersRef.current = [tScroll, tClear];
+    },
+    [cancelAutoScroll, clearJumpTimers, syncIsAtBottom]
+  );
+
+  const jumpToMessage = useCallback(
+    async (targetSeq: number, targetRoom?: string, existingToken?: number) => {
+      const slug = targetRoom || activeSlugRef.current;
+      if (!slug || targetSeq <= 0) return;
+
+      let token: number;
+      if (existingToken !== undefined) {
+        if (existingToken !== jumpTokenRef.current || activeSlugRef.current !== slug) return;
+        jumpAbortRef.current?.abort();
+        jumpAbortRef.current = null;
+        clearJumpTimers();
+        token = existingToken;
+      } else {
+        // Cancel any in-flight historical jump or stale highlight timer even on cache hits
+        cancelPendingJump();
+        token = jumpTokenRef.current;
+      }
+
+      if (activeSlugRef.current !== slug) return;
+
+      if (messagesRef.current.some((m) => m.seq === targetSeq)) {
+        setJumpBanner(null);
+        scheduleFocusMessage(targetSeq, slug, token);
+        return;
+      }
+
+      const ac = new AbortController();
+      jumpAbortRef.current = ac;
+      setJumpBanner({ status: "loading", room: slug, seq: targetSeq, error: null });
+
+      try {
+        const { since, before, limit } = computeJumpWindow(targetSeq);
+        const res = await api.listMessages(slug, since, limit, ac.signal, before);
+        if (ac.signal.aborted || token !== jumpTokenRef.current || activeSlugRef.current !== slug) {
+          return;
+        }
+        if (!res.messages.some((m) => m.seq === targetSeq)) {
+          setJumpBanner({
+            status: "error",
+            room: slug,
+            seq: targetSeq,
+            error: `房间 #${slug} 中未找到消息 #${targetSeq}`,
+          });
+          return;
+        }
+        const mergedNext = mergeMessagesBySeq(messagesRef.current, res.messages);
+        messagesRef.current = mergedNext;
+        setMessages((prev) => {
+          const merged = mergeMessagesBySeq(prev, res.messages);
+          const cached = roomCacheRef.current.get(slug);
+          if (cached) cached.messages = merged;
+          return merged;
+        });
+        setJumpBanner(null);
+        scheduleFocusMessage(targetSeq, slug, token);
+      } catch (ex) {
+        if (ac.signal.aborted || token !== jumpTokenRef.current || activeSlugRef.current !== slug) {
+          return;
+        }
+        if (ex instanceof DOMException && ex.name === "AbortError") return;
+        setJumpBanner({
+          status: "error",
+          room: slug,
+          seq: targetSeq,
+          error: ex instanceof Error ? ex.message : String(ex),
+        });
+      } finally {
+        if (jumpAbortRef.current === ac) {
+          jumpAbortRef.current = null;
+        }
+      }
+    },
+    [cancelPendingJump, clearJumpTimers, scheduleFocusMessage]
+  );
+
+  const loadGapChunk = useCallback(async (afterSeq: number, beforeSeq: number) => {
+    const slug = activeSlugRef.current;
+    if (!slug || beforeSeq - afterSeq <= 1) return;
+    const key = `${slug}:${afterSeq}-${beforeSeq}`;
+    const startBottomIntent = bottomIntentSeqRef.current;
+    setGapLoadingKey(key);
+    try {
+      const res = await api.listMessages(slug, afterSeq, 100, undefined, beforeSeq);
+      if (activeSlugRef.current !== slug) return;
+      if (res.messages.length > 0) {
+        const prevMessages = messagesRef.current;
+        const mergedNext = mergeMessagesBySeq(prevMessages, res.messages);
+        const insertedCount = mergedNext.length - prevMessages.length;
+        const userReturnedToBottomSinceRequest =
+          bottomIntentSeqRef.current !== startBottomIntent;
+        if (
+          shouldReleaseBottomOnGapLoad({
+            insertedCount,
+            userReturnedToBottomSinceRequest,
+          })
+        ) {
+          // User expanded a historical gap and did not later return to bottom:
+          // release bottom-sticky intent so ResizeObserver preserves the reading position.
+          cancelAutoScroll();
+          isAtBottomRef.current = false;
+        } else if (insertedCount > 0 && isAtBottomRef.current) {
+          // User returned to bottom while this gap request was in flight: keep tail pinned
+          // synchronously before paint so prepending historical rows does not push them up.
+          pinBottomOnRenderRef.current = true;
+        }
+        messagesRef.current = mergedNext;
+        const cached = roomCacheRef.current.get(slug);
+        if (cached) {
+          cached.messages =
+            cached.messages === prevMessages
+              ? mergedNext
+              : mergeMessagesBySeq(cached.messages, res.messages);
+        }
+        setMessages((prev) =>
+          prev === prevMessages ? mergedNext : mergeMessagesBySeq(prev, res.messages)
+        );
+      }
+    } catch (ex) {
+      if (activeSlugRef.current !== slug) return;
+      setJumpBanner({
+        status: "error",
+        room: slug,
+        seq: afterSeq + 1,
+        error: ex instanceof Error ? ex.message : String(ex),
+      });
+    } finally {
+      setGapLoadingKey((cur) => (cur === key ? null : cur));
+    }
+  }, [cancelAutoScroll]);
+
+  const selectRoom = useCallback(
+    (slug: string) => {
+      const cached = roomCacheRef.current.get(slug);
+      const isSameLoadedRoom =
+        slug === activeSlugRef.current &&
+        Boolean(cached) &&
+        lastScrolledRoomRef.current === slug;
+      activeSlugRef.current = slug;
+      pendingRoomLoadSlugRef.current = slug;
+      inFlightRoomLoadRef.current = null;
+      setMobileNavOpen(false);
+      setReportsOpen(false);
+      setRenameRoomOpen(false);
+      setMentionQuery(null);
+      setRoomLoadError(null);
+      if (isSameLoadedRoom) {
+        // Refreshing the already-loaded active room keeps current scroll position & unread state.
+        setRoomReloadTick((t) => t + 1);
+        return;
+      }
+      cancelPendingJump();
+      cancelAutoScroll();
+      lastScrolledRoomRef.current = "";
+      isAtBottomRef.current = true;
+      pendingLiveArrivalCountRef.current = 0;
+      forceScrollToBottomRef.current = false;
+      pinBottomOnRenderRef.current = false;
+      setUnseenNewCount(0);
+      if (cached) {
+        setRoomDetail(cached.room);
+        setMembers(cached.members);
+        setBoard(cached.board);
+        messagesRef.current = cached.messages;
+        setMessages(cached.messages);
+        setLoadingRoom(false);
+      } else {
+        const summary = roomsRef.current.find((r) => r.slug === slug) || null;
+        setRoomDetail(summary);
+        setMembers([]);
+        setBoard(null);
+        messagesRef.current = [];
+        setMessages([]);
+        setLoadingRoom(true);
+      }
+      setActiveSlug(slug);
+      setRoomReloadTick((t) => t + 1);
+    },
+    [cancelAutoScroll, cancelPendingJump]
+  );
+
+  const requestRoomJump = useCallback(
+    (targetSeq: number, targetRoom?: string) => {
+      const slug = targetRoom || activeSlugRef.current;
+      if (!slug || targetSeq <= 0) return;
+
+      if (slug !== activeSlugRef.current) {
+        selectRoom(slug);
+        pendingRoomJumpRef.current = {
+          token: jumpTokenRef.current,
+          room: slug,
+          seq: targetSeq,
+        };
+        setJumpBanner({ status: "loading", room: slug, seq: targetSeq, error: null });
+        return;
+      }
+
+      if (pendingRoomLoadSlugRef.current === slug || roomAbortRef.current !== null) {
+        cancelPendingJump();
+        pendingRoomJumpRef.current = {
+          token: jumpTokenRef.current,
+          room: slug,
+          seq: targetSeq,
+        };
+        setJumpBanner({ status: "loading", room: slug, seq: targetSeq, error: null });
+        return;
+      }
+
+      void jumpToMessage(targetSeq, slug);
+    },
+    [cancelPendingJump, jumpToMessage, selectRoom]
+  );
+
+  const loadRooms = useCallback(
+    async (opts?: { showLoading?: boolean }) => {
+      if (opts?.showLoading) {
+        setRoomsStatus("loading");
+        setRoomsError(null);
+      }
+      try {
+        const res = await api.listRooms();
+        setRooms(res.rooms);
+        setRoomsError(null);
+        setRoomsStatus("ready");
+        const nextSlug = pickActiveRoomSlug(res.rooms, activeSlugRef.current);
+        if (!nextSlug) {
+          activeSlugRef.current = "";
+          pendingRoomLoadSlugRef.current = null;
+          inFlightRoomLoadRef.current = null;
+          cancelPendingJump();
+          cancelAutoScroll();
+          lastScrolledRoomRef.current = "";
+          isAtBottomRef.current = true;
+          pendingLiveArrivalCountRef.current = 0;
+          forceScrollToBottomRef.current = false;
+          setUnseenNewCount(0);
+          setActiveSlug("");
+          setRoomDetail(null);
+          setMembers([]);
+          setBoard(null);
+          setMessages([]);
+          setLoadingRoom(false);
+          setRoomLoadError(null);
+        } else if (nextSlug !== activeSlugRef.current) {
+          selectRoom(nextSlug);
+        }
+      } catch (ex) {
+        const msg = ex instanceof Error ? ex.message : String(ex);
+        setRoomsError(msg);
+        if (!activeSlugRef.current || roomsRef.current.length === 0) {
+          setRoomsStatus("error");
+        }
+      }
+    },
+    [cancelAutoScroll, cancelPendingJump, selectRoom]
+  );
+
+  const getMemberVersion = useCallback((slug: string) => {
+    return memberVersionByRoomRef.current.get(slug) || 0;
+  }, []);
+
+  const bumpMemberVersion = useCallback((slug: string) => {
+    const next = (memberVersionByRoomRef.current.get(slug) || 0) + 1;
+    memberVersionByRoomRef.current.set(slug, next);
+    return next;
+  }, []);
 
   const loadActiveRoom = useCallback(async (slug: string) => {
     roomAbortRef.current?.abort();
     const ac = new AbortController();
     roomAbortRef.current = ac;
+    pendingRoomLoadSlugRef.current = slug;
     const seq = ++roomLoadSeqRef.current;
 
-    if (!roomCacheRef.current[slug]) {
+    const existingCached = roomCacheRef.current.get(slug);
+    const wasCached = Boolean(existingCached);
+    const cachedTailSeqBeforeLoad =
+      existingCached && existingCached.messages.length > 0
+        ? existingCached.messages[existingCached.messages.length - 1].seq
+        : 0;
+    const loadState = {
+      slug,
+      liveMessages: [] as ChatMessage[],
+      acks: [] as PendingRoomAck[],
+    };
+    inFlightRoomLoadRef.current = loadState;
+
+    if (!wasCached) {
       setLoadingRoom(true);
     }
     setRoomLoadError(null);
@@ -305,26 +922,91 @@ export const App: React.FC = () => {
         api.getRoom(slug, ac.signal),
         api.listMessages(slug, 0, 200, ac.signal),
       ]);
-      if (seq !== roomLoadSeqRef.current || ac.signal.aborted) return;
+      if (seq !== roomLoadSeqRef.current || ac.signal.aborted || activeSlugRef.current !== slug) {
+        return;
+      }
+      if (pendingRoomLoadSlugRef.current === slug) {
+        pendingRoomLoadSlugRef.current = null;
+      }
+      const fetchedMaxSeq =
+        msgs.messages.length > 0 ? msgs.messages[msgs.messages.length - 1].seq : 0;
+      const fetchedSeqs = new Set(msgs.messages.map((m) => m.seq));
+      const cachedPreserve =
+        wasCached && existingCached
+          ? existingCached.messages.filter(
+              (m) =>
+                m.seq > fetchedMaxSeq ||
+                (fetchedSeqs.has(m.seq) && m.acks.some((a) => a.status === "acked"))
+            )
+          : [];
+      const mergedMessages = mergeRoomLoadSnapshot(
+        msgs.messages,
+        [...cachedPreserve, ...loadState.liveMessages],
+        loadState.acks
+      );
+      if (wasCached && lastScrolledRoomRef.current === slug) {
+        const addedFromRefresh = countRefreshNewMessages(
+          messagesRef.current,
+          msgs.messages,
+          cachedTailSeqBeforeLoad
+        );
+        if (addedFromRefresh > 0) {
+          pendingLiveArrivalCountRef.current += addedFromRefresh;
+        }
+      }
       const snapshot: RoomSnapshot = {
         room: detail.room,
         members: detail.members,
         board: detail.board,
-        messages: msgs.messages,
+        messages: mergedMessages,
       };
-      roomCacheRef.current[slug] = snapshot;
+      roomCacheRef.current.set(slug, snapshot);
+      bumpMemberVersion(slug);
       setRoomDetail(snapshot.room);
       setMembers(snapshot.members);
       setBoard(snapshot.board);
+      messagesRef.current = snapshot.messages;
       setMessages(snapshot.messages);
       setLoadingRoom(false);
+
+      const pending = pendingRoomJumpRef.current;
+      if (
+        pending &&
+        pending.room === slug &&
+        pending.token === jumpTokenRef.current &&
+        activeSlugRef.current === slug
+      ) {
+        pendingRoomJumpRef.current = null;
+        void jumpToMessage(pending.seq, slug, pending.token);
+      }
     } catch (ex) {
       if (seq !== roomLoadSeqRef.current || ac.signal.aborted) return;
       if (ex instanceof DOMException && ex.name === "AbortError") return;
+      if (pendingRoomLoadSlugRef.current === slug) {
+        pendingRoomLoadSlugRef.current = null;
+      }
+      if (pendingRoomJumpRef.current?.room === slug) {
+        pendingRoomJumpRef.current = null;
+        setJumpBanner(null);
+      }
       setLoadingRoom(false);
       setRoomLoadError(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      if (roomAbortRef.current === ac) {
+        roomAbortRef.current = null;
+      }
+      if (inFlightRoomLoadRef.current === loadState) {
+        inFlightRoomLoadRef.current = null;
+      }
+      if (
+        seq === roomLoadSeqRef.current &&
+        !ac.signal.aborted &&
+        pendingRoomLoadSlugRef.current === slug
+      ) {
+        pendingRoomLoadSlugRef.current = null;
+      }
     }
-  }, []);
+  }, [bumpMemberVersion, jumpToMessage]);
 
   const loadAlerts = useCallback(async () => {
     const res = await api.listAlerts();
@@ -336,13 +1018,99 @@ export const App: React.FC = () => {
     setSettings(res);
   }, []);
 
+  const loadQuota = useCallback(
+    async (opts?: { refresh?: boolean; syncMembers?: boolean }) => {
+      const refresh = Boolean(opts?.refresh);
+      const syncMembers = Boolean(opts?.syncMembers);
+      quotaAbortRef.current?.abort();
+      const ac = new AbortController();
+      quotaAbortRef.current = ac;
+      const seq = ++quotaReqSeqRef.current;
+
+      quotaRefreshingRef.current = true;
+      setQuotaRefreshing(true);
+      if (!quotaSnapshotRef.current) {
+        setQuotaStatus("loading");
+      }
+      setQuotaError(null);
+
+      // Sync active room members (for live local Codex context remaining) concurrently
+      // without touching messages/board, and guard against overwriting fresher SSE updates.
+      const slugToRefresh = syncMembers ? activeSlugRef.current : "";
+      const memberRefreshPromise =
+        slugToRefresh && pendingRoomLoadSlugRef.current !== slugToRefresh
+          ? (async () => {
+              const versionBefore = getMemberVersion(slugToRefresh);
+              try {
+                const detail = await api.getRoom(slugToRefresh, ac.signal);
+                if (
+                  seq !== quotaReqSeqRef.current ||
+                  ac.signal.aborted ||
+                  getMemberVersion(slugToRefresh) !== versionBefore
+                ) {
+                  return;
+                }
+                const cached = roomCacheRef.current.get(slugToRefresh);
+                if (cached) cached.members = detail.members;
+                if (activeSlugRef.current === slugToRefresh) {
+                  setMembers(detail.members);
+                }
+              } catch {
+                // Keep quota result even if secondary member refresh fails
+              }
+            })()
+          : Promise.resolve();
+
+      const quotaPromise = (async () => {
+        try {
+          const snap = await api.getQuota(refresh, ac.signal);
+          if (seq !== quotaReqSeqRef.current || ac.signal.aborted) return;
+          setQuotaSnapshot(snap);
+          setQuotaStatus("ready");
+          setQuotaError(null);
+        } catch (ex) {
+          if (seq !== quotaReqSeqRef.current || ac.signal.aborted) return;
+          if (ex instanceof DOMException && ex.name === "AbortError") return;
+          const msg = ex instanceof Error ? ex.message : String(ex);
+          setQuotaError(msg);
+          if (!quotaSnapshotRef.current) {
+            setQuotaStatus("error");
+          }
+        }
+      })();
+
+      try {
+        await Promise.all([quotaPromise, memberRefreshPromise]);
+      } finally {
+        if (seq === quotaReqSeqRef.current) {
+          quotaRefreshingRef.current = false;
+          setQuotaRefreshing(false);
+          if (quotaAbortRef.current === ac) {
+            quotaAbortRef.current = null;
+          }
+        }
+      }
+    },
+    [getMemberVersion]
+  );
+
   // Initial load
   useEffect(() => {
-    void loadAuth();
-    void loadSettings();
+    void loadAuth().catch(() => {});
+    void loadSettings().catch(() => {});
     void loadRooms();
-    void loadAlerts();
-  }, [loadAuth, loadSettings, loadRooms, loadAlerts]);
+    void loadAlerts().catch(() => {});
+    void loadQuota({ refresh: false, syncMembers: false });
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible" && !quotaRefreshingRef.current) {
+        void loadQuota({ refresh: false, syncMembers: true });
+      }
+    }, 90_000);
+    return () => {
+      window.clearInterval(timer);
+      quotaAbortRef.current?.abort();
+    };
+  }, [loadAuth, loadSettings, loadRooms, loadAlerts, loadQuota]);
 
   useEffect(() => {
     if (activeSlug) {
@@ -377,37 +1145,123 @@ export const App: React.FC = () => {
     };
   }, [authStatus, preloadChallenge, refreshBiometry]);
 
-  // Scroll message pane: jump instantly on room switch, smooth-scroll on new live messages
-  useEffect(() => {
+  // Scroll message pane synchronously before paint: jump to bottom on room switch
+  // (unless a cross-room jump is pending); when newer tail messages arrive, auto-scroll
+  // only if anchored at bottom, otherwise show the bottom-right jump pill so reading
+  // historical messages is never interrupted.
+  useLayoutEffect(() => {
     const pane = messagesPaneRef.current;
     if (!pane) return;
     const switched = lastScrolledRoomRef.current !== activeSlug;
+    const hasActiveJump = Boolean(
+      pendingRoomJumpRef.current || jumpAbortRef.current || highlightSeq !== null
+    );
     if (switched) {
-      pane.scrollTop = pane.scrollHeight;
+      pendingLiveArrivalCountRef.current = 0;
+      forceScrollToBottomRef.current = false;
+      pinBottomOnRenderRef.current = false;
+      if (!hasActiveJump) {
+        scrollToBottom("auto");
+        setUnseenNewCount(0);
+      } else {
+        cancelAutoScroll();
+        syncIsAtBottom();
+      }
       if (!loadingRoom) {
         lastScrolledRoomRef.current = activeSlug;
       }
-    } else if (messages.length > 0) {
-      pane.scrollTo({ top: pane.scrollHeight, behavior: "smooth" });
+      return;
     }
-  }, [messages.length, activeSlug, loadingRoom]);
+    if (pinBottomOnRenderRef.current) {
+      pinBottomOnRenderRef.current = false;
+      if (!hasActiveJump && isAtBottomRef.current) {
+        pendingLiveArrivalCountRef.current = 0;
+        setUnseenNewCount(0);
+        scrollToBottom(autoScrollingToBottomRef.current ? "smooth" : "auto");
+        return;
+      }
+    }
+    if (forceScrollToBottomRef.current) {
+      forceScrollToBottomRef.current = false;
+      pendingLiveArrivalCountRef.current = 0;
+      setUnseenNewCount(0);
+      scrollToBottom("smooth");
+      return;
+    }
+    const addedCount = pendingLiveArrivalCountRef.current;
+    if (addedCount > 0) {
+      pendingLiveArrivalCountRef.current = 0;
+      const action = decideTailArrivalAction({
+        addedCount,
+        wasAtBottom: isAtBottomRef.current,
+        hasActiveJump,
+        scrollTop: pane.scrollTop,
+        clientHeight: pane.clientHeight,
+        scrollHeight: pane.scrollHeight,
+      });
+      if (action.kind === "scroll") {
+        setUnseenNewCount(0);
+        scrollToBottom("smooth");
+      } else if (action.kind === "notify") {
+        setUnseenNewCount((prev) => prev + action.added);
+      }
+    }
+  }, [
+    messages,
+    activeSlug,
+    loadingRoom,
+    highlightSeq,
+    cancelAutoScroll,
+    scrollToBottom,
+    syncIsAtBottom,
+  ]);
 
   // Live SSE subscription
   useEffect(() => {
     const es = new EventSource("/api/events");
-    es.onopen = () => setSseConnected(true);
+    es.onopen = () => {
+      setSseConnected(true);
+      if (shouldSyncRoomsOnSseOpen(roomsStatusRef.current, activeSlugRef.current)) {
+        void loadRooms();
+      }
+    };
     es.onerror = () => setSseConnected(false);
 
     es.addEventListener("message", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { room: string; message: ChatMessage };
-      const cached = roomCacheRef.current[data.room];
-      if (cached && !cached.messages.some((m) => m.seq === data.message.seq)) {
-        cached.messages = [...cached.messages, data.message];
+      if (inFlightRoomLoadRef.current?.slug === data.room) {
+        inFlightRoomLoadRef.current.liveMessages.push(data.message);
       }
+      const cached = roomCacheRef.current.get(data.room);
       if (data.room === activeSlugRef.current) {
-        setMessages((prev) =>
-          prev.some((m) => m.seq === data.message.seq) ? prev : [...prev, data.message]
-        );
+        const prevActive = messagesRef.current;
+        const res = insertLiveMessage(prevActive, data.message);
+        if (res.inserted) {
+          messagesRef.current = res.messages;
+          if (cached) {
+            if (cached.messages === prevActive) {
+              cached.messages = res.messages;
+            } else {
+              const cacheRes = insertLiveMessage(cached.messages, data.message);
+              if (cacheRes.inserted) cached.messages = cacheRes.messages;
+            }
+          }
+          if (lastScrolledRoomRef.current === data.room) {
+            pendingLiveArrivalCountRef.current += 1;
+          }
+          setMessages((prev) =>
+            prev === prevActive ? res.messages : insertLiveMessage(prev, data.message).messages
+          );
+        } else if (cached) {
+          const cacheRes = insertLiveMessage(cached.messages, data.message);
+          if (cacheRes.inserted) cached.messages = cacheRes.messages;
+        }
+        if (reportsOpenRef.current && data.message.kind === "text") {
+          setReportsRefreshTick((t) => t + 1);
+        }
+      } else if (cached) {
+        const cacheRes = insertLiveMessage(cached.messages, data.message);
+        if (cacheRes.inserted) cached.messages = cacheRes.messages;
       }
       void loadRooms();
     });
@@ -417,13 +1271,32 @@ export const App: React.FC = () => {
         room: string;
         conv_id: string;
         acked_seqs: number[];
-        members: RoomMember[];
+        members?: RoomMember[] | null;
       };
-      const ackedSet = new Set(data.acked_seqs);
-      const cached = roomCacheRef.current[data.room];
-      if (cached) {
+      if (inFlightRoomLoadRef.current?.slug === data.room && data.acked_seqs.length > 0) {
+        inFlightRoomLoadRef.current.acks.push({
+          conv_id: data.conv_id,
+          acked_seqs: data.acked_seqs,
+        });
+      }
+      const hasMembers = Array.isArray(data.members);
+      if (hasMembers) {
+        bumpMemberVersion(data.room);
+      }
+      const cached = roomCacheRef.current.get(data.room);
+      if (cached && hasMembers && data.members) {
         cached.members = data.members;
-        cached.messages = cached.messages.map((m) =>
+      }
+      const isActive = data.room === activeSlugRef.current;
+      if (isActive && hasMembers && data.members) {
+        setMembers(data.members);
+      }
+      if (data.acked_seqs.length === 0) {
+        return;
+      }
+      const ackedSet = new Set(data.acked_seqs);
+      const applyAcks = (list: ChatMessage[]): ChatMessage[] =>
+        list.map((m) =>
           ackedSet.has(m.seq)
             ? {
                 ...m,
@@ -433,27 +1306,24 @@ export const App: React.FC = () => {
               }
             : m
         );
-      }
-      if (data.room === activeSlugRef.current) {
-        setMembers(data.members);
-        setMessages((prev) =>
-          prev.map((m) =>
-            ackedSet.has(m.seq)
-              ? {
-                  ...m,
-                  acks: m.acks.map((a) =>
-                    a.target_conv_id === data.conv_id ? { ...a, status: "acked" } : a
-                  ),
-                }
-              : m
-          )
-        );
+      if (isActive) {
+        const prevActive = messagesRef.current;
+        const nextActive = applyAcks(prevActive);
+        messagesRef.current = nextActive;
+        if (cached) {
+          cached.messages =
+            cached.messages === prevActive ? nextActive : applyAcks(cached.messages);
+        }
+        setMessages((prev) => (prev === prevActive ? nextActive : applyAcks(prev)));
+      } else if (cached) {
+        cached.messages = applyAcks(cached.messages);
       }
     });
 
     es.addEventListener("members_updated", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { room: string; members: RoomMember[] };
-      const cached = roomCacheRef.current[data.room];
+      bumpMemberVersion(data.room);
+      const cached = roomCacheRef.current.get(data.room);
       if (cached) cached.members = data.members;
       if (data.room === activeSlugRef.current) {
         setMembers(data.members);
@@ -466,16 +1336,36 @@ export const App: React.FC = () => {
         conv_id: string;
         watch_online: boolean;
       };
+      const bumped = new Set<string>();
+      for (const [roomSlug, cached] of roomCacheRef.current.entries()) {
+        if (cached.members.some((m) => m.conv_id === data.conv_id)) {
+          cached.members = cached.members.map((m) =>
+            m.conv_id === data.conv_id ? { ...m, watch_online: data.watch_online } : m
+          );
+          bumpMemberVersion(roomSlug);
+          bumped.add(roomSlug);
+        }
+      }
+      const curSlug = activeSlugRef.current;
+      if (
+        curSlug &&
+        !bumped.has(curSlug) &&
+        membersRef.current.some((m) => m.conv_id === data.conv_id)
+      ) {
+        bumpMemberVersion(curSlug);
+      }
       setMembers((prev) =>
-        prev.map((m) =>
-          m.conv_id === data.conv_id ? { ...m, watch_online: data.watch_online } : m
-        )
+        prev.some((m) => m.conv_id === data.conv_id)
+          ? prev.map((m) =>
+              m.conv_id === data.conv_id ? { ...m, watch_online: data.watch_online } : m
+            )
+          : prev
       );
     });
 
     es.addEventListener("board_updated", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { room: string; board: BoardState };
-      const cached = roomCacheRef.current[data.room];
+      const cached = roomCacheRef.current.get(data.room);
       if (cached) cached.board = data.board;
       if (data.room === activeSlugRef.current) {
         setBoard(data.board);
@@ -491,7 +1381,9 @@ export const App: React.FC = () => {
         old_slug: string;
         room: RoomSummary;
       };
-      delete roomCacheRef.current[data.old_slug];
+      roomCacheRef.current.delete(data.old_slug);
+      bumpMemberVersion(data.old_slug);
+      bumpMemberVersion(data.room.slug);
       void loadRooms();
       if (data.old_slug.toLowerCase() === activeSlugRef.current.toLowerCase()) {
         selectRoom(data.room.slug);
@@ -531,7 +1423,7 @@ export const App: React.FC = () => {
     });
 
     return () => es.close();
-  }, [loadAuth, loadRooms, loadAlerts, selectRoom]);
+  }, [bumpMemberVersion, loadAuth, loadRooms, loadAlerts, selectRoom]);
 
   // Mention autocomplete candidates
   const mentionCandidates = useMemo(() => {
@@ -574,7 +1466,7 @@ export const App: React.FC = () => {
   // Drag-and-drop & paste upload handler
   const handleFilesAdded = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
-    if (files.length === 0) return;
+    if (!activeSlug || files.length === 0) return;
     setUploading(true);
     setSendError(null);
     try {
@@ -608,10 +1500,12 @@ export const App: React.FC = () => {
   const overHardLimit = text.length > HARD_LIMIT;
 
   const commitSend = async (authPayload: Record<string, unknown>) => {
+    if (!activeSlug) return;
+    const targetRoom = activeSlug;
     setSending(true);
     setSendError(null);
     try {
-      const resp = await api.humanSend(activeSlug, {
+      const resp = await api.humanSend(targetRoom, {
         auth: authPayload,
         media_paths: stagedMedia.map((m) => m.path),
         text_body: text.trim() || null,
@@ -622,6 +1516,33 @@ export const App: React.FC = () => {
       setStagedFiles([]);
       setSendPassword("");
       setPwPromptOpen(false);
+      let scheduledScrollOnRender = false;
+      if (Array.isArray(resp.messages) && resp.messages.length > 0) {
+        if (inFlightRoomLoadRef.current?.slug === targetRoom) {
+          inFlightRoomLoadRef.current.liveMessages.push(...resp.messages);
+        }
+        const cached = roomCacheRef.current.get(targetRoom);
+        if (cached) {
+          cached.messages = mergeMessagesBySeq(cached.messages, resp.messages);
+        }
+        if (activeSlugRef.current === targetRoom) {
+          const prevLen = messagesRef.current.length;
+          const merged = mergeMessagesBySeq(messagesRef.current, resp.messages);
+          messagesRef.current = merged;
+          if (merged.length !== prevLen) {
+            bottomIntentSeqRef.current += 1;
+            cancelPendingJump();
+            pendingLiveArrivalCountRef.current = 0;
+            setUnseenNewCount(0);
+            forceScrollToBottomRef.current = true;
+            scheduledScrollOnRender = true;
+            setMessages((prev) => mergeMessagesBySeq(prev, resp.messages));
+          }
+        }
+      }
+      if (activeSlugRef.current === targetRoom && !scheduledScrollOnRender) {
+        jumpToLatest();
+      }
       if (resp.touch_id_available !== undefined) {
         setTouchIdHwAvailable(resp.touch_id_available);
       }
@@ -721,7 +1642,7 @@ export const App: React.FC = () => {
   };
 
   const handlePrimarySend = () => {
-    if (!hasContent || overHardLimit || sending || authInFlightRef.current) return;
+    if (!activeSlug || !hasContent || overHardLimit || sending || authInFlightRef.current) return;
     if (!authStatus?.password_configured) {
       setAuthModalOpen(true);
       return;
@@ -823,7 +1744,7 @@ export const App: React.FC = () => {
 
   const handleRenameRoomSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!renameSlug.trim()) return;
+    if (!activeSlug || !renameSlug.trim()) return;
     try {
       const res = await api.renameRoom(
         activeSlug,
@@ -831,7 +1752,7 @@ export const App: React.FC = () => {
         renameSlug.trim(),
         renameDesc.trim()
       );
-      delete roomCacheRef.current[activeSlug];
+      roomCacheRef.current.delete(activeSlug);
       setRenameRoomOpen(false);
       await loadRooms();
       selectRoom(res.room.slug);
@@ -855,15 +1776,10 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleCloseReports = useCallback(() => setReportsOpen(false), []);
+
   const jumpToAlert = (a: HumanAlert) => {
-    if (a.room !== activeSlug) {
-      selectRoom(a.room);
-    }
-    setHighlightSeq(a.message_seq);
-    setTimeout(() => {
-      document.getElementById(`msg-${a.message_seq}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 150);
-    setTimeout(() => setHighlightSeq(null), 3000);
+    requestRoomJump(a.message_seq, a.room);
   };
 
   const copyCollabDir = async () => {
@@ -879,6 +1795,10 @@ export const App: React.FC = () => {
 
   const hasPasskeyReady = Boolean(authStatus && authStatus.credentials.length > 0 && touchIdReady);
   const canUseTouchId = Boolean(hasPasskeyReady && touchIdHwAvailable !== false);
+  const noRoomView = deriveNoRoomView(roomsStatus, roomsError);
+  const totalOpenAlerts = settings.human_mention_alerts_enabled
+    ? rooms.reduce((sum, r) => sum + (r.open_alerts || 0), 0)
+    : 0;
 
   return (
     <div
@@ -892,7 +1812,7 @@ export const App: React.FC = () => {
         }
       }}
     >
-      {dragOver && (
+      {dragOver && activeSlug && (
         <div className="drop-overlay">
           <div className="drop-card">
             释放文件以存入 <code>rooms/{activeSlug}/</code>
@@ -901,17 +1821,42 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {mobileNavOpen && (
+        <div
+          className="sidebar-backdrop"
+          aria-hidden="true"
+          onClick={() => setMobileNavOpen(false)}
+        />
+      )}
+
       {/* Left Sidebar */}
-      <aside className="sidebar">
+      <aside
+        ref={sidebarRef}
+        className={`sidebar ${mobileNavOpen ? "open" : ""}`}
+        aria-label="房间与成员导航"
+        aria-hidden={isMobile && !mobileNavOpen ? true : undefined}
+        inert={isMobile && !mobileNavOpen ? true : undefined}
+      >
         <div className="sidebar-brand">
           <div className="brand-title">
             <img src="/crosstalk.svg" width="30" height="30" alt="" />
             Crosstalk
           </div>
-          <span className={`sse-dot ${sseConnected ? "on" : "off"}`} title={sseConnected ? "实时连接正常" : "重连中"} />
+          <div className="sidebar-brand-right">
+            <span className={`sse-dot ${sseConnected ? "on" : "off"}`} title={sseConnected ? "实时连接正常" : "重连中"} />
+            <button
+              ref={mobileCloseBtnRef}
+              type="button"
+              className="btn-ghost-xs mobile-nav-close"
+              aria-label="关闭侧边栏"
+              onClick={() => setMobileNavOpen(false)}
+            >
+              ×
+            </button>
+          </div>
         </div>
 
-        <div className="sidebar-section">
+        <div className="sidebar-section sidebar-rooms">
           <div className="section-head">
             <span>聊天室</span>
             <button type="button" className="btn-ghost-xs" onClick={() => setNewRoomOpen((v) => !v)}>
@@ -921,6 +1866,7 @@ export const App: React.FC = () => {
           {newRoomOpen && (
             <form className="new-room-form" onSubmit={handleCreateRoom}>
               <input
+                ref={newRoomInputRef}
                 type="text"
                 placeholder="房间名 (如 VisionExp)"
                 value={newRoomSlug}
@@ -946,18 +1892,33 @@ export const App: React.FC = () => {
             </form>
           )}
           <nav className="room-list">
-            {rooms.map((r) => (
-              <button
-                key={r.slug}
-                type="button"
-                className={`room-item ${r.slug === activeSlug ? "active" : ""}`}
-                onClick={() => selectRoom(r.slug)}
-              >
-                <span className="room-hash">#</span>
-                <span className="room-name">{r.slug}</span>
-                {!!r.open_alerts && <span className="room-alert-badge">{r.open_alerts}</span>}
-              </button>
-            ))}
+            {rooms.length === 0 && roomsStatus === "error" ? (
+              <div className="muted-xs">
+                加载失败{" "}
+                <button
+                  type="button"
+                  className="btn-ghost-xs"
+                  onClick={() => void loadRooms({ showLoading: true })}
+                >
+                  重试
+                </button>
+              </div>
+            ) : rooms.length === 0 && roomsStatus === "ready" ? (
+              <div className="muted-xs">暂无聊天室</div>
+            ) : (
+              rooms.map((r) => (
+                <button
+                  key={r.slug}
+                  type="button"
+                  className={`room-item ${r.slug === activeSlug ? "active" : ""}`}
+                  onClick={() => selectRoom(r.slug)}
+                >
+                  <span className="room-hash">#</span>
+                  <span className="room-name">{r.slug}</span>
+                  {!!r.open_alerts && <span className="room-alert-badge">{r.open_alerts}</span>}
+                </button>
+              ))
+            )}
           </nav>
         </div>
 
@@ -969,40 +1930,82 @@ export const App: React.FC = () => {
             <div className="muted-xs">暂无 Agent 入群</div>
           ) : (
             <div className="member-list">
-              {members.map((m) => (
-                <div key={m.conv_id} className="member-row" title={`conv_id: ${m.conv_id}\nhost: ${m.host_id}`}>
-                  <div className="member-top">
-                    <span className={`status-dot st-${m.status}`} />
-                    <span
-                      className="member-handle"
-                      style={{ color: handleColor(m.handle) }}
-                    >
-                      @{m.handle}
-                    </span>
-                    <span className="platform-tag">{m.platform === "antigravity" ? "agy" : m.platform}</span>
-                    {m.host_id && m.host_id !== "local" && (
-                      <span className="host-tag">{m.host_id}</span>
+              {members.map((m) => {
+                const usage = deriveMemberQuotaSummary(
+                  m.platform,
+                  m.host_id,
+                  m.token_usage,
+                  quotaSnapshot
+                );
+                return (
+                  <div
+                    key={m.conv_id}
+                    className="member-row"
+                    title={`conv_id: ${m.conv_id}\nhost: ${m.host_id}${usage ? `\n${usage.title}` : ""}`}
+                  >
+                    <div className="member-top">
+                      <span className={`status-dot st-${m.status}`} />
+                      <span
+                        className="member-handle"
+                        style={{ color: handleColor(m.handle) }}
+                      >
+                        @{m.handle}
+                      </span>
+                      <span className="platform-tag">{m.platform === "antigravity" ? "agy" : m.platform}</span>
+                      {m.host_id && m.host_id !== "local" && (
+                        <span className="host-tag">{m.host_id}</span>
+                      )}
+                    </div>
+                    <div className="member-sub">
+                      <span>
+                        {m.status}
+                        {m.status_stale ? " (超时)" : ""}
+                      </span>
+                      <span>已读 #{m.last_read_seq}</span>
+                      {m.watch_online && <span className="watch-on">⚡在线</span>}
+                    </div>
+                    {usage && (
+                      <div className="member-usage" title={usage.title}>
+                        <div className="member-usage-top">
+                          <span className="member-usage-label">{usage.label}</span>
+                          {usage.detail && (
+                            <span className={`member-usage-detail lvl-${usage.level}`}>
+                              {usage.detail}
+                            </span>
+                          )}
+                        </div>
+                        <div className="usage-bar-track" aria-hidden="true">
+                          <div
+                            className={`usage-bar-fill lvl-${usage.level}`}
+                            style={{ width: `${usage.pct}%` }}
+                          />
+                        </div>
+                      </div>
                     )}
                   </div>
-                  <div className="member-sub">
-                    <span>
-                      {m.status}
-                      {m.status_stale ? " (超时)" : ""}
-                    </span>
-                    <span>已读 #{m.last_read_seq}</span>
-                    {m.watch_online && <span className="watch-on">⚡在线</span>}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
+
+        <QuotaPanel
+          snapshot={quotaSnapshot}
+          status={quotaStatus}
+          error={quotaError}
+          refreshing={quotaRefreshing}
+          isCompact={isMobile || isShortViewport}
+          onRefresh={() => void loadQuota({ refresh: true, syncMembers: true })}
+        />
 
         <div className="sidebar-footer">
           <button
             type="button"
             className="security-btn"
-            onClick={() => setSettingsModalOpen(true)}
+            onClick={() => {
+              setMobileNavOpen(false);
+              setSettingsModalOpen(true);
+            }}
           >
             <span>⚙ 设置</span>
             <span className="settings-pill">
@@ -1012,7 +2015,10 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="security-btn"
-            onClick={() => setAuthModalOpen(true)}
+            onClick={() => {
+              setMobileNavOpen(false);
+              setAuthModalOpen(true);
+            }}
           >
             <span>
               {authStatus?.credentials.length
@@ -1063,94 +2069,187 @@ export const App: React.FC = () => {
 
         {/* Room Header */}
         <header className="room-header">
-          {renameRoomOpen ? (
-            <form className="rename-room-form" onSubmit={handleRenameRoomSubmit}>
-              <input
-                type="text"
-                value={renameSlug}
-                onChange={(e) => setRenameSlug(e.target.value)}
-                placeholder="新房间名"
-                className="input-sm"
-                required
-              />
-              <input
-                type="text"
-                value={renameDesc}
-                onChange={(e) => setRenameDesc(e.target.value)}
-                placeholder="房间简介"
-                className="input-sm rename-desc-in"
-              />
-              <button type="submit" className="btn-primary-xs">
-                保存
-              </button>
-              <button
-                type="button"
-                className="btn-ghost-xs"
-                onClick={() => setRenameRoomOpen(false)}
-              >
-                取消
-              </button>
-            </form>
-          ) : (
-            <div>
-              <h1>#{roomDetail?.slug || activeSlug}</h1>
-              {roomDetail?.description && <span className="room-desc">{roomDetail.description}</span>}
-            </div>
-          )}
-          <div className="room-header-actions">
-            {!renameRoomOpen && roomDetail && (
-              <button
-                type="button"
-                className="btn-ghost-xs"
-                onClick={() => {
-                  setRenameSlug(roomDetail.slug);
-                  setRenameDesc(roomDetail.description || "");
-                  setRenameRoomOpen(true);
-                }}
-              >
-                重命名
-              </button>
-            )}
-            {roomDetail && (
-              <button
-                type="button"
-                className="btn-ghost-xs"
-                onClick={copyCollabDir}
-                title={roomDetail.collab_dir}
-              >
-                {copiedDir ? "✓ 已复制协作目录" : "复制协作目录"}
-              </button>
-            )}
-            {settings.human_mention_alerts_enabled &&
-              "Notification" in window &&
-              Notification.permission === "default" && (
+          <div className="room-header-left">
+            <button
+              ref={mobileMenuBtnRef}
+              type="button"
+              className="mobile-nav-btn"
+              aria-label="打开房间与成员菜单"
+              aria-expanded={mobileNavOpen}
+              onClick={() => setMobileNavOpen((v) => !v)}
+            >
+              <svg viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                <path d="M2.5 4.5h13M2.5 9h13M2.5 13.5h13" />
+              </svg>
+              <span className={`mobile-sse-dot ${sseConnected ? "on" : "off"}`} />
+              {totalOpenAlerts > 0 && (
+                <span className="mobile-alert-badge">{totalOpenAlerts}</span>
+              )}
+            </button>
+            {renameRoomOpen ? (
+              <form className="rename-room-form" onSubmit={handleRenameRoomSubmit}>
+                <input
+                  type="text"
+                  value={renameSlug}
+                  onChange={(e) => setRenameSlug(e.target.value)}
+                  placeholder="新房间名"
+                  className="input-sm"
+                  required
+                />
+                <input
+                  type="text"
+                  value={renameDesc}
+                  onChange={(e) => setRenameDesc(e.target.value)}
+                  placeholder="房间简介"
+                  className="input-sm rename-desc-in"
+                />
+                <button type="submit" className="btn-primary-xs">
+                  保存
+                </button>
                 <button
                   type="button"
                   className="btn-ghost-xs"
-                  onClick={() => void Notification.requestPermission()}
+                  onClick={() => setRenameRoomOpen(false)}
                 >
-                  开启浏览器通知
+                  取消
+                </button>
+              </form>
+            ) : (
+              <div className="room-title-block">
+                <h1>
+                  {roomDetail?.slug || activeSlug
+                    ? `#${roomDetail?.slug || activeSlug}`
+                    : noRoomView.title}
+                </h1>
+                {roomDetail?.description && <span className="room-desc">{roomDetail.description}</span>}
+              </div>
+            )}
+          </div>
+          {!renameRoomOpen && (
+            <div className="room-header-actions">
+              {roomDetail && (
+                <button
+                  ref={reportsTriggerRef}
+                  type="button"
+                  className="btn-ghost-xs"
+                  onClick={() => setReportsOpen(true)}
+                  title="查看 Agent 在本房间发过的全部报告汇总"
+                >
+                  报告汇总
                 </button>
               )}
-          </div>
+              {roomDetail && (
+                <button
+                  type="button"
+                  className="btn-ghost-xs"
+                  onClick={() => {
+                    setRenameSlug(roomDetail.slug);
+                    setRenameDesc(roomDetail.description || "");
+                    setRenameRoomOpen(true);
+                  }}
+                >
+                  重命名
+                </button>
+              )}
+              {roomDetail && (
+                <button
+                  type="button"
+                  className="btn-ghost-xs"
+                  onClick={copyCollabDir}
+                  title={roomDetail.collab_dir}
+                >
+                  {copiedDir ? "✓ 已复制协作目录" : "复制协作目录"}
+                </button>
+              )}
+              {settings.human_mention_alerts_enabled &&
+                "Notification" in window &&
+                Notification.permission === "default" && (
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    onClick={() => void Notification.requestPermission()}
+                  >
+                    开启浏览器通知
+                  </button>
+                )}
+            </div>
+          )}
         </header>
 
         {/* General Pinned Board */}
         <BoardBar
+          key={activeSlug || "__no_room__"}
           board={board}
+          isMobile={isMobile || isShortViewport}
           onSave={async (key, label, value, icon) => {
+            if (!activeSlug) return;
             const updated = await api.setBoardItem(activeSlug, key, { label, value, icon });
             setBoard(updated);
           }}
           onDelete={async (key) => {
+            if (!activeSlug) return;
             const updated = await api.deleteBoardItem(activeSlug, key);
             setBoard(updated);
           }}
         />
 
+        {/* Historical Jump Loading / Error Banner */}
+        {jumpBanner && jumpBanner.room === activeSlug && (
+          <div className={`jump-banner ${jumpBanner.status === "error" ? "is-error" : ""}`}>
+            <span>
+              {jumpBanner.status === "loading"
+                ? `正在定位 #${jumpBanner.seq}…`
+                : `定位 #${jumpBanner.seq} 失败：${jumpBanner.error || "请求失败"}`}
+            </span>
+            <div className="row-gap">
+              {jumpBanner.status === "error" && (
+                <button
+                  type="button"
+                  className="btn-primary-xs"
+                  onClick={() => requestRoomJump(jumpBanner.seq, jumpBanner.room)}
+                >
+                  重试
+                </button>
+              )}
+              <button type="button" className="btn-ghost-xs" onClick={cancelPendingJump}>
+                {jumpBanner.status === "loading" ? "取消" : "关闭"}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Messages Stream */}
-        <section className="messages-pane" ref={messagesPaneRef}>
-          {roomLoadError ? (
+        <div className="messages-stage">
+          <section
+            className="messages-pane"
+            ref={messagesPaneRef}
+            onScroll={handleMessagesScroll}
+          >
+            <div className="messages-content" ref={messagesContentRef}>
+          {!activeSlug ? (
+            <div className="empty-stream">
+              <div className="empty-title">{noRoomView.title}</div>
+              {noRoomView.detail && <p>{noRoomView.detail}</p>}
+              {noRoomView.action === "retry" && (
+                <button
+                  type="button"
+                  className="btn-primary-xs"
+                  onClick={() => void loadRooms({ showLoading: true })}
+                >
+                  重试
+                </button>
+              )}
+              {noRoomView.action === "create" && (
+                <button
+                  type="button"
+                  className="btn-primary-xs"
+                  onClick={openNewRoomForm}
+                >
+                  + 新建聊天室
+                </button>
+              )}
+            </div>
+          ) : roomLoadError ? (
             <div className="empty-stream">
               <div className="empty-title">加载 #{activeSlug} 失败</div>
               <p>{roomLoadError}</p>
@@ -1174,15 +2273,60 @@ export const App: React.FC = () => {
               </p>
             </div>
           ) : (
-            messages.map((m) => (
-              <MessageItem
-                key={`${m.room_id}-${m.seq}`}
-                msg={m}
-                highlighted={highlightSeq === m.seq}
-              />
-            ))
+            messages.map((m, idx) => {
+              const prev = idx > 0 ? messages[idx - 1] : null;
+              const gapStart = prev && m.seq - prev.seq > 1 ? prev.seq + 1 : null;
+              const gapEnd = gapStart !== null ? m.seq - 1 : null;
+              const gapCount = gapStart !== null && gapEnd !== null ? gapEnd - gapStart + 1 : 0;
+              const gapKey = prev ? `${activeSlug}:${prev.seq}-${m.seq}` : "";
+              return (
+                <React.Fragment key={`${m.room_id}-${m.seq}`}>
+                  {prev && gapStart !== null && gapEnd !== null && (
+                    <div className="history-gap-bar" role="status">
+                      <span>
+                        已跳过 #{gapStart} – #{gapEnd}（共 {gapCount} 条历史消息）
+                      </span>
+                      <div className="row-gap">
+                        <button
+                          type="button"
+                          className="btn-ghost-xs"
+                          disabled={gapLoadingKey === gapKey}
+                          onClick={() => void loadGapChunk(prev.seq, m.seq)}
+                        >
+                          {gapLoadingKey === gapKey ? "加载中…" : "展开更多"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost-xs"
+                          onClick={jumpToLatest}
+                        >
+                          回到最新
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  <MessageItem msg={m} highlighted={highlightSeq === m.seq} />
+                </React.Fragment>
+              );
+            })
           )}
-        </section>
+            </div>
+          </section>
+          {unseenNewCount > 0 && (
+            <button
+              type="button"
+              className="new-messages-fab"
+              onClick={jumpToLatest}
+              aria-live="polite"
+              aria-label={`${formatNewMessagesBadge(unseenNewCount)}，点击跳转至最新消息`}
+            >
+              <span className="new-messages-fab-arrow" aria-hidden="true">
+                ↓
+              </span>
+              <span>{formatNewMessagesBadge(unseenNewCount)}</span>
+            </button>
+          )}
+        </div>
 
         {/* Composer */}
         <footer className="composer-wrap">
@@ -1235,10 +2379,8 @@ export const App: React.FC = () => {
                     key={c.handle}
                     type="button"
                     className={`mention-opt ${idx === mentionIdx ? "active" : ""}`}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      insertMention(c.handle);
-                    }}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => insertMention(c.handle)}
                   >
                     <strong>@{c.handle}</strong>
                     <span>{c.subtitle}</span>
@@ -1250,8 +2392,13 @@ export const App: React.FC = () => {
             <textarea
               ref={textareaRef}
               className="composer-input"
-              rows={3}
-              placeholder={`在 #${activeSlug} 发言…（Enter 发送 · Shift+Enter 换行并自动续写 1. / - 列表 · 拖拽或粘贴文件）`}
+              rows={isMobile || isShortViewport ? 2 : 3}
+              disabled={!activeSlug}
+              placeholder={composerPlaceholderForViewport(
+                activeSlug,
+                noRoomView.placeholder,
+                { isMobile, isTouchLike }
+              )}
               value={text}
               onChange={(e) => {
                 setText(e.target.value);
@@ -1260,7 +2407,8 @@ export const App: React.FC = () => {
               onPaste={handlePaste}
               onKeyDown={(e) => {
                 // Never intercept Enter during Chinese/Japanese IME composition
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                const composing = e.nativeEvent.isComposing || e.keyCode === 229;
+                if (composing) return;
 
                 if (mentionCandidates.length > 0) {
                   if (e.key === "ArrowDown") {
@@ -1292,13 +2440,21 @@ export const App: React.FC = () => {
                 }
 
                 if (e.key === "Enter") {
-                  if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+                  if ((e.shiftKey || isTouchLike) && !e.metaKey && !e.ctrlKey && !e.altKey) {
                     if (textareaRef.current && handleSmartNewline(textareaRef.current)) {
                       e.preventDefault();
                     }
                     return;
                   }
-                  if (!e.altKey) {
+                  if (
+                    shouldSendOnEnter({
+                      key: e.key,
+                      shiftKey: e.shiftKey,
+                      altKey: e.altKey,
+                      isComposing: composing,
+                      isTouchLike,
+                    })
+                  ) {
                     e.preventDefault();
                     if (Date.now() < ignoreEnterUntilRef.current || authInFlightRef.current) {
                       return;
@@ -1317,6 +2473,7 @@ export const App: React.FC = () => {
                     type="file"
                     multiple
                     hidden
+                    disabled={!activeSlug || uploading}
                     onChange={(e) => {
                       if (e.target.files?.length) {
                         void handleFilesAdded(e.target.files);
@@ -1331,7 +2488,9 @@ export const App: React.FC = () => {
                   }`}
                 >
                   {text.length} / {HARD_LIMIT}
-                  {text.length > SOFT_LIMIT && !overHardLimit ? "（长内容建议写进 .md/.html 贴链接）" : ""}
+                  {text.length > SOFT_LIMIT && !overHardLimit && (
+                    <span className="char-counter-hint">（长内容建议写进 .md/.html 贴链接）</span>
+                  )}
                 </span>
               </div>
 
@@ -1340,7 +2499,7 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="btn-ghost-xs"
-                    disabled={!hasContent || overHardLimit || sending}
+                    disabled={!activeSlug || !hasContent || overHardLimit || sending}
                     onClick={() => openPasswordFallback(null)}
                   >
                     密码发送
@@ -1349,7 +2508,7 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="btn-ghost-xs"
-                    disabled={!hasContent || overHardLimit || sending}
+                    disabled={!activeSlug || !hasContent || overHardLimit || sending}
                     onClick={() => void handleTouchIdSend()}
                     title="未检测到可用 Touch ID（如合盖模式），仍可手动调用系统验证"
                   >
@@ -1359,7 +2518,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className={canUseTouchId ? "btn-touchid" : "btn-primary"}
-                  disabled={!hasContent || overHardLimit || sending}
+                  disabled={!activeSlug || !hasContent || overHardLimit || sending}
                   onClick={handlePrimarySend}
                 >
                   {sending
@@ -1375,6 +2534,18 @@ export const App: React.FC = () => {
           </div>
         </footer>
       </main>
+
+      {/* Room Reports Summary Modal / Drawer */}
+      <ReportsDrawer
+        key={activeSlug || "__no_room__"}
+        open={reportsOpen && Boolean(activeSlug)}
+        room={activeSlug}
+        humanName={humanName}
+        refreshSignal={reportsRefreshTick}
+        triggerRef={reportsTriggerRef}
+        onClose={handleCloseReports}
+        onJumpToMessage={(seq) => requestRoomJump(seq, activeSlug)}
+      />
 
       {/* Per-message Password Fallback Modal (Zero Cookie) */}
       {pwPromptOpen && (

@@ -16,7 +16,7 @@ MENTION_RE = re.compile(r"(?:^|[\s(\[{\"'（【，。：；！？])@([A-Za-z0-9_
 _PATH_STOP = r"\s)\]>\"'”’`（）【】《》「」『』，。、：；！？"
 FILE_URL_RE = re.compile(rf"file://([^{_PATH_STOP}]+)")
 LOCAL_PATH_RE = re.compile(
-    rf"(?:^|[\s(\[{{\"'（【《「『，。、：；！？])((?:/Users/|/tmp/|/var/|/opt/|/Volumes/|~/)[^{_PATH_STOP}]+)"
+    rf"(?:^|[\s(\[{{\"'`（【《「『，。、：；！？])((?:/Users/|/home/|/tmp/|/var/|/opt/|/Volumes/|~/)[^{_PATH_STOP}]+)"
 )
 TRAILING_PUNCT = ".,;:!?)'\"”’）】》>」』】。，、：；！？"
 
@@ -105,9 +105,10 @@ def _normalize_file_path(raw: str) -> str:
     return cleaned
 
 
-def extract_file_refs(text: str, explicit_files: Iterable[str] | None = None) -> list[dict]:
+def extract_file_paths(text: str, explicit_files: Iterable[str] | None = None) -> list[str]:
     """
-    Combine explicit file paths and local paths found in text (outside fenced code blocks).
+    Extract unique normalized local file paths from explicit files and text
+    (outside fenced code blocks) without touching the filesystem.
     """
     candidates: list[str] = []
     seen: set[str] = set()
@@ -122,14 +123,23 @@ def extract_file_refs(text: str, explicit_files: Iterable[str] | None = None) ->
     for f in explicit_files or []:
         add_candidate(f)
 
-    cleaned = FENCED_CODE_RE.sub(" ", text or "")
-    for m in FILE_URL_RE.finditer(cleaned):
-        add_candidate("file://" + m.group(1))
-    for m in LOCAL_PATH_RE.finditer(cleaned):
-        add_candidate(m.group(1))
+    raw_text = text or ""
+    if raw_text and "/" in raw_text:
+        cleaned = FENCED_CODE_RE.sub(" ", raw_text) if "```" in raw_text else raw_text
+        if "file://" in cleaned:
+            for m in FILE_URL_RE.finditer(cleaned):
+                add_candidate("file://" + m.group(1))
+        for m in LOCAL_PATH_RE.finditer(cleaned):
+            add_candidate(m.group(1))
+    return candidates
 
+
+def extract_file_refs(text: str, explicit_files: Iterable[str] | None = None) -> list[dict]:
+    """
+    Combine explicit file paths and local paths found in text (outside fenced code blocks).
+    """
     refs: list[dict] = []
-    for path_str in candidates:
+    for path_str in extract_file_paths(text, explicit_files):
         p = Path(path_str)
         exists = p.exists()
         is_dir = p.is_dir() if exists else False

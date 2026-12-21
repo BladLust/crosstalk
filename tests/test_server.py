@@ -28,12 +28,12 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
         yield tc
 
 
-def test_default_room_rlgrasp_and_workspace(client: TestClient) -> None:
+def test_default_room_and_workspace(client: TestClient) -> None:
     resp = client.get("/api/rooms")
     assert resp.status_code == 200
     rooms = resp.json()["rooms"]
     assert len(rooms) == 1
-    assert rooms[0]["slug"] == "RLGrasp"
+    assert rooms[0]["slug"] == "General"
     collab = Path(rooms[0]["collab_dir"])
     assert (collab / "media").is_dir()
     assert (collab / "files").is_dir()
@@ -54,7 +54,7 @@ def test_zero_cookie_password_and_mixed_split(client: TestClient, tmp_path: Path
     # Reject missing or wrong password
     assert (
         client.post(
-            "/api/rooms/RLGrasp/human-send",
+            "/api/rooms/General/human-send",
             json={"auth": {"method": "password", "password": "wrong"}, "text_body": "hi"},
         ).status_code
         == 401
@@ -65,7 +65,7 @@ def test_zero_cookie_password_and_mixed_split(client: TestClient, tmp_path: Path
     img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
 
     resp = client.post(
-        "/api/rooms/RLGrasp/human-send",
+        "/api/rooms/General/human-send",
         json={
             "auth": {"method": "password", "password": "secret-pass"},
             "media_paths": [str(img)],
@@ -89,21 +89,21 @@ def test_zero_cookie_password_and_mixed_split(client: TestClient, tmp_path: Path
 def test_agent_impersonation_blocked(client: TestClient) -> None:
     assert (
         client.post(
-            "/api/rooms/RLGrasp/join",
+            "/api/rooms/General/join",
             json={"conv_id": "conv-1", "handle": "Human", "platform": "claude"},
         ).status_code
         == 403
     )
     assert (
         client.post(
-            "/api/rooms/RLGrasp/join",
+            "/api/rooms/General/join",
             json={"conv_id": "conv-1", "handle": "all", "platform": "claude"},
         ).status_code
         == 403
     )
     assert (
         client.post(
-            "/api/rooms/RLGrasp/messages",
+            "/api/rooms/General/messages",
             json={"conv_id": "Human", "kind": "text", "text_body": "fake"},
         ).status_code
         == 403
@@ -121,7 +121,7 @@ def test_mentions_ack_unread_and_codex_queue_wiring(
     # Join three agents
     assert (
         client.post(
-            "/api/rooms/RLGrasp/join",
+            "/api/rooms/General/join",
             json={
                 "conv_id": "conv-neon",
                 "handle": "Neon",
@@ -133,7 +133,7 @@ def test_mentions_ack_unread_and_codex_queue_wiring(
     )
     assert (
         client.post(
-            "/api/rooms/RLGrasp/join",
+            "/api/rooms/General/join",
             json={
                 "conv_id": "conv-opus",
                 "handle": "Opus",
@@ -146,7 +146,7 @@ def test_mentions_ack_unread_and_codex_queue_wiring(
     )
     assert (
         client.post(
-            "/api/rooms/RLGrasp/join",
+            "/api/rooms/General/join",
             json={
                 "conv_id": "conv-astra",
                 "handle": "Astra",
@@ -170,7 +170,7 @@ def test_mentions_ack_unread_and_codex_queue_wiring(
 
     # 1. Natural language mention + code block mention + email -> ZERO mentions
     r1 = client.post(
-        "/api/rooms/RLGrasp/messages",
+        "/api/rooms/General/messages",
         json={
             "conv_id": "conv-opus",
             "kind": "text",
@@ -183,7 +183,7 @@ def test_mentions_ack_unread_and_codex_queue_wiring(
 
     # 2. Explicit @Astra and @Human triggers dispatch_codex via BackgroundTasks
     r2 = client.post(
-        "/api/rooms/RLGrasp/messages",
+        "/api/rooms/General/messages",
         json={
             "conv_id": "conv-opus",
             "kind": "text",
@@ -211,7 +211,7 @@ def test_mentions_ack_unread_and_codex_queue_wiring(
 
     # 3. @all by Neon -> wakes Opus & Astra, NOT Neon itself
     r3 = client.post(
-        "/api/rooms/RLGrasp/messages",
+        "/api/rooms/General/messages",
         json={"conv_id": "conv-neon", "kind": "text", "text_body": "@all 开始同步进展"},
     )
     assert r3.status_code == 200
@@ -221,7 +221,7 @@ def test_mentions_ack_unread_and_codex_queue_wiring(
     # Human send also wires dispatch_codex
     client.post("/api/auth/setup-password", json={"password": "pw1234"})
     r4 = client.post(
-        "/api/rooms/RLGrasp/human-send",
+        "/api/rooms/General/human-send",
         json={
             "auth": {"method": "password", "password": "pw1234"},
             "text_body": "@Astra 请看下",
@@ -231,18 +231,18 @@ def test_mentions_ack_unread_and_codex_queue_wiring(
     assert dispatched[-1] == ["conv-astra"]
 
     # Unread is non-destructive and reports pending_mention_seqs
-    u1 = client.get("/api/agents/conv-astra/unread?room=RLGrasp").json()["rooms"][0]
+    u1 = client.get("/api/agents/conv-astra/unread?room=General").json()["rooms"][0]
     assert u1["last_read_seq"] == 0
     assert u1["unread_count"] == 4
     assert u1["pending_mention_seqs"] == [2, 3, 4]
 
     # Exact ack up to #2 leaves #3,#4 pending, sets anchor to #2, and calls dispatch_codex([conv_id])
-    ack = client.post("/api/rooms/RLGrasp/ack", json={"conv_id": "conv-astra", "up_to": 2}).json()
+    ack = client.post("/api/rooms/General/ack", json={"conv_id": "conv-astra", "up_to": 2}).json()
     assert ack["last_read_seq"] == 2
     assert ack["acked_seqs"] == [2]
     assert dispatched[-1] == ["conv-astra"]
 
-    u2 = client.get("/api/agents/conv-astra/unread?room=RLGrasp").json()["rooms"][0]
+    u2 = client.get("/api/agents/conv-astra/unread?room=General").json()["rooms"][0]
     assert u2["last_read_seq"] == 2
     assert u2["anchor_message"]["seq"] == 2
     assert u2["unread_count"] == 2
@@ -254,19 +254,19 @@ def test_mentions_ack_unread_and_codex_queue_wiring(
         json={"old_conv_id": "conv-astra", "new_conv_id": "conv-astra-v2"},
     )
     assert rb.status_code == 200
-    u3 = client.get("/api/agents/conv-astra-v2/unread?room=RLGrasp").json()["rooms"][0]
+    u3 = client.get("/api/agents/conv-astra-v2/unread?room=General").json()["rooms"][0]
     assert u3["last_read_seq"] == 2
     assert u3["pending_mention_seqs"] == [3, 4]
 
 
 def test_limits_board_and_upload(client: TestClient) -> None:
     client.post(
-        "/api/rooms/RLGrasp/join",
+        "/api/rooms/General/join",
         json={"conv_id": "conv-1", "handle": "ChatMod", "platform": "antigravity"},
     )
     # 4001 chars rejected
     r_big = client.post(
-        "/api/rooms/RLGrasp/messages",
+        "/api/rooms/General/messages",
         json={"conv_id": "conv-1", "kind": "text", "text_body": "a" * 4001},
     )
     assert r_big.status_code == 400
@@ -274,16 +274,16 @@ def test_limits_board_and_upload(client: TestClient) -> None:
     # Board char cap enforced
     assert (
         client.put(
-            "/api/rooms/RLGrasp/board/gpu",
+            "/api/rooms/General/board/gpu",
             json={"label": "GPU", "value": "0,1,3,4->Neon", "conv_id": "conv-1"},
         ).status_code
         == 200
     )
-    board = client.get("/api/rooms/RLGrasp/board").json()
+    board = client.get("/api/rooms/General/board").json()
     assert board["items"][0]["updated_by"] == "@ChatMod"
     assert (
         client.put(
-            "/api/rooms/RLGrasp/board/huge",
+            "/api/rooms/General/board/huge",
             json={"label": "HUGE", "value": "x" * 700, "conv_id": "conv-1"},
         ).status_code
         == 400
@@ -291,7 +291,7 @@ def test_limits_board_and_upload(client: TestClient) -> None:
 
     # Upload routes image -> media/, text -> files/
     up_img = client.post(
-        "/api/rooms/RLGrasp/upload",
+        "/api/rooms/General/upload",
         files={"file": ("shot.png", b"\x89PNG\r\n\x1a\n", "image/png")},
     ).json()
     assert up_img["kind"] == "media"
@@ -299,7 +299,7 @@ def test_limits_board_and_upload(client: TestClient) -> None:
     assert "/media/" in up_img["path"]
 
     up_doc = client.post(
-        "/api/rooms/RLGrasp/upload",
+        "/api/rooms/General/upload",
         files={"file": ("notes.md", b"# hi\n", "text/markdown")},
     ).json()
     assert up_doc["kind"] == "file"
@@ -358,7 +358,7 @@ def test_cjk_path_extraction_and_file_security(client: TestClient, tmp_path: Pat
         assert "已拦截" in r_html.text
 
     # File inside rooms/ allowed with nosniff and without CSP sandbox (so interactive HTML scripts run)
-    room_doc = config.ROOMS_DIR / "RLGrasp" / "report.html"
+    room_doc = config.ROOMS_DIR / "General" / "report.html"
     room_doc.write_text("<h1>ok</h1><script>console.log(1)</script>", encoding="utf-8")
     r_room = client.get(f"/api/files/raw?path={room_doc}")
     assert r_room.status_code == 200
@@ -367,13 +367,13 @@ def test_cjk_path_extraction_and_file_security(client: TestClient, tmp_path: Pat
 
     # Explicitly attached non-sensitive external file allowed after being sent in a message
     client.post(
-        "/api/rooms/RLGrasp/join",
+        "/api/rooms/General/join",
         json={"conv_id": "conv-sec", "handle": "SecBot", "platform": "antigravity"},
     )
     attached = tmp_path / "attached.md"
     attached.write_text("# attached\n", encoding="utf-8")
     client.post(
-        "/api/rooms/RLGrasp/messages",
+        "/api/rooms/General/messages",
         json={"conv_id": "conv-sec", "kind": "text", "text_body": "see doc", "file_refs": [str(attached)]},
     )
     r_att = client.get(f"/api/files/raw?path={attached}")
@@ -383,26 +383,26 @@ def test_cjk_path_extraction_and_file_security(client: TestClient, tmp_path: Pat
 
 def test_room_rename_and_recreate(client: TestClient) -> None:
     client.post(
-        "/api/rooms/RLGrasp/join",
+        "/api/rooms/General/join",
         json={"conv_id": "conv-m", "handle": "Mod", "platform": "antigravity", "from_start": True},
     )
-    room_file = config.ROOMS_DIR / "RLGrasp" / "notes.md"
+    room_file = config.ROOMS_DIR / "General" / "notes.md"
     room_file.write_text("# dev notes\n", encoding="utf-8")
     client.post(
-        "/api/rooms/RLGrasp/messages",
+        "/api/rooms/General/messages",
         json={"conv_id": "conv-m", "kind": "text", "text_body": "hello", "file_refs": [str(room_file)]},
     )
 
-    # Rename RLGrasp -> WebsiteDev
+    # Rename General -> WebsiteDev
     r = client.patch(
-        "/api/rooms/RLGrasp",
+        "/api/rooms/General",
         json={"new_slug": "WebsiteDev", "title": "WebsiteDev", "description": "Website maintenance"},
     )
     assert r.status_code == 200
-    assert r.json()["old_slug"] == "RLGrasp"
+    assert r.json()["old_slug"] == "General"
     assert r.json()["room"]["slug"] == "WebsiteDev"
     assert (config.ROOMS_DIR / "WebsiteDev" / "notes.md").is_file()
-    assert not (config.ROOMS_DIR / "RLGrasp").exists()
+    assert not (config.ROOMS_DIR / "General").exists()
 
     # Message history, membership, and rewritten file path all preserved
     msgs = client.get("/api/rooms/WebsiteDev/messages").json()["messages"]
@@ -410,11 +410,11 @@ def test_room_rename_and_recreate(client: TestClient) -> None:
     assert msgs[0]["file_refs"][0]["path"].endswith("/rooms/WebsiteDev/notes.md")
     assert client.get(f"/api/files/raw?path={msgs[0]['file_refs'][0]['path']}").status_code == 200
 
-    # Now RLGrasp can be recreated as a brand-new empty room!
-    r_new = client.post("/api/rooms", json={"slug": "RLGrasp", "title": "RLGrasp", "description": "Training"})
+    # Now General can be recreated as a brand-new empty room!
+    r_new = client.post("/api/rooms", json={"slug": "General", "title": "General", "description": "Training"})
     assert r_new.status_code == 200
-    assert client.get("/api/rooms/RLGrasp/messages").json()["messages"] == []
-    assert client.get("/api/rooms/RLGrasp/members").json()["members"] == []
+    assert client.get("/api/rooms/General/messages").json()["messages"] == []
+    assert client.get("/api/rooms/General/members").json()["members"] == []
 
 
 def test_biometry_availability_exposed(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -448,14 +448,14 @@ def test_settings_human_mention_alerts_toggle(
     config.save_settings({"human_name": "Human"})
 
     client.post(
-        "/api/rooms/RLGrasp/join",
+        "/api/rooms/General/join",
         json={"conv_id": "conv-alert-bot", "handle": "AlertBot", "platform": "antigravity"},
     )
 
     # Default is OFF: @Human neither stores an alert nor fires macOS notification
     assert client.get("/api/settings").json()["human_mention_alerts_enabled"] is False
     client.post(
-        "/api/rooms/RLGrasp/messages",
+        "/api/rooms/General/messages",
         json={"conv_id": "conv-alert-bot", "kind": "text", "text_body": "@Human ignored while off"},
     )
     assert client.get("/api/alerts").json()["alerts"] == []
@@ -468,7 +468,7 @@ def test_settings_human_mention_alerts_toggle(
     assert config.load_settings()["human_name"] == "Human"
 
     client.post(
-        "/api/rooms/RLGrasp/messages",
+        "/api/rooms/General/messages",
         json={"conv_id": "conv-alert-bot", "kind": "text", "text_body": "@Human please confirm"},
     )
     alerts = client.get("/api/alerts").json()["alerts"]
