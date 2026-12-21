@@ -40,9 +40,12 @@ export function formatCompactTokens(tokens: number): string {
 
 export function shortWindowLabel(bucket: Pick<QuotaBucket, "window" | "label">): string {
   const w = (bucket.window || "").trim().toLowerCase();
-  if (w === "5h") return "5h";
-  if (w === "weekly" || w === "7d") return "周";
-  return bucket.window || bucket.label;
+  const label = (bucket.label || "").trim();
+  const dotIdx = label.indexOf("·");
+  const suffix = dotIdx >= 0 ? label.slice(dotIdx + 1).trim() : "";
+  if (w === "5h") return suffix ? `5h·${suffix}` : "5h";
+  if (w === "weekly" || w === "7d") return suffix ? `周·${suffix}` : "周";
+  return bucket.window || label;
 }
 
 export function shortGroupName(group: Pick<QuotaGroup, "id" | "name">): string {
@@ -153,7 +156,7 @@ export function matchQuotaGroupForModel(
 }
 
 export interface MemberQuotaSummary {
-  kind: "context" | "platform";
+  kind: "context";
   label: string;
   detail: string | null;
   pct: number;
@@ -161,134 +164,160 @@ export interface MemberQuotaSummary {
   title: string;
 }
 
-export function deriveMemberQuotaSummary(
-  platform: string,
-  hostId: string,
-  tokenUsage: AgentTokenUsage | null | undefined,
-  snapshot: QuotaSnapshot | null,
-  nowMs: number = Date.now()
+export function deriveMemberContextSummary(
+  tokenUsage: AgentTokenUsage | null | undefined
 ): MemberQuotaSummary | null {
-  if (tokenUsage && tokenUsage.remaining_pct != null && Number.isFinite(tokenUsage.remaining_pct)) {
-    const pct = clampPct(tokenUsage.remaining_pct);
-    const hasExact =
-      tokenUsage.remaining_tokens != null &&
-      tokenUsage.limit_tokens != null &&
-      tokenUsage.limit_tokens > 0;
-    const detail = hasExact
-      ? `${formatCompactTokens(tokenUsage.remaining_tokens!)}/${formatCompactTokens(tokenUsage.limit_tokens!)}`
-      : tokenUsage.model || null;
-    const titleParts = [`当前会话上下文剩余 ${pct.toFixed(1)}%`];
-    if (tokenUsage.used_tokens != null && tokenUsage.limit_tokens != null) {
-      titleParts.push(
-        `已用 ${tokenUsage.used_tokens.toLocaleString()} / ${tokenUsage.limit_tokens.toLocaleString()} tokens`
-      );
-    }
-    if (tokenUsage.model) titleParts.push(`模型: ${tokenUsage.model}`);
-    if (tokenUsage.source === "codex_session") titleParts.push("来源: 本地 Codex 会话自动采样");
-    else if (tokenUsage.source === "reported") titleParts.push("来源: Agent 主动上报");
-    return {
-      kind: "context",
-      label: `上下文剩 ${formatPct(pct)}`,
-      detail,
-      pct,
-      level: quotaLevel(pct),
-      title: titleParts.join("\n"),
-    };
+  if (!tokenUsage || tokenUsage.remaining_pct == null || !Number.isFinite(tokenUsage.remaining_pct)) {
+    return null;
   }
+  const pct = clampPct(tokenUsage.remaining_pct);
+  const hasExact =
+    tokenUsage.remaining_tokens != null &&
+    tokenUsage.limit_tokens != null &&
+    tokenUsage.limit_tokens > 0;
+  const detail = hasExact
+    ? `${formatCompactTokens(tokenUsage.remaining_tokens!)}/${formatCompactTokens(tokenUsage.limit_tokens!)}`
+    : tokenUsage.model || null;
+  const titleParts = [`当前会话上下文剩余 ${pct.toFixed(1)}%`];
+  if (tokenUsage.used_tokens != null && tokenUsage.limit_tokens != null) {
+    titleParts.push(
+      `已用 ${tokenUsage.used_tokens.toLocaleString()} / ${tokenUsage.limit_tokens.toLocaleString()} tokens`
+    );
+  }
+  if (tokenUsage.model) titleParts.push(`模型: ${tokenUsage.model}`);
+  if (tokenUsage.source === "codex_session") titleParts.push("来源: 本地 Codex 会话自动采样");
+  else if (tokenUsage.source === "reported") titleParts.push("来源: Agent 主动上报");
+  return {
+    kind: "context",
+    label: `上下文剩 ${formatPct(pct)}`,
+    detail,
+    pct,
+    level: quotaLevel(pct),
+    title: titleParts.join("\n"),
+  };
+}
 
-  // Only inherit local platform account quota for local agents when per-session context isn't available
-  if (hostId && hostId !== "local") return null;
-  const provider = findProviderForPlatform(platform, snapshot);
-  if (!provider) return null;
+export function deriveMemberQuotaSummary(
+  _platform: string,
+  _hostId: string,
+  tokenUsage: AgentTokenUsage | null | undefined,
+  _snapshot?: QuotaSnapshot | null,
+  _nowMs?: number
+): MemberQuotaSummary | null {
+  // Member status bars strictly show per-session context remaining %, never platform quota.
+  return deriveMemberContextSummary(tokenUsage);
+}
+
+export type WeeklyRingPlatform = "claude" | "codex" | "antigravity";
+
+export interface WeeklyRingQuota {
+  platform: WeeklyRingPlatform;
+  label: string;
+  available: boolean;
+  expired: boolean;
+  pct: number;
+  level: QuotaLevel | "none";
+  resetText: string | null;
+  title: string;
+}
+
+const WEEKLY_RING_ORDER: ReadonlyArray<{ platform: WeeklyRingPlatform; label: string }> = [
+  { platform: "claude", label: "Claude" },
+  { platform: "codex", label: "Codex" },
+  { platform: "antigravity", label: "Antigravity" },
+];
+
+function isWeeklyWindow(bucket: Pick<QuotaBucket, "window" | "label">): boolean {
+  const w = (bucket.window || "").trim().toLowerCase();
+  return w === "weekly" || w === "7d" || w === "week";
+}
+
+function selectPrimaryWeeklyBucket(
+  platform: WeeklyRingPlatform,
+  provider: QuotaProvider
+): { group: QuotaGroup; bucket: QuotaBucket } | null {
   const validGroups = provider.groups.filter((g) => g.buckets.length > 0);
   if (validGroups.length === 0) return null;
 
-  const matched = matchQuotaGroupForModel(provider, tokenUsage?.model);
-
-  const titleLines: string[] = [];
-  if (matched) {
-    titleLines.push(`${provider.label} 平台账号额度（${matched.name}）`);
-  } else {
-    titleLines.push(`${provider.label} 平台账号额度（多模型分组）`);
-  }
-  const sortedForTitle = [...validGroups].sort((a, b) =>
-    shortGroupName(a).localeCompare(shortGroupName(b))
-  );
-  for (const g of sortedForTitle) {
-    for (const b of g.buckets) {
-      const expired = isBucketExpired(b, nowMs);
-      const reset = formatResetCountdown(b.reset_time, nowMs);
-      titleLines.push(
-        expired
-          ? `${g.name} · ${b.label}: 已过期（旧采样 ${clampPct(b.remaining_pct).toFixed(1)}%，待刷新）`
-          : `${g.name} · ${b.label}: 剩余 ${clampPct(b.remaining_pct).toFixed(1)}%` +
-              (reset ? `（${reset}）` : "")
-      );
-    }
+  let orderedGroups = validGroups;
+  if (platform === "antigravity") {
+    const geminiFirst = [
+      ...validGroups.filter((g) => `${g.id} ${g.name}`.toLowerCase().includes("gemini")),
+      ...validGroups.filter((g) => !`${g.id} ${g.name}`.toLowerCase().includes("gemini")),
+    ];
+    orderedGroups = geminiFirst;
+  } else if (platform === "codex") {
+    const codexFirst = [
+      ...validGroups.filter((g) => g.id.toLowerCase() === "codex"),
+      ...validGroups.filter((g) => g.id.toLowerCase() !== "codex"),
+    ];
+    orderedGroups = codexFirst;
   }
 
-  if (matched) {
-    const live = activeBuckets(matched, nowMs);
-    const label =
-      validGroups.length > 1 ? `账号额度 · ${shortGroupName(matched)}` : "账号额度";
-    if (live.length === 0) {
+  for (const grp of orderedGroups) {
+    // Claude puts the all-model weekly bucket before any per-model weekly bucket.
+    const weekly = grp.buckets.find((b) => isWeeklyWindow(b));
+    if (weekly) return { group: grp, bucket: weekly };
+  }
+  return null;
+}
+
+export function extractWeeklyRingQuotas(
+  snapshot: QuotaSnapshot | null,
+  nowMs: number = Date.now()
+): WeeklyRingQuota[] {
+  return WEEKLY_RING_ORDER.map(({ platform, label }) => {
+    const provider = snapshot?.providers.find(
+      (p) => normalizePlatformKey(p.platform) === platform
+    );
+    if (!provider || !provider.available || provider.groups.length === 0) {
+      const reason = provider?.error || "暂无周额度数据";
       return {
-        kind: "platform",
+        platform,
         label,
-        detail: "已过期（待刷新）",
+        available: false,
+        expired: false,
         pct: 0,
-        level: "stale",
-        title: titleLines.join("\n"),
+        level: "none",
+        resetText: null,
+        title: `${label} 周额度：不可用（${reason}）`,
       };
     }
-    const minPct = minBucketPct(live);
-    const bucketText = live
-      .map((b) => `${shortWindowLabel(b)} ${formatPct(b.remaining_pct)}`)
-      .join(" · ");
-    return {
-      kind: "platform",
-      label,
-      detail: bucketText,
-      pct: minPct,
-      level: quotaLevel(minPct),
-      title: titleLines.join("\n"),
-    };
-  }
 
-  // Multiple groups with unknown/ambiguous model: explicitly label every group in deterministic order
-  const ordered = [...validGroups].sort((a, b) =>
-    shortGroupName(a).localeCompare(shortGroupName(b))
-  );
-  const liveGroups = ordered
-    .map((g) => ({ group: g, live: activeBuckets(g, nowMs) }))
-    .filter((entry) => entry.live.length > 0);
-  if (liveGroups.length === 0) {
+    const selected = selectPrimaryWeeklyBucket(platform, provider);
+    if (!selected) {
+      return {
+        platform,
+        label,
+        available: false,
+        expired: false,
+        pct: 0,
+        level: "none",
+        resetText: null,
+        title: `${label} 周额度：暂无每周额度字段`,
+      };
+    }
+
+    const { group, bucket } = selected;
+    const expired = isBucketExpired(bucket, nowMs);
+    const pct = clampPct(bucket.remaining_pct);
+    const resetText = formatResetCountdown(bucket.reset_time, nowMs);
+    const groupSuffix = provider.groups.length > 1 ? ` (${shortGroupName(group)})` : "";
+    const title = expired
+      ? `${label}${groupSuffix} 周额度：已过期（旧采样 ${pct.toFixed(1)}%，待刷新）`
+      : `${label}${groupSuffix} 周额度：剩余 ${pct.toFixed(1)}%${resetText ? `（${resetText}）` : ""}`;
+
     return {
-      kind: "platform",
-      label: "账号额度",
-      detail: "已过期（待刷新）",
-      pct: 0,
-      level: "stale",
-      title: titleLines.join("\n"),
+      platform,
+      label,
+      available: true,
+      expired,
+      pct: expired ? 0 : pct,
+      level: expired ? "stale" : quotaLevel(pct),
+      resetText,
+      title,
     };
-  }
-  const allMinPct = Math.min(...liveGroups.map((entry) => minBucketPct(entry.live)));
-  const groupSummary = ordered
-    .map((g) => {
-      const live = activeBuckets(g, nowMs);
-      return live.length > 0
-        ? `${shortGroupName(g)} ${formatPct(minBucketPct(live))}`
-        : `${shortGroupName(g)} 已过期`;
-    })
-    .join(" · ");
-  return {
-    kind: "platform",
-    label: "账号额度",
-    detail: groupSummary,
-    pct: allMinPct,
-    level: quotaLevel(allMinPct),
-    title: titleLines.join("\n"),
-  };
+  });
 }
 
 export function formatQuotaCollapsedSummary(

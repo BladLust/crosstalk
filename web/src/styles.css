@@ -438,27 +438,94 @@ code {
   flex-shrink: 0;
 }
 
-.quota-summary-pill {
-  margin-left: auto;
-  font-size: 10px;
-  font-weight: 600;
-  text-transform: none;
-  letter-spacing: 0;
-  color: var(--text);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 99px;
-  padding: 1px 6px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.quota-title-label {
   white-space: nowrap;
-  max-width: 135px;
+  flex-shrink: 0;
 }
 
+.quota-rings {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.quota-ring {
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+
+.quota-ring svg {
+  display: block;
+}
+
+.quota-ring-track {
+  stroke: var(--border);
+}
+
+.quota-ring-arc {
+  transition: stroke-dashoffset 0.3s ease;
+}
+.quota-ring-arc.lvl-ok {
+  stroke: #10b981;
+}
+.quota-ring-arc.lvl-warn {
+  stroke: #f59e0b;
+}
+.quota-ring-arc.lvl-low {
+  stroke: #ef4444;
+}
+.quota-ring-arc.lvl-stale {
+  stroke: #94a3b8;
+}
+
+.quota-ring-logo.logo-claude {
+  color: #d97757;
+}
+.quota-ring-logo.logo-codex {
+  color: var(--text);
+}
+.quota-ring-logo.logo-antigravity {
+  color: #4f8ef7;
+}
+.quota-ring.is-unavailable .quota-ring-logo {
+  color: var(--text-muted);
+  opacity: 0.4;
+}
+
+.btn-ghost-xs.quota-refresh-btn,
 .quota-refresh-btn {
   flex-shrink: 0;
-  font-size: 11px;
-  padding: 2px 6px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 99px;
+}
+
+.quota-refresh-icon {
+  display: block;
+  flex-shrink: 0;
+}
+
+.quota-refresh-icon.is-spinning {
+  animation: quotaSpin 0.85s linear infinite;
+}
+
+@keyframes quotaSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .quota-body {

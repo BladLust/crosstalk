@@ -12,7 +12,7 @@ import {
   SHORT_VIEWPORT_HEIGHT_PX,
   shouldSendOnEnter,
 } from "./mobile";
-import { deriveMemberQuotaSummary } from "./quotaFormat";
+import { deriveMemberContextSummary } from "./quotaFormat";
 import {
   computeJumpWindow,
   countRefreshNewMessages,
@@ -1931,12 +1931,7 @@ export const App: React.FC = () => {
           ) : (
             <div className="member-list">
               {members.map((m) => {
-                const usage = deriveMemberQuotaSummary(
-                  m.platform,
-                  m.host_id,
-                  m.token_usage,
-                  quotaSnapshot
-                );
+                const usage = deriveMemberContextSummary(m.token_usage);
                 return (
                   <div
                     key={m.conv_id}

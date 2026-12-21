@@ -10,11 +10,13 @@ const server = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 const {
+  deriveMemberContextSummary,
   deriveMemberQuotaSummary,
+  extractWeeklyRingQuotas,
   formatCompactTokens,
-  formatQuotaCollapsedSummary,
   formatResetCountdown,
   quotaLevel,
+  shortWindowLabel,
 } = await server.ssrLoadModule("/src/quotaFormat.ts");
 const { QuotaPanel } = await server.ssrLoadModule("/src/components/QuotaPanel.tsx");
 await server.close();
@@ -32,6 +34,19 @@ const sampleSnapshot = {
       error: null,
       groups: [
         {
+          id: "claude-gpt",
+          name: "Claude and GPT models",
+          buckets: [
+            {
+              id: "3p-weekly",
+              window: "weekly",
+              label: "每周额度",
+              remaining_pct: 100,
+              reset_time: null,
+            },
+          ],
+        },
+        {
           id: "gemini-models",
           name: "Gemini Models",
           buckets: [
@@ -46,21 +61,8 @@ const sampleSnapshot = {
               id: "gemini-weekly",
               window: "weekly",
               label: "每周额度",
-              remaining_pct: 5.6,
-              reset_time: "2026-12-20T14:42:00Z",
-            },
-          ],
-        },
-        {
-          id: "claude-gpt",
-          name: "Claude and GPT models",
-          buckets: [
-            {
-              id: "3p-5h",
-              window: "5h",
-              label: "5 小时额度",
-              remaining_pct: 100,
-              reset_time: null,
+              remaining_pct: 85.5,
+              reset_time: "2026-12-27T14:42:00Z",
             },
           ],
         },
@@ -73,12 +75,19 @@ const sampleSnapshot = {
       source: "codex_sessions",
       updated_at: "2026-12-20T07:38:00Z",
       error: null,
-      plan_type: "prolite",
+      plan_type: "plus",
       groups: [
         {
           id: "codex",
           name: "Codex",
           buckets: [
+            {
+              id: "codex-5h",
+              window: "5h",
+              label: "5 小时额度",
+              remaining_pct: 79,
+              reset_time: "2026-12-20T12:00:00Z",
+            },
             {
               id: "codex-weekly",
               window: "weekly",
@@ -90,10 +99,48 @@ const sampleSnapshot = {
         },
       ],
     },
+    {
+      platform: "claude",
+      label: "Claude",
+      available: true,
+      source: "claude_report",
+      updated_at: "2026-12-20T07:39:00Z",
+      error: null,
+      plan_type: "Max",
+      groups: [
+        {
+          id: "claude",
+          name: "Claude",
+          buckets: [
+            {
+              id: "claude-5h",
+              window: "5h",
+              label: "5 小时额度",
+              remaining_pct: 64,
+              reset_time: "2026-12-20T11:30:00Z",
+            },
+            {
+              id: "claude-weekly",
+              window: "weekly",
+              label: "每周额度",
+              remaining_pct: 72,
+              reset_time: "2026-12-25T00:00:00Z",
+            },
+            {
+              id: "claude-weekly-opus",
+              window: "weekly",
+              label: "每周额度 · Opus",
+              remaining_pct: 55,
+              reset_time: "2026-12-25T00:00:00Z",
+            },
+          ],
+        },
+      ],
+    },
   ],
 };
 
-test("formatCompactTokens, quotaLevel, and formatResetCountdown format boundaries cleanly", () => {
+test("formatCompactTokens, quotaLevel, shortWindowLabel, and formatResetCountdown format boundaries cleanly", () => {
   assert.equal(formatCompactTokens(850), "850");
   assert.equal(formatCompactTokens(12400), "12.4k");
   assert.equal(formatCompactTokens(258400), "258k");
@@ -105,6 +152,10 @@ test("formatCompactTokens, quotaLevel, and formatResetCountdown format boundarie
   assert.equal(quotaLevel(40), "ok");
   assert.equal(quotaLevel(93), "ok");
 
+  assert.equal(shortWindowLabel({ window: "5h", label: "5 小时额度" }), "5h");
+  assert.equal(shortWindowLabel({ window: "weekly", label: "每周额度" }), "周");
+  assert.equal(shortWindowLabel({ window: "weekly", label: "每周额度 · Opus" }), "周·Opus");
+
   const now = Date.parse("2026-12-20T07:40:00Z");
   assert.equal(formatResetCountdown("2026-12-20T08:31:00Z", now), "51m 后重置");
   assert.equal(formatResetCountdown("2026-12-20T14:42:00Z", now), "7h 2m 后重置");
@@ -114,145 +165,92 @@ test("formatCompactTokens, quotaLevel, and formatResetCountdown format boundarie
   assert.equal(formatResetCountdown(null, now), null);
 });
 
-test("deriveMemberQuotaSummary prefers per-session context, falls back to local platform quota, and isolates remote hosts", () => {
+test("member usage bars strictly show per-session context % and never fall back to platform quota", () => {
   const now = Date.parse("2026-12-20T07:40:00Z");
 
   // Local Codex with per-session context
-  const codexCtx = deriveMemberQuotaSummary(
-    "codex",
-    "local",
-    {
-      used_tokens: 88501,
-      limit_tokens: 258400,
-      remaining_tokens: 169899,
-      remaining_pct: 65.8,
-      model: "gpt-5.4",
-      updated_at: "2026-12-20T07:39:00Z",
-      source: "codex_session",
-    },
-    sampleSnapshot,
-    now
-  );
+  const codexCtx = deriveMemberContextSummary({
+    used_tokens: 88501,
+    limit_tokens: 258400,
+    remaining_tokens: 169899,
+    remaining_pct: 65.8,
+    model: "gpt-5.4",
+    updated_at: "2026-12-20T07:39:00Z",
+    source: "codex_session",
+  });
   assert.equal(codexCtx.kind, "context");
   assert.equal(codexCtx.label, "上下文剩 66%");
   assert.equal(codexCtx.detail, "170k/258k");
   assert.equal(codexCtx.level, "ok");
 
   // 0% remaining context is still shown (not treated as falsy)
-  const emptyCtx = deriveMemberQuotaSummary(
-    "claude",
-    "gpu-1",
-    {
-      used_tokens: 200000,
-      limit_tokens: 200000,
-      remaining_tokens: 0,
-      remaining_pct: 0,
-      model: "Claude",
-      updated_at: "2026-12-20T07:39:00Z",
-      source: "reported",
-    },
-    sampleSnapshot,
-    now
-  );
+  const emptyCtx = deriveMemberContextSummary({
+    used_tokens: 400000,
+    limit_tokens: 400000,
+    remaining_tokens: 0,
+    remaining_pct: 0,
+    model: "Claude",
+    updated_at: "2026-12-20T07:39:00Z",
+    source: "reported",
+  });
   assert.equal(emptyCtx.kind, "context");
   assert.equal(emptyCtx.label, "上下文剩 0%");
   assert.equal(emptyCtx.level, "low");
 
-  // Local Antigravity with unknown model explicitly labels every group in deterministic order
-  const agyUnknown = deriveMemberQuotaSummary("antigravity", "local", null, sampleSnapshot, now);
-  assert.equal(agyUnknown.kind, "platform");
-  assert.equal(agyUnknown.label, "账号额度");
-  assert.equal(agyUnknown.detail, "Claude/GPT 100% · Gemini 6%");
-  assert.equal(agyUnknown.level, "low");
+  // Agent without context percentage MUST return null even when local platform quota is available
+  assert.equal(deriveMemberQuotaSummary("antigravity", "local", null, sampleSnapshot, now), null);
+  assert.equal(deriveMemberQuotaSummary("codex", "local", null, sampleSnapshot, now), null);
+  assert.equal(deriveMemberQuotaSummary("claude", "local", null, sampleSnapshot, now), null);
 
-  // Local Antigravity with model metadata matches exact group regardless of provider.groups order
-  const swappedSnapshot = {
-    ...sampleSnapshot,
-    providers: [
-      {
-        ...sampleSnapshot.providers[0],
-        groups: [...sampleSnapshot.providers[0].groups].reverse(),
-      },
-      sampleSnapshot.providers[1],
-    ],
-  };
-  const claudeUsageMeta = {
-    used_tokens: null,
-    limit_tokens: null,
-    remaining_tokens: null,
-    remaining_pct: null,
-    model: "Claude Opus 5.5",
-    updated_at: null,
-    source: "reported",
-  };
-  const geminiUsageMeta = {
-    ...claudeUsageMeta,
-    model: "Gemini Neon",
-  };
-
-  const claudeOrig = deriveMemberQuotaSummary("antigravity", "local", claudeUsageMeta, sampleSnapshot, now);
-  const claudeSwapped = deriveMemberQuotaSummary("antigravity", "local", claudeUsageMeta, swappedSnapshot, now);
-  assert.equal(claudeOrig.label, "账号额度 · Claude/GPT");
-  assert.equal(claudeOrig.detail, "5h 100%");
-  assert.equal(claudeOrig.level, "ok");
-  assert.deepEqual(claudeSwapped, claudeOrig);
-
-  const geminiOrig = deriveMemberQuotaSummary("antigravity", "local", geminiUsageMeta, sampleSnapshot, now);
-  const geminiSwapped = deriveMemberQuotaSummary("antigravity", "local", geminiUsageMeta, swappedSnapshot, now);
-  assert.equal(geminiOrig.label, "账号额度 · Gemini");
-  assert.equal(geminiOrig.detail, "5h 29% · 周 6%");
-  assert.equal(geminiOrig.level, "low");
-  assert.deepEqual(geminiSwapped, geminiOrig);
-
-  const unknownSwapped = deriveMemberQuotaSummary("antigravity", "local", null, swappedSnapshot, now);
-  assert.deepEqual(unknownSwapped, agyUnknown);
-
-  // Remote agent without per-session context MUST NOT show local host quota
-  const remoteAgent = deriveMemberQuotaSummary("antigravity", "gpu-1", null, sampleSnapshot, now);
-  assert.equal(remoteAgent, null);
-
-  // Collapsed summary explicitly labels bottleneck group and is independent of group order
-  assert.equal(formatQuotaCollapsedSummary(sampleSnapshot, now), "agy(Gemini) 6% · codex 93%");
-  assert.equal(formatQuotaCollapsedSummary(swappedSnapshot, now), "agy(Gemini) 6% · codex 93%");
-
-  // Expired 0% buckets (reset_time in the past) must NOT show misleading red 0% in member row or collapsed summary
-  const expiredSnapshot = {
-    fetched_at: "2026-12-20T07:40:00Z",
-    cache_ttl_seconds: 60,
-    providers: [
-      {
-        platform: "codex",
-        label: "Codex",
-        available: true,
-        source: "codex_sessions",
-        updated_at: "2026-12-19T00:00:00Z",
-        error: null,
-        plan_type: "prolite",
-        groups: [
-          {
-            id: "codex",
-            name: "Codex",
-            buckets: [
-              {
-                id: "codex-wk",
-                window: "weekly",
-                label: "每周额度",
-                remaining_pct: 0,
-                reset_time: "2026-12-20T06:00:00Z",
-              },
-            ],
-          },
-        ],
-      },
-    ],
-  };
-  const expiredMember = deriveMemberQuotaSummary("codex", "local", null, expiredSnapshot, now);
-  assert.equal(expiredMember.level, "stale");
-  assert.equal(expiredMember.detail, "已过期（待刷新）");
-  assert.equal(formatQuotaCollapsedSummary(expiredSnapshot, now), "codex 已过期");
+  // Used-only token metadata without real window limit (remaining_pct == null) must NOT fabricate a % bar
+  assert.equal(
+    deriveMemberContextSummary({
+      used_tokens: 50000,
+      limit_tokens: null,
+      remaining_tokens: null,
+      remaining_pct: null,
+      model: "Claude Opus",
+      updated_at: "2026-12-20T07:39:00Z",
+      source: "reported",
+    }),
+    null
+  );
 });
 
-test("QuotaPanel renders expanded on desktop, collapsed with summary on compact viewports, and error retry state", () => {
+test("extractWeeklyRingQuotas picks all-model weekly for Claude, Gemini weekly for Antigravity, and Codex weekly", () => {
+  const now = Date.parse("2026-12-20T07:40:00Z");
+  const rings = extractWeeklyRingQuotas(sampleSnapshot, now);
+  assert.deepEqual(
+    rings.map((r) => ({ platform: r.platform, available: r.available, pct: r.pct, level: r.level })),
+    [
+      { platform: "claude", available: true, pct: 72, level: "ok" },
+      { platform: "codex", available: true, pct: 93, level: "ok" },
+      { platform: "antigravity", available: true, pct: 85.5, level: "ok" },
+    ]
+  );
+
+  // Missing / unavailable providers still render a dimmed placeholder ring
+  const partialRings = extractWeeklyRingQuotas(
+    {
+      ...sampleSnapshot,
+      providers: [sampleSnapshot.providers[1]],
+    },
+    now
+  );
+  assert.equal(partialRings[0].available, false);
+  assert.equal(partialRings[0].level, "none");
+  assert.equal(partialRings[1].available, true);
+  assert.equal(partialRings[1].pct, 93);
+  assert.equal(partialRings[2].available, false);
+
+  // Expired weekly bucket marks ring stale with 0 arc
+  const expiredRings = extractWeeklyRingQuotas(sampleSnapshot, Date.parse("2026-12-29T00:00:00Z"));
+  assert.equal(expiredRings[0].expired, true);
+  assert.equal(expiredRings[0].pct, 0);
+  assert.equal(expiredRings[0].level, "stale");
+});
+
+test("QuotaPanel renders compact 额度 header with 3 weekly rings and refresh icon in both expanded and collapsed states", () => {
   const noop = () => {};
   const now = Date.parse("2026-12-20T07:40:00Z");
 
@@ -268,39 +266,32 @@ test("QuotaPanel renders expanded on desktop, collapsed with summary on compact 
     })
   );
   assert.match(desktopHtml, /aria-expanded="true"/);
-  assert.match(desktopHtml, /Antigravity/);
-  assert.match(desktopHtml, /Gemini Models/);
-  assert.match(desktopHtml, /Codex/);
-  assert.match(desktopHtml, /prolite/);
+  assert.match(desktopHtml, />额度</);
+  assert.doesNotMatch(desktopHtml, />刷新</);
+  assert.match(desktopHtml, /quota-refresh-icon/);
+  assert.match(desktopHtml, /data-provider="claude"/);
+  assert.match(desktopHtml, /data-provider="codex"/);
+  assert.match(desktopHtml, /data-provider="antigravity"/);
+  assert.match(desktopHtml, /周·Opus/);
+  assert.match(desktopHtml, /Max/);
 
-  const mobileHtml = renderToStaticMarkup(
+  const collapsedHtml = renderToStaticMarkup(
     React.createElement(QuotaPanel, {
       snapshot: sampleSnapshot,
       status: "ready",
       error: null,
-      refreshing: false,
+      refreshing: true,
       isCompact: true,
       nowMs: now,
       onRefresh: noop,
     })
   );
-  assert.match(mobileHtml, /aria-expanded="false"/);
-  assert.match(mobileHtml, /agy\(Gemini\) 6% · codex 93%/);
-  assert.doesNotMatch(mobileHtml, /quota-body/);
-
-  const expiredHtml = renderToStaticMarkup(
-    React.createElement(QuotaPanel, {
-      snapshot: sampleSnapshot,
-      status: "ready",
-      error: null,
-      refreshing: false,
-      isCompact: false,
-      nowMs: Date.parse("2026-12-28T00:00:00Z"),
-      onRefresh: noop,
-    })
-  );
-  assert.match(expiredHtml, /已过期/);
-  assert.match(expiredHtml, /lvl-stale/);
+  assert.match(collapsedHtml, /aria-expanded="false"/);
+  assert.match(collapsedHtml, /data-provider="claude"/);
+  assert.match(collapsedHtml, /data-provider="codex"/);
+  assert.match(collapsedHtml, /data-provider="antigravity"/);
+  assert.match(collapsedHtml, /quota-refresh-icon is-spinning/);
+  assert.doesNotMatch(collapsedHtml, /quota-body/);
 
   const errorHtml = renderToStaticMarkup(
     React.createElement(QuotaPanel, {
