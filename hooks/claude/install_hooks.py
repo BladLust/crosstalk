@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 HOOK = Path(__file__).resolve().parent / "chatroom_hook.py"
-MARKER = "agent-chatroom/hooks/claude/chatroom_hook.py"
+MARKER = "hooks/claude/chatroom_hook.py"
 EVENTS = ("UserPromptSubmit", "Notification", "Stop", "StopFailure")
 PYTHON = "/usr/bin/python3"
 TIMEOUT_S = 10

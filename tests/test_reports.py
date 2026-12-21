@@ -27,6 +27,8 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
 def test_linux_home_path_extraction():
     text = (
         "见分析报告 /home/alice/project/分析报告.md#L10-L20 和 /Users/bob/summary.html，"
+        "以及 macOS 解析路径 `/private/tmp/run.md` 与 /private/var/folders/demo/out.html，"
+        "不匹配 /private/etc/hosts，"
         "行内代码 `/home/alice/inline_backtick.md` 与 `~/docs/til.md`。\n"
         "```bash\n"
         "cat /home/alice/ignored_in_code.md\n"
@@ -36,6 +38,9 @@ def test_linux_home_path_extraction():
     paths = mentions.extract_file_paths(text)
     assert "/home/alice/project/分析报告.md" in paths
     assert "/Users/bob/summary.html" in paths
+    assert "/private/tmp/run.md" in paths
+    assert "/private/var/folders/demo/out.html" in paths
+    assert "/private/etc/hosts" not in paths
     assert "/home/alice/inline_backtick.md" in paths
     assert any(p.endswith("/docs/til.md") for p in paths)
     assert "/home/alice/ignored_in_code.md" not in paths
