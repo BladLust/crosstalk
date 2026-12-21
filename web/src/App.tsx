@@ -1194,11 +1194,11 @@ export const App: React.FC = () => {
       const claudeMember = membersRef.current.find(
         (m) => m.platform.trim().toLowerCase() === "claude"
       );
-      const handle = claudeMember?.handle || "ClaudeMod";
+      const mentionPrefix = claudeMember ? `@${claudeMember.handle} ` : "";
       const promptLine = tr(
         lang,
-        `@${handle} 请帮我安装额度 mod：${installCommand}`,
-        `@${handle} Please help me install the quota mod: ${installCommand}`
+        `${mentionPrefix}请帮我安装额度 mod：${installCommand}`,
+        `${mentionPrefix}Please help me install the quota mod: ${installCommand}`
       );
       setText((prev) => {
         const trimmed = prev.trim();
@@ -2229,6 +2229,7 @@ export const App: React.FC = () => {
           error={quotaError}
           refreshing={quotaRefreshing}
           isCompact={isMobile || isShortViewport}
+          activePlatforms={members.map((m) => m.platform)}
           onRefresh={() => {
             void loadQuota({ refresh: true, syncMembers: true });
             void loadClaudeMod();

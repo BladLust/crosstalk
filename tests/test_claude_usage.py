@@ -235,3 +235,20 @@ def test_mod_status_without_a_cli_offers_the_command(client: TestClient, monkeyp
     st = client.get("/api/quota/claude/mod").json()
     assert st["installed"] is False and st["error"] == "找不到 claude CLI"
     assert "crosstalk-quota" in st["install_command"]
+
+
+def test_mod_status_skips_cli_probe_when_quota_disabled(client: TestClient, monkeypatch):
+    from server import claude_mod
+
+    called = False
+
+    def _boom():
+        nonlocal called
+        called = True
+        return "/fake/claude"
+
+    monkeypatch.setenv("CHATROOM_QUOTA_ENABLED", "0")
+    monkeypatch.setattr(claude_mod, "find_claude", _boom)
+    st = client.get("/api/quota/claude/mod").json()
+    assert called is False
+    assert (st["installed"], st["enabled"], st["cli"], st["error"]) == (False, False, None, None)

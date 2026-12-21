@@ -4,9 +4,11 @@ import type { ClaudeModStatus, QuotaSnapshot } from "../types";
 import {
   clampPct,
   extractWeeklyRingQuotas,
+  filterVisibleWeeklyRings,
   formatPct,
   formatResetCountdown,
   isBucketExpired,
+  normalizePlatformKey,
   quotaLevel,
   shortWindowLabel,
   type WeeklyRingPlatform,
@@ -20,6 +22,7 @@ interface Props {
   isCompact: boolean;
   nowMs?: number;
   onRefresh: () => void;
+  activePlatforms?: string[];
   claudeMod?: ClaudeModStatus | null;
   claudeModInstalling?: boolean;
   claudeModNotice?: string | null;
@@ -122,6 +125,7 @@ export const QuotaPanel: React.FC<Props> = ({
   isCompact,
   nowMs,
   onRefresh,
+  activePlatforms = [],
   claudeMod = null,
   claudeModInstalling = false,
   claudeModNotice = null,
@@ -142,11 +146,25 @@ export const QuotaPanel: React.FC<Props> = ({
   const availableProviders = (snapshot?.providers || []).filter(
     (p) => p.available && p.groups.length > 0
   );
+  const activePlatformSet = new Set(
+    activePlatforms.map((p) => normalizePlatformKey(p)).filter(Boolean)
+  );
   const hasClaudeProvider = availableProviders.some(
     (p) => p.platform.trim().toLowerCase() === "claude"
   );
-  const showClaudeSetupCard = !hasClaudeProvider && claudeMod !== null;
-  const weeklyRings = extractWeeklyRingQuotas(snapshot, effectiveNow, lang);
+  const hasClaudePresence =
+    Boolean(claudeMod?.cli) || Boolean(claudeMod?.installed) || activePlatformSet.has("claude");
+  const showClaudeSetupCard = !hasClaudeProvider && claudeMod !== null && hasClaudePresence;
+  const showClaudeModError = Boolean(
+    claudeMod?.error && !(claudeMod.installed && claudeMod.enabled) && Boolean(claudeMod.cli)
+  );
+  const weeklyRings = filterVisibleWeeklyRings(
+    extractWeeklyRingQuotas(snapshot, effectiveNow, lang),
+    {
+      activePlatforms: activePlatformSet,
+      claudeModInstalled: Boolean(claudeMod?.installed),
+    }
+  );
 
   const renderClaudeModControl = () => {
     if (!claudeMod) return null;
@@ -216,63 +234,65 @@ export const QuotaPanel: React.FC<Props> = ({
             {collapsed ? "▸" : "▾"}
           </span>
           <span className="quota-title-label">{tr(lang, "额度", "QUOTA")}</span>
-          <span className="quota-rings" aria-label={tr(lang, "三平台 5h 与周额度概览", "5h & weekly quota overview")}>
-            {weeklyRings.map((ring) => {
-              const weeklyOffset = WEEKLY_ARC_LENGTH * (1 - ring.weekly.pct / 100);
-              const fiveHourOffset = FIVE_HOUR_ARC_LENGTH * (1 - ring.fiveHour.pct / 100);
-              return (
-                <span
-                  key={ring.platform}
-                  className={`quota-ring lvl-${ring.level} ${ring.available ? "is-available" : "is-unavailable"}`}
-                  data-provider={ring.platform}
-                  title={ring.title}
-                  aria-label={ring.title}
-                >
-                  <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
-                    {/* Top arc (5-hour quota, left -> right) */}
-                    <path
-                      className="quota-ring-track quota-ring-track-5h"
-                      d={FIVE_HOUR_ARC_PATH}
-                      fill="none"
-                      strokeWidth="2.5"
-                      strokeLinecap="round"
-                    />
-                    {ring.fiveHour.available && ring.fiveHour.pct > 0 && (
+          {weeklyRings.length > 0 && (
+            <span className="quota-rings" aria-label={tr(lang, "平台 5h 与周额度概览", "5h & weekly quota overview")}>
+              {weeklyRings.map((ring) => {
+                const weeklyOffset = WEEKLY_ARC_LENGTH * (1 - ring.weekly.pct / 100);
+                const fiveHourOffset = FIVE_HOUR_ARC_LENGTH * (1 - ring.fiveHour.pct / 100);
+                return (
+                  <span
+                    key={ring.platform}
+                    className={`quota-ring lvl-${ring.level} ${ring.available ? "is-available" : "is-unavailable"}`}
+                    data-provider={ring.platform}
+                    title={ring.title}
+                    aria-label={ring.title}
+                  >
+                    <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+                      {/* Top arc (5-hour quota, left -> right) */}
                       <path
-                        className={`quota-ring-arc quota-ring-arc-5h lvl-${ring.fiveHour.level}`}
+                        className="quota-ring-track quota-ring-track-5h"
                         d={FIVE_HOUR_ARC_PATH}
                         fill="none"
                         strokeWidth="2.5"
                         strokeLinecap="round"
-                        strokeDasharray={`${FIVE_HOUR_ARC_LENGTH} ${FIVE_HOUR_ARC_LENGTH + 10}`}
-                        strokeDashoffset={fiveHourOffset}
                       />
-                    )}
-                    {/* Bottom arc (weekly quota, left -> right) */}
-                    <path
-                      className="quota-ring-track quota-ring-track-weekly"
-                      d={WEEKLY_ARC_PATH}
-                      fill="none"
-                      strokeWidth="2.5"
-                      strokeLinecap="round"
-                    />
-                    {ring.weekly.available && ring.weekly.pct > 0 && (
+                      {ring.fiveHour.available && ring.fiveHour.pct > 0 && (
+                        <path
+                          className={`quota-ring-arc quota-ring-arc-5h lvl-${ring.fiveHour.level}`}
+                          d={FIVE_HOUR_ARC_PATH}
+                          fill="none"
+                          strokeWidth="2.5"
+                          strokeLinecap="round"
+                          strokeDasharray={`${FIVE_HOUR_ARC_LENGTH} ${FIVE_HOUR_ARC_LENGTH + 10}`}
+                          strokeDashoffset={fiveHourOffset}
+                        />
+                      )}
+                      {/* Bottom arc (weekly quota, left -> right) */}
                       <path
-                        className={`quota-ring-arc quota-ring-arc-weekly lvl-${ring.weekly.level}`}
+                        className="quota-ring-track quota-ring-track-weekly"
                         d={WEEKLY_ARC_PATH}
                         fill="none"
                         strokeWidth="2.5"
                         strokeLinecap="round"
-                        strokeDasharray={`${WEEKLY_ARC_LENGTH} ${WEEKLY_ARC_LENGTH + 10}`}
-                        strokeDashoffset={weeklyOffset}
                       />
-                    )}
-                    <ProviderCenterLogo platform={ring.platform} />
-                  </svg>
-                </span>
-              );
-            })}
-          </span>
+                      {ring.weekly.available && ring.weekly.pct > 0 && (
+                        <path
+                          className={`quota-ring-arc quota-ring-arc-weekly lvl-${ring.weekly.level}`}
+                          d={WEEKLY_ARC_PATH}
+                          fill="none"
+                          strokeWidth="2.5"
+                          strokeLinecap="round"
+                          strokeDasharray={`${WEEKLY_ARC_LENGTH} ${WEEKLY_ARC_LENGTH + 10}`}
+                          strokeDashoffset={weeklyOffset}
+                        />
+                      )}
+                      <ProviderCenterLogo platform={ring.platform} />
+                    </svg>
+                  </span>
+                );
+              })}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -301,8 +321,8 @@ export const QuotaPanel: React.FC<Props> = ({
             <div className="muted-xs">
               {tr(
                 lang,
-                "未检测到平台额度（支持 Claude 上报、Codex 会话与 agy CLI）",
-                "No platform quotas detected (Claude report, Codex sessions, agy CLI)"
+                "暂未检测到平台额度（仅自动显示本机已接入的平台）",
+                "No platform quotas detected yet (only platforms active on this machine are shown)"
               )}
             </div>
           ) : (
@@ -326,7 +346,7 @@ export const QuotaPanel: React.FC<Props> = ({
                     {isClaude && claudeModNotice && (
                       <div className="quota-mod-note">{claudeModNotice}</div>
                     )}
-                    {isClaude && claudeMod?.error && !(claudeMod.installed && claudeMod.enabled) && (
+                    {isClaude && showClaudeModError && claudeMod?.error && (
                       <div className="quota-mod-err">{claudeMod.error}</div>
                     )}
                     {prov.groups.map((grp) => (
@@ -410,7 +430,7 @@ export const QuotaPanel: React.FC<Props> = ({
                           )}
                     </div>
                   )}
-                  {claudeMod?.error && !(claudeMod.installed && claudeMod.enabled) && (
+                  {showClaudeModError && claudeMod?.error && (
                     <div className="quota-mod-err">{claudeMod.error}</div>
                   )}
                 </div>

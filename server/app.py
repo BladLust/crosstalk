@@ -1446,6 +1446,15 @@ def create_app() -> FastAPI:
     @app.get("/api/quota/claude/mod")
     def claude_mod_status() -> dict[str, Any]:
         """Whether the crosstalk-quota mod is installed, which feeds the Claude quota with no model call."""
+        if not quota.is_quota_enabled():
+            return {
+                "plugin": claude_mod.PLUGIN_ID,
+                "installed": False,
+                "enabled": False,
+                "cli": None,
+                "error": None,
+                "install_command": claude_mod.install_command(),
+            }
         return claude_mod.status()
 
     @app.post("/api/quota/claude/mod/install")

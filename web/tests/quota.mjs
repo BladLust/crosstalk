@@ -13,6 +13,7 @@ const {
   deriveMemberContextSummary,
   deriveMemberQuotaSummary,
   extractWeeklyRingQuotas,
+  filterVisibleWeeklyRings,
   findDueQuotaRefreshPlan,
   formatCompactTokens,
   formatResetCountdown,
@@ -435,8 +436,35 @@ test("QuotaPanel renders Claude mod Install button, Installed badge, and setup c
   assert.match(installedHtml, /quota-mod-badge is-installed/);
   assert.match(installedHtml, /已接入/);
 
-  // Brand-new user with empty providers still sees Claude setup card + Install mod button
-  const emptyWithModHtml = renderToStaticMarkup(
+  // User WITHOUT Claude CLI, mod, or Claude member sees NO Claude setup card, NO error, and NO dead rings
+  const noClaudeHtml = renderToStaticMarkup(
+    React.createElement(QuotaPanel, {
+      snapshot: { fetched_at: "2026-12-20T07:40:00Z", cache_ttl_seconds: 60, providers: [sampleSnapshot.providers[1]] },
+      status: "ready",
+      error: null,
+      refreshing: false,
+      isCompact: false,
+      nowMs: now,
+      onRefresh: noop,
+      activePlatforms: ["codex"],
+      claudeMod: {
+        plugin: "crosstalk-quota@crosstalk",
+        installed: false,
+        enabled: false,
+        cli: null,
+        error: "找不到 claude CLI",
+        install_command: "claude plugin install crosstalk-quota@crosstalk",
+      },
+    })
+  );
+  assert.doesNotMatch(noClaudeHtml, /quota-provider-setup/);
+  assert.doesNotMatch(noClaudeHtml, /quota-mod-err/);
+  assert.doesNotMatch(noClaudeHtml, /data-provider="claude"/);
+  assert.doesNotMatch(noClaudeHtml, /data-provider="antigravity"/);
+  assert.match(noClaudeHtml, /data-provider="codex"/);
+
+  // User WITH local Claude CLI (before first turn) sees Claude setup card + Install mod button without dead header ring
+  const localCliHtml = renderToStaticMarkup(
     React.createElement(QuotaPanel, {
       snapshot: { fetched_at: "2026-12-20T07:40:00Z", cache_ttl_seconds: 60, providers: [] },
       status: "ready",
@@ -449,12 +477,72 @@ test("QuotaPanel renders Claude mod Install button, Installed badge, and setup c
         plugin: "crosstalk-quota@crosstalk",
         installed: false,
         enabled: false,
-        cli: null,
+        cli: "/usr/local/bin/claude",
         error: null,
         install_command: "claude plugin install crosstalk-quota@crosstalk",
       },
     })
   );
-  assert.match(emptyWithModHtml, /quota-provider-setup/);
-  assert.match(emptyWithModHtml, />安装 mod</);
+  assert.match(localCliHtml, /quota-provider-setup/);
+  assert.match(localCliHtml, />安装 mod</);
+  assert.doesNotMatch(localCliHtml, /quota-rings/);
+
+  // User WITH a joined Claude member but no local claude CLI sees setup card + dimmed ring, and NO red CLI error
+  const remoteClaudeMemberHtml = renderToStaticMarkup(
+    React.createElement(QuotaPanel, {
+      snapshot: { fetched_at: "2026-12-20T07:40:00Z", cache_ttl_seconds: 60, providers: [sampleSnapshot.providers[0]] },
+      status: "ready",
+      error: null,
+      refreshing: false,
+      isCompact: false,
+      nowMs: now,
+      onRefresh: noop,
+      activePlatforms: ["antigravity", "claude"],
+      claudeMod: {
+        plugin: "crosstalk-quota@crosstalk",
+        installed: false,
+        enabled: false,
+        cli: null,
+        error: "找不到 claude CLI",
+        install_command: "claude plugin install crosstalk-quota@crosstalk",
+      },
+    })
+  );
+  assert.match(remoteClaudeMemberHtml, /quota-provider-setup/);
+  assert.match(remoteClaudeMemberHtml, />安装 mod</);
+  assert.doesNotMatch(remoteClaudeMemberHtml, /quota-mod-err/);
+  assert.match(remoteClaudeMemberHtml, /data-provider="antigravity"/);
+  assert.match(remoteClaudeMemberHtml, /data-provider="claude"/);
+  assert.doesNotMatch(remoteClaudeMemberHtml, /data-provider="codex"/);
+
+  // filterVisibleWeeklyRings keeps only available, active, or mod-installed platforms
+  const onlyCodexRings = filterVisibleWeeklyRings(
+    extractWeeklyRingQuotas({ ...sampleSnapshot, providers: [sampleSnapshot.providers[1]] }, now),
+    { activePlatforms: ["codex"], claudeModInstalled: false }
+  );
+  assert.deepEqual(onlyCodexRings.map((r) => r.platform), ["codex"]);
+
+  const twoPlatformRings = filterVisibleWeeklyRings(
+    extractWeeklyRingQuotas(
+      { ...sampleSnapshot, providers: [sampleSnapshot.providers[1], sampleSnapshot.providers[2]] },
+      now
+    ),
+    { activePlatforms: ["claude", "codex"], claudeModInstalled: true }
+  );
+  assert.deepEqual(twoPlatformRings.map((r) => r.platform), ["claude", "codex"]);
+
+  // Zero platforms available & zero active members omits quota-rings cleanly
+  const emptyNoneHtml = renderToStaticMarkup(
+    React.createElement(QuotaPanel, {
+      snapshot: { fetched_at: "2026-12-20T07:40:00Z", cache_ttl_seconds: 60, providers: [] },
+      status: "ready",
+      error: null,
+      refreshing: false,
+      isCompact: false,
+      nowMs: now,
+      onRefresh: noop,
+    })
+  );
+  assert.doesNotMatch(emptyNoneHtml, /quota-rings/);
+  assert.match(emptyNoneHtml, /暂未检测到平台额度/);
 });

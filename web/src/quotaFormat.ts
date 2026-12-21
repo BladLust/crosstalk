@@ -431,6 +431,36 @@ export function extractWeeklyRingQuotas(
   });
 }
 
+export interface VisibleRingOptions {
+  activePlatforms?: Iterable<string>;
+  claudeModInstalled?: boolean;
+}
+
+/**
+ * Keep only quota rings relevant to the user so missing platform subscriptions never show dead gray rings:
+ * - Any platform with live quota data, OR
+ * - Any platform currently joined in the active room, OR
+ * - Claude once the user has explicitly installed the crosstalk-quota mod.
+ */
+export function filterVisibleWeeklyRings(
+  rings: WeeklyRingQuota[],
+  opts?: VisibleRingOptions
+): WeeklyRingQuota[] {
+  const active = new Set<string>();
+  if (opts?.activePlatforms) {
+    for (const p of opts.activePlatforms) {
+      const norm = normalizePlatformKey(p);
+      if (norm) active.add(norm);
+    }
+  }
+  return rings.filter((ring) => {
+    if (ring.available) return true;
+    if (active.has(ring.platform)) return true;
+    if (ring.platform === "claude" && opts?.claudeModInstalled) return true;
+    return false;
+  });
+}
+
 export function formatQuotaCollapsedSummary(
   snapshot: QuotaSnapshot | null,
   nowMs: number = Date.now()
