@@ -6,6 +6,7 @@ import { handleColor, MessageItem, setHumanHandle } from "./components/MessageIt
 import { QuotaPanel } from "./components/QuotaPanel";
 import { SearchDrawer, type SearchTab } from "./components/SearchDrawer";
 import { SettingsModal } from "./components/SettingsModal";
+import { UpdatesModal } from "./components/UpdatesModal";
 import {
   applyListBackspace,
   applyListTab,
@@ -96,6 +97,8 @@ export const App: React.FC = () => {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchInitialTab, setSearchInitialTab] = useState<SearchTab>("chat");
   const [searchRefreshTick, setSearchRefreshTick] = useState(0);
+  const [updatesOpen, setUpdatesOpen] = useState(false);
+  const [updatesAheadCount, setUpdatesAheadCount] = useState(0);
   const [quotaSnapshot, setQuotaSnapshot] = useState<QuotaSnapshot | null>(null);
   const [quotaStatus, setQuotaStatus] = useState<"loading" | "ready" | "error">("loading");
   const [quotaError, setQuotaError] = useState<string | null>(null);
@@ -223,6 +226,7 @@ export const App: React.FC = () => {
   searchOpenRef.current = searchOpen;
   const searchTriggerRef = useRef<HTMLButtonElement | null>(null);
   const reportsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const updatesTriggerRef = useRef<HTMLButtonElement | null>(null);
   const activeSearchTriggerRef = useRef<HTMLButtonElement | null>(null);
   const quotaAbortRef = useRef<AbortController | null>(null);
   const quotaReqSeqRef = useRef(0);
@@ -2371,6 +2375,36 @@ export const App: React.FC = () => {
           </div>
           {!renameRoomOpen && (
             <div className="room-header-actions">
+              <button
+                ref={updatesTriggerRef}
+                type="button"
+                className={`btn-ghost-xs updates-trigger-btn ${updatesAheadCount > 0 ? "has-updates" : ""}`}
+                onClick={() => setUpdatesOpen(true)}
+                title={tr(
+                  lang,
+                  "查看近期更新说明并检查新版本（不会自动更新）",
+                  "View recent updates and check for new commits (no auto-update)"
+                )}
+              >
+                <svg
+                  className="updates-trigger-icon"
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.1"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 3l1.9 5.3L19 10l-5.1 1.7L12 17l-1.9-5.3L5 10l5.1-1.7L12 3z" />
+                </svg>
+                <span>{tr(lang, "更新", "Updates")}</span>
+                {updatesAheadCount > 0 && (
+                  <span className="updates-ahead-pill">+{updatesAheadCount}</span>
+                )}
+              </button>
               {roomDetail && (
                 <button
                   ref={searchTriggerRef}
@@ -2881,6 +2915,18 @@ export const App: React.FC = () => {
           </div>
         </footer>
       </main>
+
+      {/* Updates & Changelog Modal */}
+      <UpdatesModal
+        open={updatesOpen}
+        triggerRef={updatesTriggerRef}
+        onClose={() => setUpdatesOpen(false)}
+        onRemoteChecked={(remote) => {
+          if (!remote.error) {
+            setUpdatesAheadCount(remote.ahead_count);
+          }
+        }}
+      />
 
       {/* Room Search (Chat / Files & Reports / Date Calendar) Modal */}
       <SearchDrawer

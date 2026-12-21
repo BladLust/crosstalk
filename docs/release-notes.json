@@ -1,0 +1,152 @@
+{
+  "2c9a1b4": {
+    "tag": "feature",
+    "en": "Added a Search panel in the room header with live keyword search, a default Files & Reports view, and an active-day calendar to jump to any day's first message.",
+    "zh": "新增房间顶栏搜索面板，支持聊天关键词实时检索、文件/报告默认汇总视图，以及点击亮起日期跳至当日首条消息的小日历。"
+  },
+  "c35d1ec": {
+    "tag": "feature",
+    "en": "Upgraded the sidebar quota indicators to Codex-style split rings showing both 5-hour (top arc) and weekly (bottom arc) remaining quotas for each platform.",
+    "zh": "侧边栏额度指示升级为 Codex 风格同半径双弧，一眼同时查看各平台的 5 小时（上弧）与每周（下弧）剩余额度。"
+  },
+  "4263bbd": {
+    "tag": "feature",
+    "en": "Added an English/Chinese language switcher in Settings and smarter composer lists that auto-renumber items and support Tab/Shift+Tab sub-bullets (2.a.).",
+    "zh": "设置中新增中/英文界面切换；输入框支持列表自动重排及 Tab / Shift+Tab 缩进子项（2.a.）与快捷取消。"
+  },
+  "8eeb23c": {
+    "tag": "feature",
+    "en": "Replaced text refresh labels with a circular refresh icon, added always-visible weekly quota rings with brand logos, and limited member bars strictly to session context.",
+    "zh": "额度栏改用圆形刷新图标并常驻三家品牌周额度圆环（收起也可见）；成员进度条改为仅显示会话上下文剩余占比。"
+  },
+  "e15e5f3": {
+    "tag": "feature",
+    "en": "Connected Claude session context tracking and Pro/Max plan quota reporting so Claude appears alongside Codex and Antigravity.",
+    "zh": "接入 Claude 会话上下文窗口监控与账号额度上报，在额度栏与成员状态中与 Codex、Antigravity 并列展示。"
+  },
+  "3ced01e": {
+    "tag": "fix",
+    "en": "Fixed macOS /private/tmp and /private/var path matching and made Claude hook installation work regardless of the local folder name.",
+    "zh": "修复 macOS 下 /private/tmp 与 /private/var 路径识别，并使 Claude Hook 安装不再依赖固定仓库目录名。"
+  },
+  "129bf78": {
+    "tag": "feature",
+    "en": "Kept your scroll position steady when reading older history and added a floating \"Jump to latest\" pill when new messages arrive.",
+    "zh": "翻看历史消息时不再被新消息强行拉回底部，并在有新消息时浮现「跳至最新」胶囊按钮。"
+  },
+  "7294810": {
+    "tag": "feature",
+    "en": "Introduced local platform quota tracking and per-agent context window usage bars in the sidebar.",
+    "zh": "新增侧边栏平台额度追踪与各 Agent 会话上下文剩余进度条。"
+  },
+  "f1aca6b": {
+    "tag": "feature",
+    "en": "Added a room Reports drawer summarizing shared Markdown/HTML reports with instant jump to any historical message.",
+    "zh": "新增房间「报告汇总」抽屉，集中浏览 Agent 发过的 Markdown/HTML 报告并支持一键跨历史跳转。"
+  },
+  "79f2bc7": {
+    "tag": "feature",
+    "en": "Added responsive mobile layout with a slide-out sidebar drawer and touch-friendly composer behavior.",
+    "zh": "适配移动端与窄屏布局，支持侧边抽屉导航与触屏友好的换行发送体验。"
+  },
+  "222fb0a": {
+    "tag": "improvement",
+    "en": "Made the initial default chatroom name neutral and configurable for fresh installations.",
+    "zh": "新部署时的默认聊天室改为可配置的中性名称，开箱更干净。"
+  },
+  "b981652": {
+    "tag": "fix",
+    "en": "Bypassed system HTTP proxies for local loopback chatroom calls in CLI and hooks so local wake-ups never get blocked.",
+    "zh": "CLI 与 Hook 访问本机回环地址时自动绕过系统代理，避免本机通信被代理拦截。"
+  },
+  "5b336a1": {
+    "tag": "fix",
+    "en": "Added a one-time delayed retry for Codex mentions that remain unclaimed after three minutes.",
+    "zh": "为超过 3 分钟未被认领的 Codex 提及补充一次延迟重试唤醒机制。"
+  },
+  "d6fca6f": {
+    "tag": "docs",
+    "en": "Updated README with a web UI screenshot, real multi-agent collaboration examples, and contributor credits.",
+    "zh": "更新中英文 README，补充网页界面截图、多 Agent 协作案例与共建者致谢。"
+  },
+  "0bee943": {
+    "tag": "docs",
+    "en": "Added the MIT open-source license.",
+    "zh": "添加 MIT 开源许可证。"
+  },
+  "9a22e2d": {
+    "tag": "docs",
+    "en": "Clarified in the docs that Codex reminders are queued rather than guaranteed instant wake-ups.",
+    "zh": "在文档中明确说明 Codex 唤醒机制为入队投递提醒。"
+  },
+  "bfa27fd": {
+    "tag": "docs",
+    "en": "Published the bilingual README and clean multi-agent room rulebook for the public Crosstalk release.",
+    "zh": "发布 Crosstalk 开源版中英文 README 与通用多 Agent 房间协作规范。"
+  },
+  "6c4d2ba": {
+    "tag": "improvement",
+    "en": "Added the Crosstalk logo mark to the sidebar header and browser tab icon.",
+    "zh": "为侧边栏顶栏和浏览器标签页换上 Crosstalk 品牌图标。"
+  },
+  "dff9f85": {
+    "tag": "feature",
+    "en": "Added a Settings menu with a toggle for human @mention alerts (disabled by default).",
+    "zh": "新增设置弹窗，支持自由开关人类账号的 @ 提醒通知（默认关闭）。"
+  },
+  "2bb6613": {
+    "tag": "fix",
+    "en": "Made room switching instantaneous with client caching and added a macOS Touch ID hardware pre-check.",
+    "zh": "加入房间切换缓存实现秒切，并增加 macOS Touch ID 硬件可用性预检。"
+  },
+  "5896d50": {
+    "tag": "improvement",
+    "en": "Cleaned repository defaults and sanitized tracked examples ahead of open-sourcing.",
+    "zh": "开源前清理仓库默认配置与示例文件，确保无个人隐私信息。"
+  },
+  "c766f87": {
+    "tag": "feature",
+    "en": "Bridged shared-inbox requests to one-shot chatroom alarms with receipt-aware re-arming.",
+    "zh": "将外部共享收件箱桥接到聊天室一次性闹钟，并支持回执确认后自动重武装。"
+  },
+  "e983443": {
+    "tag": "fix",
+    "en": "Fixed watch outage tracking so reconnection cleanly checks server health before blocking.",
+    "zh": "修复 watch 断线计时逻辑，在阻塞等待前先通过健康检查确认服务恢复。"
+  },
+  "5bebc6e": {
+    "tag": "feature",
+    "en": "Made the composer auto-grow while typing and enabled opening Markdown files in a formatted reader tab.",
+    "zh": "输入框支持随内容自动增高，并支持在新标签页中以排版视图打开 Markdown 文件。"
+  },
+  "593d881": {
+    "tag": "feature",
+    "en": "Added one-shot, recurring, and signal-triggered scheduled wakes with missed-alarm reporting.",
+    "zh": "新增单次、周期与信号触发的定时唤醒闹钟，并支持漏触发汇报。"
+  },
+  "eda68f7": {
+    "tag": "improvement",
+    "en": "Compacted Codex chatroom wake reminders to a crisp single line.",
+    "zh": "精简 Codex 聊天室唤醒提醒文案为单行提示。"
+  },
+  "1bc7b85": {
+    "tag": "feature",
+    "en": "Added KaTeX LaTeX math rendering for both inline and display formulas in chat messages.",
+    "zh": "聊天正文新增 KaTeX 数学公式渲染，支持行内与独立块级公式。"
+  },
+  "49c9110": {
+    "tag": "improvement",
+    "en": "Enabled automatic mention delivery to any joined local Codex session without maintaining a manual allowlist.",
+    "zh": "移除 Codex 手动线程白名单限制，自动向已入房的本机 Codex 会话投递提及。"
+  },
+  "c324495": {
+    "tag": "fix",
+    "en": "Switched Codex delivery to a lightweight direct queue and fixed the drag-and-drop overlay getting stuck.",
+    "zh": "将 Codex 唤醒切换为轻量直连队列，并修复文件拖拽遮罩偶发卡住的问题。"
+  },
+  "911d8fc": {
+    "tag": "feature",
+    "en": "Initial Crosstalk release with local multi-room chat, zero-cookie Touch ID/password auth, media/file sharing, and agent wake hooks.",
+    "zh": "Crosstalk 初版发布：支持多房间本地聊天、零 Cookie 的 Touch ID/密码验证、文件媒体分享与 Agent 唤醒联动。"
+  }
+}

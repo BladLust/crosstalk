@@ -5,7 +5,9 @@ import type {
   ChatMessage,
   ClaudeModStatus,
   HumanAlert,
+  LocalUpdatesResponse,
   QuotaSnapshot,
+  RemoteUpdatesCheckResponse,
   RoomCalendarResponse,
   RoomMember,
   RoomReportsResponse,
@@ -64,6 +66,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ confirm: true }),
     }),
+  getLocalUpdates: (limit = 15, signal?: AbortSignal) =>
+    req<LocalUpdatesResponse>(
+      `/api/updates?limit=${encodeURIComponent(String(limit))}`,
+      signal ? { signal } : undefined
+    ),
+  checkRemoteUpdates: (limit = 30, signal?: AbortSignal) =>
+    req<RemoteUpdatesCheckResponse>(
+      `/api/updates/check?limit=${encodeURIComponent(String(limit))}`,
+      { method: "POST", ...(signal ? { signal } : {}) }
+    ),
   updateSettings: (payload: Partial<Pick<AppSettings, "human_mention_alerts_enabled" | "language">>) =>
     req<AppSettings>("/api/settings", {
       method: "PATCH",

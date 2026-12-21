@@ -249,3 +249,32 @@ export interface ClaudeModStatus {
   error: string | null;
   install_command: string;
 }
+
+export interface UpdateCommitItem {
+  sha: string;
+  date: string;
+  tag: "feature" | "fix" | "docs" | "improvement" | string;
+  note_en: string;
+  note_zh: string;
+  subject: string;
+  installed: boolean;
+}
+
+export interface LocalUpdatesResponse {
+  available: boolean;
+  current_sha: string | null;
+  branch: string | null;
+  remote_ref: string | null;
+  installed: UpdateCommitItem[];
+  error: string | null;
+}
+
+export interface RemoteUpdatesCheckResponse {
+  checked_at: string;
+  remote_ref: string | null;
+  remote_sha: string | null;
+  ahead_count: number;
+  up_to_date: boolean;
+  uninstalled: UpdateCommitItem[];
+  error: string | null;
+}

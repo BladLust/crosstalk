@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import alarms, auth, claude_mod, codex_queue, config, db, macos, mentions, quota
+from . import alarms, auth, claude_mod, codex_queue, config, db, macos, mentions, quota, updates
 from .events import broker
 
 ROOM_SLUG_RE = config.ROOM_SLUG_RE
@@ -764,6 +764,16 @@ def create_app() -> FastAPI:
             "soft_zh_chars": config.SOFT_MESSAGE_ZH_CHARS,
             "soft_en_words": config.SOFT_MESSAGE_EN_WORDS,
         }
+
+    @app.get("/api/updates")
+    def get_local_updates(limit: int = Query(default=15, ge=1, le=50)) -> dict[str, Any]:
+        """Instantaneous local git commit changelog (zero network I/O)."""
+        return updates.get_local_updates(limit=limit)
+
+    @app.post("/api/updates/check")
+    async def check_remote_updates(limit: int = Query(default=30, ge=1, le=100)) -> dict[str, Any]:
+        """Non-destructive remote update check (git fetch only; never pulls or modifies files)."""
+        return await asyncio.to_thread(updates.check_remote_updates, limit=limit)
 
     @app.get("/api/auth/status")
     def auth_status() -> dict[str, Any]:
@@ -2122,7 +2132,6 @@ def create_app() -> FastAPI:
             "days": days,
         }
 
-
     @app.get("/api/rooms/{slug}/human-messages")
     def list_room_human_message_seqs(slug: str) -> dict[str, Any]:
         with db.db_session() as conn:
@@ -2142,7 +2151,6 @@ def create_app() -> FastAPI:
             "room": room_row["slug"],
             "seqs": [int(r["seq"]) for r in rows],
         }
-
 
     @app.post("/api/rooms/{slug}/messages")
     def agent_send_message(

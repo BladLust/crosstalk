@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+from server import updates
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test Bot")
+    _git(repo, "config", "user.email", "test@example.com")
+
+
+def test_parse_commit_release_notes_trailers():
+    body = (
+        "Technical details here.\n\n"
+        "Release-Note-EN: Added instant update checking.\n"
+        "Release-Note-ZH: 新增秒开更新检查弹窗。\n"
+    )
+    en, zh = updates.parse_commit_release_notes(body)
+    assert en == "Added instant update checking."
+    assert zh == "新增秒开更新检查弹窗。"
+
+    single_en, single_zh = updates.parse_commit_release_notes("Release-Note: One-line summary")
+    assert single_en == "One-line summary"
+    assert single_zh == "One-line summary"
+
+
+def test_local_updates_and_non_destructive_remote_check(tmp_path: Path):
+    origin = tmp_path / "origin.git"
+    upstream_work = tmp_path / "upstream_work"
+    local_repo = tmp_path / "local_repo"
+
+    _git(tmp_path, "init", "--bare", str(origin))
+    _init_repo(upstream_work)
+    _git(upstream_work, "remote", "add", "origin", str(origin))
+
+    # Commit 1: base commit with note in docs/release-notes.json
+    (upstream_work / "app.txt").write_text("v1\n", encoding="utf-8")
+    _git(upstream_work, "add", "app.txt")
+    _git(upstream_work, "commit", "-m", "feat(core): initial version")
+    sha1 = _git(upstream_work, "rev-parse", "--short=7", "HEAD")
+
+    (upstream_work / "docs").mkdir()
+    (upstream_work / "docs" / "release-notes.json").write_text(
+        json.dumps({sha1: {"tag": "feature", "en": "First release.", "zh": "首个版本。"}}),
+        encoding="utf-8",
+    )
+    _git(upstream_work, "add", "docs/release-notes.json")
+    _git(
+        upstream_work,
+        "commit",
+        "-m",
+        "docs: add release notes\n\nRelease-Note-EN: Added curated changelog notes.\nRelease-Note-ZH: 补充人类可读更新说明。",
+    )
+    _git(upstream_work, "push", "-u", "origin", "main")
+
+    # Clone into local_repo (at Commit 2)
+    _git(tmp_path, "clone", str(origin), str(local_repo))
+    local_head_before = _git(local_repo, "rev-parse", "HEAD")
+
+    # Local check returns installed commits immediately without touching remote
+    local_res = updates.get_local_updates(repo_dir=local_repo, limit=10)
+    assert local_res["available"] is True
+    assert local_res["branch"] == "main"
+    assert len(local_res["installed"]) == 2
+    assert local_res["installed"][0]["note_en"] == "Added curated changelog notes."
+    assert local_res["installed"][0]["note_zh"] == "补充人类可读更新说明。"
+    assert local_res["installed"][1]["note_en"] == "First release."
+    assert local_res["installed"][1]["note_zh"] == "首个版本。"
+
+    # Push 2 new commits to origin from upstream_work (NOT pulled into local_repo!)
+    (upstream_work / "app.txt").write_text("v2\n", encoding="utf-8")
+    _git(upstream_work, "add", "app.txt")
+    _git(
+        upstream_work,
+        "commit",
+        "-m",
+        "feat(ui): bright update badge\n\nRelease-Note-EN: Added bright update indicator.\nRelease-Note-ZH: 新增高亮更新角标。",
+    )
+    (upstream_work / "app.txt").write_text("v3\n", encoding="utf-8")
+    _git(upstream_work, "add", "app.txt")
+    _git(upstream_work, "commit", "-m", "fix(sync): stabilize websocket reconnect")
+    _git(upstream_work, "push", "origin", "main")
+
+    # Remote check must report 2 uninstalled commits ahead AND never auto-pull or alter HEAD/working tree
+    remote_res = updates.check_remote_updates(repo_dir=local_repo, limit=10)
+    assert remote_res["error"] is None
+    assert remote_res["up_to_date"] is False
+    assert remote_res["ahead_count"] == 2
+    assert len(remote_res["uninstalled"]) == 2
+    assert remote_res["uninstalled"][0]["installed"] is False
+    assert remote_res["uninstalled"][0]["tag"] == "fix"
+    assert remote_res["uninstalled"][0]["note_en"] == "Stabilize websocket reconnect"
+    assert remote_res["uninstalled"][1]["note_en"] == "Added bright update indicator."
+    assert remote_res["uninstalled"][1]["note_zh"] == "新增高亮更新角标。"
+
+    # Strictly verify NO auto-update happened
+    assert _git(local_repo, "rev-parse", "HEAD") == local_head_before
+    assert (local_repo / "app.txt").read_text(encoding="utf-8") == "v1\n"
+
+
+def test_updates_http_endpoints(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from server import config
+    from server.app import create_app
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "data" / "chatroom.db")
+    monkeypatch.setattr(config, "ROOMS_DIR", tmp_path / "rooms")
+
+    monkeypatch.setattr(
+        updates,
+        "get_local_updates",
+        lambda limit=15: {
+            "available": True,
+            "current_sha": "c35d1ec",
+            "branch": "main",
+            "remote_ref": "origin/main",
+            "installed": [],
+            "error": None,
+        },
+    )
+    monkeypatch.setattr(
+        updates,
+        "check_remote_updates",
+        lambda limit=30: {
+            "checked_at": "2026-12-21T13:45:00Z",
+            "remote_ref": "origin/main",
+            "remote_sha": "abc1234",
+            "ahead_count": 1,
+            "up_to_date": False,
+            "uninstalled": [],
+            "error": None,
+        },
+    )
+
+    with TestClient(create_app()) as tc:
+        r1 = tc.get("/api/updates?limit=5")
+        assert r1.status_code == 200
+        assert r1.json()["current_sha"] == "c35d1ec"
+
+        r2 = tc.post("/api/updates/check?limit=10")
+        assert r2.status_code == 200
+        assert r2.json()["ahead_count"] == 1
+        assert r2.json()["up_to_date"] is False
