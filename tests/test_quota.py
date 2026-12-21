@@ -1354,3 +1354,100 @@ def test_rolled_back_cross_room_rename_does_not_suppress_committed_status_sse(
     by_id = {m["conv_id"]: m for m in general_updates[0]["members"]}
     assert by_id[codex_uuid]["status"] == "busy"
     assert by_id["multi-agent"]["handle"] == "MultiBot"
+
+
+def test_antigravity_transcript_auto_context_and_symlink_safety(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    brain_root = tmp_path / "agy_brain"
+    local_uuid = "239fceb4-ca46-46dd-93b3-634138936d77"
+    unknown_model_uuid = "239fceb4-ca46-46dd-93b3-634138936d78"
+    symlink_uuid = "239fceb4-ca46-46dd-93b3-634138936d79"
+    monkeypatch.setenv("CHATROOM_AGY_BRAIN_DIR", str(brain_root))
+    monkeypatch.delenv("CHATROOM_AGY_CONTEXT_LIMIT", raising=False)
+    quota.clear_caches()
+
+    # Valid Gemini 4 Neon transcript -> 512K (524,288) context window
+    logs_dir = brain_root / local_uuid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    (logs_dir / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "hello"}),
+                json.dumps(
+                    {
+                        "step_index": 2,
+                        "type": "PLANNER_RESPONSE",
+                        "model": "gemini-4-neon-xhigh",
+                        "input_tokens": 12288,
+                        "cache_read_tokens": 250000,
+                        "output_tokens": 500,
+                        "created_at": "2026-12-21T13:00:00Z",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Unknown 3P model without override -> used_tokens kept, limit/remaining_pct remain None (never guesses 1M)
+    unk_dir = brain_root / unknown_model_uuid / ".system_generated" / "logs"
+    unk_dir.mkdir(parents=True)
+    (unk_dir / "transcript.jsonl").write_text(
+        json.dumps(
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "claude-opus-5-5-high",
+                "input_tokens": 50000,
+                "cache_read_tokens": 10000,
+                "created_at": "2026-12-21T13:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Symlink escaping brain_root must be ignored
+    outside = tmp_path / "outside_transcript.jsonl"
+    outside.write_text(
+        json.dumps({"model": "gemini-4-neon-high", "input_tokens": 100, "cache_read_tokens": 0}) + "\n",
+        encoding="utf-8",
+    )
+    sym_dir = brain_root / symlink_uuid / ".system_generated" / "logs"
+    sym_dir.mkdir(parents=True)
+    (sym_dir / "transcript.jsonl").symlink_to(outside)
+
+    for cid, handle in [
+        (local_uuid, "NeonBot"),
+        (unknown_model_uuid, "ThirdPartyBot"),
+        (symlink_uuid, "SymBot"),
+    ]:
+        r = client.post(
+            "/api/rooms/General/join",
+            json={"conv_id": cid, "handle": handle, "platform": "antigravity"},
+        )
+        assert r.status_code == 200
+
+    members = client.get("/api/rooms/General").json()["members"]
+    by_id = {m["conv_id"]: m for m in members}
+
+    neon_usage = by_id[local_uuid]["token_usage"]
+    assert neon_usage is not None
+    assert neon_usage["source"] == "agy_transcript"
+    assert neon_usage["used_tokens"] == 262288
+    assert neon_usage["limit_tokens"] == 524288
+    assert neon_usage["remaining_tokens"] == 262000
+    assert neon_usage["remaining_pct"] == 50.0
+    assert neon_usage["model"] == "gemini-4-neon-xhigh"
+
+    tp_usage = by_id[unknown_model_uuid]["token_usage"]
+    assert tp_usage is not None
+    assert tp_usage["used_tokens"] == 60000
+    assert tp_usage["limit_tokens"] is None
+    assert tp_usage["remaining_pct"] is None
+
+    assert by_id[symlink_uuid]["token_usage"] is None

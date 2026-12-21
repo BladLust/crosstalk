@@ -173,5 +173,7 @@ test("English mode renders QUOTA, Settings language switcher, BoardBar, and comp
     },
     "en"
   );
-  assert.equal(ctxEn.label, "Context 75%");
+  assert.equal(ctxEn.label, "Context 25%");
+  assert.equal(ctxEn.detail, "100k/400k");
+  assert.equal(ctxEn.level, "ok");
 });

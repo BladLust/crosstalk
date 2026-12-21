@@ -13,6 +13,7 @@ const {
   deriveMemberContextSummary,
   deriveMemberQuotaSummary,
   extractWeeklyRingQuotas,
+  findDueQuotaRefreshPlan,
   formatCompactTokens,
   formatResetCountdown,
   quotaLevel,
@@ -179,12 +180,12 @@ test("member usage bars strictly show per-session context % and never fall back 
     source: "codex_session",
   });
   assert.equal(codexCtx.kind, "context");
-  assert.equal(codexCtx.label, "上下文剩 66%");
-  assert.equal(codexCtx.detail, "170k/258k");
+  assert.equal(codexCtx.label, "上下文已用 34%");
+  assert.equal(codexCtx.detail, "88.5k/258k");
   assert.equal(codexCtx.level, "ok");
 
-  // 0% remaining context is still shown (not treated as falsy)
-  const emptyCtx = deriveMemberContextSummary({
+  // 100% occupied (0% remaining) shows full red bar
+  const fullCtx = deriveMemberContextSummary({
     used_tokens: 400000,
     limit_tokens: 400000,
     remaining_tokens: 0,
@@ -193,9 +194,26 @@ test("member usage bars strictly show per-session context % and never fall back 
     updated_at: "2026-12-20T07:39:00Z",
     source: "reported",
   });
-  assert.equal(emptyCtx.kind, "context");
-  assert.equal(emptyCtx.label, "上下文剩 0%");
-  assert.equal(emptyCtx.level, "low");
+  assert.equal(fullCtx.kind, "context");
+  assert.equal(fullCtx.label, "上下文已用 100%");
+  assert.equal(fullCtx.detail, "400k/400k");
+  assert.equal(fullCtx.pct, 100);
+  assert.equal(fullCtx.level, "low");
+
+  // 75% occupied (25% remaining) shifts bar color to amber (warn)
+  const warnCtx = deriveMemberContextSummary({
+    used_tokens: 300000,
+    limit_tokens: 400000,
+    remaining_tokens: 100000,
+    remaining_pct: 25,
+    model: "Claude",
+    updated_at: "2026-12-20T07:39:00Z",
+    source: "reported",
+  });
+  assert.equal(warnCtx.label, "上下文已用 75%");
+  assert.equal(warnCtx.detail, "300k/400k");
+  assert.equal(warnCtx.pct, 75);
+  assert.equal(warnCtx.level, "warn");
 
   // Agent without context percentage MUST return null even when local platform quota is available
   assert.equal(deriveMemberQuotaSummary("antigravity", "local", null, sampleSnapshot, now), null);
@@ -321,6 +339,50 @@ test("QuotaPanel renders compact 额度 header with 3 split-ring dual-arc (top 5
   );
   assert.match(errorHtml, /HTTP 503/);
   assert.match(errorHtml, /重试/);
+});
+
+test("findDueQuotaRefreshPlan identifies expired reset_times and earliest upcoming due timestamp", () => {
+  const beforeAll = Date.parse("2026-12-20T07:40:00Z");
+  const plan1 = findDueQuotaRefreshPlan(sampleSnapshot, beforeAll);
+  assert.deepEqual(plan1.dueKeys, []);
+  assert.equal(plan1.nextDueMs, Date.parse("2026-12-20T08:31:00Z"));
+
+  const afterFirstDue = Date.parse("2026-12-20T08:32:00Z");
+  const plan2 = findDueQuotaRefreshPlan(sampleSnapshot, afterFirstDue);
+  assert.deepEqual(plan2.dueKeys, ["antigravity:gemini-5h:2026-12-20T08:31:00Z"]);
+  assert.equal(plan2.nextDueMs, Date.parse("2026-12-20T11:30:00Z"));
+});
+
+test("deriveMemberContextSummary formats agy_transcript source label in ZH and EN", () => {
+  const zh = deriveMemberContextSummary(
+    {
+      used_tokens: 262144,
+      limit_tokens: 524288,
+      remaining_tokens: 262144,
+      remaining_pct: 50,
+      model: "gemini-4-neon-xhigh",
+      updated_at: "2026-12-21T13:00:00Z",
+      source: "agy_transcript",
+    },
+    "zh"
+  );
+  assert.equal(zh.label, "上下文已用 50%");
+  assert.match(zh.title, /Antigravity/);
+
+  const en = deriveMemberContextSummary(
+    {
+      used_tokens: 262144,
+      limit_tokens: 524288,
+      remaining_tokens: 262144,
+      remaining_pct: 50,
+      model: "gemini-4-neon-xhigh",
+      updated_at: "2026-12-21T13:00:00Z",
+      source: "agy_transcript",
+    },
+    "en"
+  );
+  assert.equal(en.label, "Context 50%");
+  assert.match(en.title, /512k window/);
 });
 
 test("QuotaPanel renders Claude mod Install button, Installed badge, and setup card when no Claude quota exists yet", () => {

@@ -25,7 +25,7 @@ import {
   SHORT_VIEWPORT_HEIGHT_PX,
   shouldSendOnEnter,
 } from "./mobile";
-import { deriveMemberContextSummary } from "./quotaFormat";
+import { deriveMemberContextSummary, findDueQuotaRefreshPlan } from "./quotaFormat";
 import {
   computeJumpWindow,
   countRefreshNewMessages,
@@ -221,6 +221,7 @@ export const App: React.FC = () => {
   const quotaRefreshingRef = useRef(false);
   const quotaSnapshotRef = useRef<QuotaSnapshot | null>(null);
   quotaSnapshotRef.current = quotaSnapshot;
+  const dueQuotaRefreshedRef = useRef<Set<string>>(new Set());
   const dragDepthRef = useRef(0);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -1214,6 +1215,60 @@ export const App: React.FC = () => {
       quotaAbortRef.current?.abort();
     };
   }, [loadAuth, loadSettings, loadRooms, loadAlerts, loadQuota, loadClaudeMod]);
+
+  // Trigger an immediate refresh whenever any quota bucket reaches its reset due time.
+  // Otherwise keep the normal periodic/manual refresh cadence unchanged.
+  useEffect(() => {
+    if (!quotaSnapshot) return;
+    let timerId: number | null = null;
+
+    const triggerIfDue = (): boolean => {
+      const plan = findDueQuotaRefreshPlan(quotaSnapshotRef.current, Date.now());
+      const freshDue = plan.dueKeys.filter((k) => !dueQuotaRefreshedRef.current.has(k));
+      if (freshDue.length > 0) {
+        if (document.visibilityState === "visible" && !quotaRefreshingRef.current) {
+          for (const k of freshDue) {
+            dueQuotaRefreshedRef.current.add(k);
+          }
+          void loadQuota({ refresh: true, syncMembers: true });
+        }
+        return true;
+      }
+      return false;
+    };
+
+    const scheduleNext = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      if (triggerIfDue()) return;
+      const plan = findDueQuotaRefreshPlan(quotaSnapshotRef.current, Date.now());
+      if (plan.nextDueMs === null) return;
+      const delayMs = Math.max(1000, Math.min(plan.nextDueMs - Date.now() + 1500, 2_147_000_000));
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        if (!triggerIfDue()) {
+          scheduleNext();
+        }
+      }, delayMs);
+    };
+
+    scheduleNext();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        scheduleNext();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [quotaSnapshot, loadQuota]);
+
 
   useEffect(() => {
     if (activeSlug) {

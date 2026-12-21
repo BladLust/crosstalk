@@ -46,6 +46,19 @@ _codex_session_lock = threading.Lock()
 # (resolved_root_str, conv_id_lower) -> (path | None, mtime_ns, size, parsed_context | None, checked_monotonic)
 _codex_session_cache: dict[tuple[str, str], tuple[Path | None, int, int, dict[str, Any] | None, float]] = {}
 
+_agy_session_lock = threading.Lock()
+# (resolved_root_str, conv_id_lower) -> (path | None, mtime_ns, size, parsed_context | None, checked_monotonic)
+_agy_session_cache: dict[tuple[str, str], tuple[Path | None, int, int, dict[str, Any] | None, float]] = {}
+
+_AGY_GEMINI_CONTEXT_LIMIT = 524_288  # Antigravity effective 512K context window before auto-compaction
+_AGY_512K_MODEL_PREFIXES = (
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-helium",
+    "gemini-pro-orchestrator",
+)
+
 
 def clear_caches() -> None:
     """Reset in-memory quota and session lookup caches (useful in tests)."""
@@ -55,6 +68,8 @@ def clear_caches() -> None:
         _quota_cache_monotonic = 0.0
     with _codex_session_lock:
         _codex_session_cache.clear()
+    with _agy_session_lock:
+        _agy_session_cache.clear()
 
 
 def is_quota_enabled() -> bool:
@@ -95,6 +110,32 @@ def codex_sessions_dir() -> Path | None:
     codex_home = os.environ.get("CODEX_HOME", "").strip()
     base = Path(codex_home).expanduser() if codex_home else (Path.home() / ".codex")
     return base / "sessions"
+
+
+def agy_brain_dir() -> Path | None:
+    if not is_quota_enabled():
+        return None
+    if "CHATROOM_AGY_BRAIN_DIR" in os.environ:
+        raw = os.environ["CHATROOM_AGY_BRAIN_DIR"].strip()
+        return Path(raw).expanduser() if raw else None
+    return Path.home() / ".gemini" / "antigravity" / "brain"
+
+
+def _agy_context_limit_for_model(model: str | None) -> int | None:
+    raw_override = os.environ.get("CHATROOM_AGY_CONTEXT_LIMIT", "").strip()
+    if raw_override:
+        try:
+            val = int(raw_override)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    m = (model or "").strip().lower()
+    if not m:
+        return None
+    if any(m.startswith(prefix) for prefix in _AGY_512K_MODEL_PREFIXES):
+        return _AGY_GEMINI_CONTEXT_LIMIT
+    return None
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -551,6 +592,125 @@ def lookup_codex_session_context(conv_id: str) -> dict[str, Any] | None:
         ctx, _ = _parse_codex_file_tail(path, st.st_mtime, need_ctx=True, need_rls=False)
         with _codex_session_lock:
             _codex_session_cache[key] = (path, st.st_mtime_ns, st.st_size, ctx, now_mono)
+        return dict(ctx) if ctx is not None else None
+    except Exception:
+        return None
+
+
+def parse_agy_transcript_tail_lines(
+    lines: list[bytes],
+    fallback_updated_at: str,
+) -> dict[str, Any] | None:
+    """Parse Antigravity transcript.jsonl tail lines (oldest->newest) for numeric context usage only."""
+    for raw_line in reversed(lines):
+        if b'"input_tokens"' not in raw_line:
+            continue
+        try:
+            obj = json.loads(raw_line.decode("utf-8", errors="ignore"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        inp = _non_negative_int(obj.get("input_tokens"))
+        if inp is None:
+            continue
+        cache_raw = obj.get("cache_read_tokens")
+        cache_read = _non_negative_int(cache_raw) if cache_raw is not None else 0
+        if cache_read is None:
+            cache_read = 0
+        used_tokens = inp + cache_read
+        model_raw = obj.get("model")
+        model = model_raw.strip()[:80] if isinstance(model_raw, str) and model_raw.strip() else None
+        event_ts = _normalize_iso(obj.get("created_at")) or fallback_updated_at
+        limit_tokens = _agy_context_limit_for_model(model)
+        if limit_tokens is not None and limit_tokens > 0:
+            remaining_tokens = max(0, limit_tokens - used_tokens)
+            remaining_pct = _clamp_pct((remaining_tokens / limit_tokens) * 100.0)
+        else:
+            remaining_tokens = None
+            remaining_pct = None
+        return {
+            "used_tokens": used_tokens,
+            "limit_tokens": limit_tokens,
+            "remaining_tokens": remaining_tokens,
+            "remaining_pct": remaining_pct,
+            "model": model,
+            "updated_at": event_ts,
+            "source": "agy_transcript",
+        }
+    return None
+
+
+def _parse_agy_transcript_tail(path: Path, mtime_sec: float) -> dict[str, Any] | None:
+    fallback_iso = _epoch_to_iso(mtime_sec) or db.utc_now_iso()
+    lines = _read_tail_lines(path, _CODEX_TAIL_INITIAL_BYTES)
+    ctx = parse_agy_transcript_tail_lines(lines, fallback_iso)
+    if ctx is None:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return None
+        if size > _CODEX_TAIL_INITIAL_BYTES:
+            lines = _read_tail_lines(path, _CODEX_TAIL_MAX_BYTES)
+            ctx = parse_agy_transcript_tail_lines(lines, fallback_iso)
+    return ctx
+
+
+def lookup_antigravity_session_context(conv_id: str) -> dict[str, Any] | None:
+    """Return auto-detected context usage for a local Antigravity conversation UUID, or None."""
+    try:
+        cid = conv_id.strip()
+        if not _UUID_RE.fullmatch(cid):
+            return None
+        brain_root = agy_brain_dir()
+        if brain_root is None or not brain_root.is_dir():
+            return None
+
+        resolved_root = brain_root.resolve()
+        key = (str(resolved_root), cid.lower())
+        now_mono = time.monotonic()
+
+        with _agy_session_lock:
+            cached = _agy_session_cache.get(key)
+
+        if cached is not None:
+            cached_path, cached_mtime_ns, cached_size, cached_ctx, checked_mono = cached
+            if cached_path is None:
+                if now_mono - checked_mono < _CODEX_MISSING_RECHECK_SECONDS:
+                    return None
+            else:
+                try:
+                    if not cached_path.is_symlink():
+                        resolved_path = cached_path.resolve()
+                        if _is_within(resolved_path, resolved_root):
+                            st = resolved_path.stat()
+                            if st.st_mtime_ns == cached_mtime_ns and st.st_size == cached_size:
+                                return dict(cached_ctx) if cached_ctx is not None else None
+                            ctx = _parse_agy_transcript_tail(resolved_path, st.st_mtime)
+                            with _agy_session_lock:
+                                _agy_session_cache[key] = (resolved_path, st.st_mtime_ns, st.st_size, ctx, now_mono)
+                            return dict(ctx) if ctx is not None else None
+                except OSError:
+                    pass
+
+        cand = brain_root / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if not cand.exists() or cand.is_symlink():
+            with _agy_session_lock:
+                _agy_session_cache[key] = (None, 0, 0, None, now_mono)
+            return None
+        try:
+            resolved_path = cand.resolve()
+            if not _is_within(resolved_path, resolved_root):
+                with _agy_session_lock:
+                    _agy_session_cache[key] = (None, 0, 0, None, now_mono)
+                return None
+            st = resolved_path.stat()
+        except OSError:
+            return None
+
+        ctx = _parse_agy_transcript_tail(resolved_path, st.st_mtime)
+        with _agy_session_lock:
+            _agy_session_cache[key] = (resolved_path, st.st_mtime_ns, st.st_size, ctx, now_mono)
         return dict(ctx) if ctx is not None else None
     except Exception:
         return None

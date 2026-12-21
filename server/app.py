@@ -109,13 +109,20 @@ def _db_token_usage(row: Any) -> dict[str, Any] | None:
 def _enrich_agent_dict(item: dict[str, Any]) -> dict[str, Any]:
     """Attach live local Codex session context outside DB_LOCK / SQLite transactions.
 
-    Only overrides auto-sampled Codex context when the DB has a complete reported
+    Only overrides auto-sampled local session context when the DB has a complete reported
     percentage (remaining_pct != None) whose timestamp is strictly newer.
     """
-    if item.get("platform") != "codex" or item.get("host_id") != "local":
+    if item.get("host_id") != "local":
         return item
+    plat = str(item.get("platform") or "").strip().lower()
+    conv_id = str(item.get("conv_id") or "")
     try:
-        auto_usage = quota.lookup_codex_session_context(str(item.get("conv_id") or ""))
+        if plat == "codex":
+            auto_usage = quota.lookup_codex_session_context(conv_id)
+        elif plat in {"antigravity", "agy"}:
+            auto_usage = quota.lookup_antigravity_session_context(conv_id)
+        else:
+            return item
     except Exception:
         auto_usage = None
     if auto_usage is None:

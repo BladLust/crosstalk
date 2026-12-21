@@ -187,22 +187,27 @@ export function deriveMemberContextSummary(
     return null;
   }
   const isEn = lang === "en";
-  const pct = clampPct(tokenUsage.remaining_pct);
-  const hasExact =
-    tokenUsage.remaining_tokens != null &&
+  const remainingPct = clampPct(tokenUsage.remaining_pct);
+  const hasExactUsed =
+    tokenUsage.used_tokens != null &&
     tokenUsage.limit_tokens != null &&
     tokenUsage.limit_tokens > 0;
-  const detail = hasExact
-    ? `${formatCompactTokens(tokenUsage.remaining_tokens!)}/${formatCompactTokens(tokenUsage.limit_tokens!)}`
+  const usedPct = hasExactUsed
+    ? clampPct((tokenUsage.used_tokens! / tokenUsage.limit_tokens!) * 100)
+    : clampPct(100 - remainingPct);
+  const detail = hasExactUsed
+    ? `${formatCompactTokens(tokenUsage.used_tokens!)}/${formatCompactTokens(tokenUsage.limit_tokens!)}`
     : tokenUsage.model || null;
   const titleParts = [
-    isEn ? `Session context remaining: ${pct.toFixed(1)}%` : `当前会话上下文剩余 ${pct.toFixed(1)}%`,
+    isEn
+      ? `Session context used: ${usedPct.toFixed(1)}% (${remainingPct.toFixed(1)}% left)`
+      : `当前会话上下文已用 ${usedPct.toFixed(1)}%（剩余 ${remainingPct.toFixed(1)}%）`,
   ];
-  if (tokenUsage.used_tokens != null && tokenUsage.limit_tokens != null) {
+  if (hasExactUsed) {
     titleParts.push(
       isEn
-        ? `Used ${tokenUsage.used_tokens.toLocaleString()} / ${tokenUsage.limit_tokens.toLocaleString()} tokens`
-        : `已用 ${tokenUsage.used_tokens.toLocaleString()} / ${tokenUsage.limit_tokens.toLocaleString()} tokens`
+        ? `Used ${tokenUsage.used_tokens!.toLocaleString()} / ${tokenUsage.limit_tokens!.toLocaleString()} tokens`
+        : `已用 ${tokenUsage.used_tokens!.toLocaleString()} / ${tokenUsage.limit_tokens!.toLocaleString()} tokens`
     );
   }
   if (tokenUsage.model) {
@@ -210,15 +215,22 @@ export function deriveMemberContextSummary(
   }
   if (tokenUsage.source === "codex_session") {
     titleParts.push(isEn ? "Source: local Codex session log" : "来源: 本地 Codex 会话自动采样");
+  } else if (tokenUsage.source === "agy_transcript") {
+    titleParts.push(
+      isEn
+        ? "Source: local Antigravity transcript (512k window)"
+        : "来源: 本地 Antigravity 会话日志（512k 窗口）"
+    );
   } else if (tokenUsage.source === "reported") {
     titleParts.push(isEn ? "Source: agent-reported" : "来源: Agent 主动上报");
   }
   return {
     kind: "context",
-    label: isEn ? `Context ${formatPct(pct)}` : `上下文剩 ${formatPct(pct)}`,
+    label: isEn ? `Context ${formatPct(usedPct)}` : `上下文已用 ${formatPct(usedPct)}`,
     detail,
-    pct,
-    level: quotaLevel(pct),
+    pct: usedPct,
+    // Keep warning/danger colors as context approaches full capacity (remaining < 40% warn, < 15% low).
+    level: quotaLevel(remainingPct),
     title: titleParts.join("\n"),
   };
 }
@@ -231,7 +243,7 @@ export function deriveMemberQuotaSummary(
   _nowMs?: number,
   lang: Language = "zh"
 ): MemberQuotaSummary | null {
-  // Member status bars strictly show per-session context remaining %, never platform quota.
+  // Member status bars strictly show per-session occupied context %, never platform quota.
   return deriveMemberContextSummary(tokenUsage, lang);
 }
 
@@ -452,4 +464,40 @@ export function formatQuotaCollapsedSummary(
     }
   }
   return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+export interface DueQuotaRefreshPlan {
+  dueKeys: string[];
+  nextDueMs: number | null;
+}
+
+/**
+ * Inspect all available quota buckets to find:
+ * - dueKeys: buckets whose reset_time has already arrived (<= nowMs)
+ * - nextDueMs: earliest future reset_time (> nowMs) so the UI can schedule one exact refresh
+ */
+export function findDueQuotaRefreshPlan(
+  snapshot: QuotaSnapshot | null,
+  nowMs: number = Date.now()
+): DueQuotaRefreshPlan {
+  if (!snapshot) return { dueKeys: [], nextDueMs: null };
+  const dueKeys: string[] = [];
+  let nextDueMs: number | null = null;
+  for (const provider of snapshot.providers) {
+    if (!provider.available) continue;
+    const plat = normalizePlatformKey(provider.platform);
+    for (const grp of provider.groups) {
+      for (const bucket of grp.buckets) {
+        if (!bucket.reset_time) continue;
+        const target = Date.parse(bucket.reset_time);
+        if (!Number.isFinite(target)) continue;
+        if (target <= nowMs) {
+          dueKeys.push(`${plat}:${bucket.id}:${bucket.reset_time}`);
+        } else if (nextDueMs === null || target < nextDueMs) {
+          nextDueMs = target;
+        }
+      }
+    }
+  }
+  return { dueKeys, nextDueMs };
 }
