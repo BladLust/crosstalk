@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { api } from "../api";
+import { tr, useLanguage } from "../i18n";
 import { renderLatex, splitBlocks, splitInlineMath } from "../math";
 import type { ChatMessage, FileRef } from "../types";
 
@@ -163,12 +164,26 @@ function renderLinesWithLists(block: string, resolvedMentions: Set<string>, keyP
       continue;
     }
 
-    const numM = lines[i].match(/^([ \t]*)(\d+)[.)][ \t]+(.+)$/);
-    if (numM) {
+    const subAlphaM = lines[i].match(/^([ \t]*)(\d+\.[a-z]+[.)])[ \t]+(.+)$/);
+    const numM = !subAlphaM ? lines[i].match(/^([ \t]*)(\d+)[.)][ \t]+(.+)$/) : null;
+    if (numM || subAlphaM) {
       const items: React.ReactNode[] = [];
       const startIdx = i;
-      const startNum = parseInt(numM[2], 10);
+      const startNum = numM ? parseInt(numM[2], 10) : 1;
+      let hasSubAlpha = Boolean(subAlphaM);
       while (i < lines.length) {
+        const sm = lines[i].match(/^([ \t]*)(\d+\.[a-z]+[.)])[ \t]+(.+)$/);
+        if (sm) {
+          hasSubAlpha = true;
+          items.push(
+            <li key={`${keyPrefix}-sub-${i}`} className="msg-ol-sub">
+              <span className="msg-ol-sub-marker">{sm[2]}</span>{" "}
+              <span>{renderInlineTokens(sm[3], resolvedMentions)}</span>
+            </li>
+          );
+          i++;
+          continue;
+        }
         const m = lines[i].match(/^([ \t]*)(\d+)[.)][ \t]+(.+)$/);
         if (!m) break;
         const level = Math.min(3, Math.floor(m[1].replace(/\t/g, "  ").length / 2));
@@ -184,7 +199,11 @@ function renderLinesWithLists(block: string, resolvedMentions: Set<string>, keyP
         i++;
       }
       out.push(
-        <ol key={`${keyPrefix}-ol-grp-${startIdx}`} start={startNum} className="msg-list msg-ol">
+        <ol
+          key={`${keyPrefix}-ol-grp-${startIdx}`}
+          start={startNum}
+          className={`msg-list msg-ol ${hasSubAlpha ? "has-sub" : ""}`}
+        >
           {items}
         </ol>
       );
@@ -195,7 +214,7 @@ function renderLinesWithLists(block: string, resolvedMentions: Set<string>, keyP
       <React.Fragment key={`${keyPrefix}-ln-${i}`}>
         {renderInlineTokens(lines[i], resolvedMentions)}
         {i < lines.length - 1 &&
-          !/^([ \t]*)(?:[-*•]|\d+[.)])[ \t]+/.test(lines[i + 1]) && <br />}
+          !/^([ \t]*)(?:[-*•]|\d+\.[a-z]+[.)]|\d+[.)])[ \t]+/.test(lines[i + 1]) && <br />}
       </React.Fragment>
     );
     i++;
@@ -233,6 +252,7 @@ function renderRichBody(text: string, resolvedMentions: Set<string>): React.Reac
 }
 
 const FileChip: React.FC<{ fileRef: FileRef }> = ({ fileRef }) => {
+  const lang = useLanguage();
   const [copied, setCopied] = useState(false);
   const [actionErr, setActionErr] = useState<string | null>(null);
 
@@ -242,7 +262,7 @@ const FileChip: React.FC<{ fileRef: FileRef }> = ({ fileRef }) => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
     } catch {
-      window.prompt("复制文件路径：", fileRef.path);
+      window.prompt(tr(lang, "复制文件路径：", "Copy file path:"), fileRef.path);
     }
   };
 
@@ -270,21 +290,21 @@ const FileChip: React.FC<{ fileRef: FileRef }> = ({ fileRef }) => {
       </span>
       {preview ? (
         <a className="file-chip-name" href={api.markdownUrl(fileRef.path)}
-           target="_blank" rel="noopener noreferrer" title="在新标签页预览 Markdown">
+           target="_blank" rel="noopener noreferrer" title={tr(lang, "在新标签页预览 Markdown", "Preview Markdown in new tab")}>
           {fileRef.name}
         </a>
       ) : <span className="file-chip-name">{fileRef.name}</span>}
       {isProtected && (
-        <span className="file-protected-tag" title="受保护的系统或凭证目录，聊天室接口禁止读取">
-          受保护
+        <span className="file-protected-tag" title={tr(lang, "受保护的系统或凭证目录，聊天室接口禁止读取", "Protected system or credential directory; blocked by server")}>
+          {tr(lang, "受保护", "Protected")}
         </span>
       )}
       {fileRef.size != null && !isProtected && (
         <span className="file-chip-size">{formatSize(fileRef.size)}</span>
       )}
       <div className="file-chip-actions">
-        <button type="button" className="chip-btn" onClick={handleCopy} title="一键复制本地路径">
-          {copied ? "已复制" : "复制地址"}
+        <button type="button" className="chip-btn" onClick={handleCopy} title={tr(lang, "一键复制本地路径", "Copy local path")}>
+          {copied ? tr(lang, "已复制", "Copied") : tr(lang, "复制地址", "Copy path")}
         </button>
         {!isProtected && fileRef.exists && !fileRef.is_dir && (
           <>
@@ -292,18 +312,22 @@ const FileChip: React.FC<{ fileRef: FileRef }> = ({ fileRef }) => {
               type="button"
               className="chip-btn"
               onClick={() => void runAction(() => api.fileOpenWith(fileRef.path))}
-              title="调起 macOS 应用选择窗口打开"
+              title={tr(lang, "调起 macOS 应用选择窗口打开", "Open with macOS app picker")}
             >
-              选择应用
+              {tr(lang, "选择应用", "Open with")}
             </button>
             <a
               href={api.fileRawUrl(fileRef.path)}
               target="_blank"
               rel="noopener noreferrer"
               className="chip-btn"
-              title={preview ? "在新标签页查看 Markdown 原文" : "在新标签页打开"}
+              title={
+                preview
+                  ? tr(lang, "在新标签页查看 Markdown 原文", "View raw Markdown in new tab")
+                  : tr(lang, "在新标签页打开", "Open in new tab")
+              }
             >
-              {preview ? "原文" : "新标签"}
+              {preview ? tr(lang, "原文", "Raw") : tr(lang, "新标签", "Open")}
             </a>
           </>
         )}
@@ -312,7 +336,7 @@ const FileChip: React.FC<{ fileRef: FileRef }> = ({ fileRef }) => {
             type="button"
             className="chip-btn"
             onClick={() => void runAction(() => api.fileReveal(fileRef.path))}
-            title="在 Finder 中显示"
+            title={tr(lang, "在 Finder 中显示", "Reveal in Finder")}
           >
             Finder
           </button>
@@ -329,6 +353,7 @@ interface Props {
 }
 
 export const MessageItem: React.FC<Props> = React.memo(({ msg, highlighted }) => {
+  const lang = useLanguage();
   const [copiedMedia, setCopiedMedia] = useState<string | null>(null);
   const isHuman = msg.verified_human || msg.sender_role === "human";
   const isAlarm = Boolean(msg.mentions?.alarm_id && !msg.sender_conv_id && !isHuman);
@@ -340,7 +365,7 @@ export const MessageItem: React.FC<Props> = React.memo(({ msg, highlighted }) =>
       setCopiedMedia(p);
       setTimeout(() => setCopiedMedia(null), 1500);
     } catch {
-      window.prompt("复制路径：", p);
+      window.prompt(tr(lang, "复制路径：", "Copy path:"), p);
     }
   };
 
@@ -353,14 +378,14 @@ export const MessageItem: React.FC<Props> = React.memo(({ msg, highlighted }) =>
       <header className="msg-header">
         <div className="msg-sender-group">
           {isAlarm ? (
-            <span className="sender-badge agent-badge">系统 · 闹钟</span>
+            <span className="sender-badge agent-badge">{tr(lang, "系统 · 闹钟", "System · Alarm")}</span>
           ) : isHuman ? (
-            <span className="sender-badge human-badge" title="服务端逐条验证的人类账号">
+            <span className="sender-badge human-badge" title={tr(lang, "服务端逐条验证的人类账号", "Server-verified human message")}>
               <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
                 <path d="M8 1.2 2.5 3.6v4.1c0 3.4 2.3 6.2 5.5 7.1 3.2-.9 5.5-3.7 5.5-7.1V3.6L8 1.2Zm-1 9.5L4.7 8.4l1-1L7 8.7l3.3-3.4 1 1L7 10.7Z" />
               </svg>
               <span>{msg.sender_handle}</span>
-              <span className="verified-tag">已验证</span>
+              <span className="verified-tag">{tr(lang, "已验证", "Verified")}</span>
             </span>
           ) : (
             <span className="sender-badge agent-badge">
@@ -376,7 +401,7 @@ export const MessageItem: React.FC<Props> = React.memo(({ msg, highlighted }) =>
               )}
             </span>
           )}
-          {msg.kind === "media" && <span className="kind-pill">媒体</span>}
+          {msg.kind === "media" && <span className="kind-pill">{tr(lang, "媒体", "Media")}</span>}
         </div>
         <div className="msg-meta">
           <span className="msg-seq">#{msg.seq}</span>
@@ -416,7 +441,7 @@ export const MessageItem: React.FC<Props> = React.memo(({ msg, highlighted }) =>
                       className="chip-btn"
                       onClick={() => copyPath(item.path)}
                     >
-                      {copiedMedia === item.path ? "已复制" : "复制地址"}
+                      {copiedMedia === item.path ? tr(lang, "已复制", "Copied") : tr(lang, "复制地址", "Copy path")}
                     </button>
                   </div>
                 </div>
@@ -442,17 +467,17 @@ export const MessageItem: React.FC<Props> = React.memo(({ msg, highlighted }) =>
       {/* Explicit @mention Ack status strip */}
       {msg.acks.length > 0 && (
         <footer className="msg-acks">
-          <span className="acks-label">已读确认:</span>
+          <span className="acks-label">{tr(lang, "已读确认:", "Acks:")}</span>
           {msg.acks.map((a) => (
             <span
               key={a.target_conv_id}
               className={`ack-pill ${a.status === "acked" ? "acked" : "pending"}`}
               title={
                 a.status === "acked"
-                  ? `已确认于 ${a.acked_at}`
+                  ? tr(lang, `已确认于 ${a.acked_at}`, `Acked at ${a.acked_at}`)
                   : a.delivered_at
-                    ? `已投递唤醒 (${a.delivered_at})，待确认`
-                    : "待唤醒与确认"
+                    ? tr(lang, `已投递唤醒 (${a.delivered_at})，待确认`, `Wake delivered (${a.delivered_at}), pending ack`)
+                    : tr(lang, "待唤醒与确认", "Pending wake & ack")
               }
             >
               {a.status === "acked" ? "✓" : "⏳"} @{a.target_handle}

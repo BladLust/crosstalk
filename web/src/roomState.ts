@@ -1,3 +1,4 @@
+import type { Language } from "./i18n";
 import type { BoardState, ChatMessage, RoomMember, RoomSummary } from "./types";
 
 export interface RoomSnapshot {
@@ -302,10 +303,12 @@ export function decideTailArrivalAction(params: {
   return { kind: "notify", added: addedCount };
 }
 
-export function formatNewMessagesBadge(count: number): string {
+export function formatNewMessagesBadge(count: number, lang: Language = "zh"): string {
   if (count <= 0) return "";
   const shown = count > 99 ? "99+" : String(count);
-  return `最下方有 ${shown} 条新消息`;
+  return lang === "en"
+    ? `${shown} new ${count === 1 ? "message" : "messages"} below`
+    : `最下方有 ${shown} 条新消息`;
 }
 
 export interface NoRoomView {
@@ -317,27 +320,29 @@ export interface NoRoomView {
 
 export function deriveNoRoomView(
   roomsStatus: RoomListStatus,
-  roomsError: string | null
+  roomsError: string | null,
+  lang: Language = "zh"
 ): NoRoomView {
+  const isEn = lang === "en";
   if (roomsStatus === "error") {
     return {
-      title: "加载房间列表失败",
-      placeholder: "房间列表加载失败，请重试",
-      detail: roomsError || "无法连接到 Crosstalk 服务",
+      title: isEn ? "Failed to load rooms" : "加载房间列表失败",
+      placeholder: isEn ? "Failed to load rooms, please retry" : "房间列表加载失败，请重试",
+      detail: roomsError || (isEn ? "Cannot connect to Crosstalk server" : "无法连接到 Crosstalk 服务"),
       action: "retry",
     };
   }
   if (roomsStatus === "ready") {
     return {
-      title: "暂无聊天室",
-      placeholder: "请先创建一个聊天室…",
+      title: isEn ? "No rooms yet" : "暂无聊天室",
+      placeholder: isEn ? "Create a room first…" : "请先创建一个聊天室…",
       detail: null,
       action: "create",
     };
   }
   return {
-    title: "正在加载房间…",
-    placeholder: "正在加载房间…",
+    title: isEn ? "Loading rooms…" : "正在加载房间…",
+    placeholder: isEn ? "Loading rooms…" : "正在加载房间…",
     detail: null,
     action: null,
   };

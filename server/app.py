@@ -537,6 +537,7 @@ class MarkDeliveredReq(BaseModel):
 
 class UpdateSettingsReq(BaseModel):
     human_mention_alerts_enabled: bool | None = None
+    language: str | None = None
 
 
 # ---- FastAPI App ----
@@ -773,6 +774,7 @@ def create_app() -> FastAPI:
         return {
             "human_name": config.HUMAN_HANDLE,
             "human_mention_alerts_enabled": config.human_mention_alerts_enabled(),
+            "language": config.ui_language(),
         }
 
     @app.patch("/api/settings")
@@ -780,11 +782,20 @@ def create_app() -> FastAPI:
         updates: dict[str, Any] = {}
         if req.human_mention_alerts_enabled is not None:
             updates["human_mention_alerts_enabled"] = bool(req.human_mention_alerts_enabled)
+        if req.language is not None:
+            lang = req.language.strip().lower()
+            if lang not in config.VALID_UI_LANGUAGES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"language 必须是 {sorted(config.VALID_UI_LANGUAGES)} 之一",
+                )
+            updates["language"] = lang
         if updates:
             config.save_settings(updates)
         payload = {
             "human_name": config.HUMAN_HANDLE,
             "human_mention_alerts_enabled": config.human_mention_alerts_enabled(),
+            "language": config.ui_language(),
         }
         broker.publish_sse("settings_updated", payload)
         return payload

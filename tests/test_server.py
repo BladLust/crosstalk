@@ -490,3 +490,21 @@ def test_settings_human_mention_alerts_toggle(
     assert cleared["cleared"] == 1
     assert client.get("/api/alerts").json()["alerts"] == []
 
+
+def test_settings_language_preference(client: TestClient):
+    s0 = client.get("/api/settings").json()
+    assert s0["language"] == "zh"
+
+    res_en = client.patch("/api/settings", json={"language": "en"})
+    assert res_en.status_code == 200
+    assert res_en.json()["language"] == "en"
+    assert client.get("/api/settings").json()["language"] == "en"
+
+    res_bad = client.patch("/api/settings", json={"language": "fr"})
+    assert res_bad.status_code == 400
+    assert client.get("/api/settings").json()["language"] == "en"
+
+    res_zh = client.patch("/api/settings", json={"language": "zh"})
+    assert res_zh.status_code == 200
+    assert res_zh.json()["language"] == "zh"
+

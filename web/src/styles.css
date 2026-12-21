@@ -1158,6 +1158,15 @@ code {
 .msg-list li {
   margin: 2px 0;
 }
+.msg-ol-sub {
+  list-style: none;
+  margin-left: 6px;
+}
+.msg-ol-sub-marker {
+  font-weight: 600;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
 .math-display {
   margin: 8px 0;
   padding: 10px 14px;
@@ -1752,6 +1761,38 @@ button:disabled {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.lang-segmented {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 2px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.lang-seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.lang-seg-btn:hover:not(.active) {
+  color: var(--text);
+}
+
+.lang-seg-btn.active {
+  background: var(--accent);
+  color: #fff;
 }
 .toggle-switch {
   position: relative;

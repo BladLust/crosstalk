@@ -7,6 +7,19 @@ import { QuotaPanel } from "./components/QuotaPanel";
 import { ReportsDrawer } from "./components/ReportsDrawer";
 import { SettingsModal } from "./components/SettingsModal";
 import {
+  applyListBackspace,
+  applyListTab,
+  applySmartNewline,
+} from "./composerList";
+import {
+  I18nProvider,
+  normalizeLanguage,
+  readStoredLanguage,
+  tr,
+  writeStoredLanguage,
+  type Language,
+} from "./i18n";
+import {
   composerPlaceholderForViewport,
   MOBILE_BREAKPOINT_PX,
   SHORT_VIEWPORT_HEIGHT_PX,
@@ -71,10 +84,12 @@ export const App: React.FC = () => {
   const [roomReloadTick, setRoomReloadTick] = useState<number>(0);
   const [alerts, setAlerts] = useState<HumanAlert[]>([]);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
-  const [settings, setSettings] = useState<AppSettings>({
+  const [settings, setSettings] = useState<AppSettings>(() => ({
     human_name: "Human",
     human_mention_alerts_enabled: false,
-  });
+    language: readStoredLanguage(),
+  }));
+  const lang: Language = normalizeLanguage(settings.language);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [reportsOpen, setReportsOpen] = useState(false);
   const [reportsRefreshTick, setReportsRefreshTick] = useState(0);
@@ -88,6 +103,13 @@ export const App: React.FC = () => {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const humanName = authStatus?.human_handle || settings.human_name || "Human";
   setHumanHandle(humanName);
+
+  useEffect(() => {
+    writeStoredLanguage(lang);
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
+    }
+  }, [lang]);
   const [sseConnected, setSseConnected] = useState(false);
 
   // Composer state
@@ -1015,7 +1037,9 @@ export const App: React.FC = () => {
 
   const loadSettings = useCallback(async () => {
     const res = await api.getSettings();
-    setSettings(res);
+    const nextLang = normalizeLanguage(res.language);
+    writeStoredLanguage(nextLang);
+    setSettings({ ...res, language: nextLang });
   }, []);
 
   const loadQuota = useCallback(
@@ -1413,7 +1437,9 @@ export const App: React.FC = () => {
 
     es.addEventListener("settings_updated", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as AppSettings;
-      setSettings(data);
+      const nextLang = normalizeLanguage(data.language);
+      writeStoredLanguage(nextLang);
+      setSettings({ ...data, language: nextLang });
       void loadAlerts();
       void loadRooms();
     });
@@ -1430,11 +1456,11 @@ export const App: React.FC = () => {
     if (mentionQuery === null) return [];
     const q = mentionQuery.toLowerCase();
     const list = [
-      { handle: "all", subtitle: "唤醒本房间全部 Agent" },
+      { handle: "all", subtitle: tr(lang, "唤醒本房间全部 Agent", "Wake all agents in this room") },
       ...members.map((m) => ({ handle: m.handle, subtitle: `${m.platform} · ${m.status}` })),
     ];
     return list.filter((c) => c.handle.toLowerCase().includes(q));
-  }, [mentionQuery, members]);
+  }, [mentionQuery, members, lang]);
 
   const updateMentionState = (val: string, cursor: number) => {
     const before = val.slice(0, cursor);
@@ -1582,7 +1608,9 @@ export const App: React.FC = () => {
     const ch = readyChallengeRef.current;
     if (!ch || ch.expiresAt <= Date.now()) {
       void preloadChallenge();
-      openPasswordFallback("Touch ID 凭证未就绪，已自动切换为密码验证发送。");
+      openPasswordFallback(
+        tr(lang, "Touch ID 凭证未就绪，已自动切换为密码验证发送。", "Touch ID not ready — switched to password verification.")
+      );
       return;
     }
     // Lock immediately before entering WebAuthn so no Return key from the macOS dialog can re-trigger send
@@ -1603,7 +1631,9 @@ export const App: React.FC = () => {
         authInFlightRef.current = false;
         setSending(false);
         void preloadChallenge();
-        openPasswordFallback("Touch ID 已取消，可直接输入密码发送。");
+        openPasswordFallback(
+          tr(lang, "Touch ID 已取消，可直接输入密码发送。", "Touch ID cancelled — enter your password to send.")
+        );
         return;
       }
       serialized = serializeAuthenticationCredential(cred);
@@ -1613,7 +1643,13 @@ export const App: React.FC = () => {
       setSending(false);
       void preloadChallenge();
       void refreshBiometry();
-      openPasswordFallback("Touch ID 当前不可用或已取消，已自动切回密码发送。");
+      openPasswordFallback(
+        tr(
+          lang,
+          "Touch ID 当前不可用或已取消，已自动切回密码发送。",
+          "Touch ID unavailable or cancelled — switched to password verification."
+        )
+      );
       return;
     }
 
@@ -1648,97 +1684,47 @@ export const App: React.FC = () => {
       return;
     }
     if (touchIdHwAvailable === false) {
-      openPasswordFallback("当前未检测到可用 Touch ID（如合盖模式），请输入密码发送。");
+      openPasswordFallback(
+        tr(lang, "当前未检测到可用 Touch ID（如合盖模式），请输入密码发送。", "Touch ID hardware unavailable (e.g. clamshell mode) — enter your password.")
+      );
       return;
     }
     if (touchIdReady && authStatus.credentials.length > 0) {
       void handleTouchIdSend();
     } else {
       openPasswordFallback(
-        authStatus.credentials.length > 0 ? "Touch ID 当前未就绪，可直接输入密码发送。" : null
+        authStatus.credentials.length > 0
+          ? tr(lang, "Touch ID 当前未就绪，可直接输入密码发送。", "Touch ID not ready — enter your password to send.")
+          : null
       );
     }
   };
 
   /**
-   * Smart list editing on Shift+Enter and Tab/Shift+Tab inside the composer textarea.
-   * Supports numbered lists (`1. `, `1) `) with auto-increment and bullet lists (`- `, `* `, `• `).
+   * Smart outline/bullet list editing inside the composer textarea.
+   * Delegates pure string/cursor transforms to `composerList.ts`.
    */
   const handleSmartNewline = (el: HTMLTextAreaElement): boolean => {
-    const start = el.selectionStart;
-    const end = el.selectionEnd;
-    if (start !== end) return false;
-
-    const lineStart = text.lastIndexOf("\n", start - 1) + 1;
-    const lineEndIdx = text.indexOf("\n", start);
-    const lineEnd = lineEndIdx === -1 ? text.length : lineEndIdx;
-    const currentLine = text.slice(lineStart, lineEnd);
-    const beforeCursorInLine = text.slice(lineStart, start);
-
-    // 1. Numbered list: e.g. "  1. foo" or "2) bar"
-    const numMatch = currentLine.match(/^([ \t]*)(\d+)([.)])([ \t]+)(.*)$/);
-    if (numMatch && beforeCursorInLine.length >= numMatch[1].length + numMatch[2].length + numMatch[3].length + numMatch[4].length) {
-      const [, indent, numStr, punct, space, body] = numMatch;
-      if (body.trim() === "" && start === lineEnd) {
-        // Exit list by removing empty marker
-        const nextText = text.slice(0, lineStart) + text.slice(lineEnd);
-        setText(nextText);
-        requestAnimationFrame(() => el.setSelectionRange(lineStart, lineStart));
-        return true;
-      }
-      const nextPrefix = `\n${indent}${parseInt(numStr, 10) + 1}${punct}${space}`;
-      const nextText = text.slice(0, start) + nextPrefix + text.slice(end);
-      const nextPos = start + nextPrefix.length;
-      setText(nextText);
-      requestAnimationFrame(() => el.setSelectionRange(nextPos, nextPos));
-      return true;
-    }
-
-    // 2. Bullet list: e.g. "  - foo", "* bar", "• baz"
-    const bulletMatch = currentLine.match(/^([ \t]*)([-*•])([ \t]+)(.*)$/);
-    if (bulletMatch && beforeCursorInLine.length >= bulletMatch[1].length + bulletMatch[2].length + bulletMatch[3].length) {
-      const [, indent, bullet, space, body] = bulletMatch;
-      if (body.trim() === "" && start === lineEnd) {
-        const nextText = text.slice(0, lineStart) + text.slice(lineEnd);
-        setText(nextText);
-        requestAnimationFrame(() => el.setSelectionRange(lineStart, lineStart));
-        return true;
-      }
-      const nextPrefix = `\n${indent}${bullet}${space}`;
-      const nextText = text.slice(0, start) + nextPrefix + text.slice(end);
-      const nextPos = start + nextPrefix.length;
-      setText(nextText);
-      requestAnimationFrame(() => el.setSelectionRange(nextPos, nextPos));
-      return true;
-    }
-
-    return false;
+    const res = applySmartNewline(text, el.selectionStart, el.selectionEnd);
+    if (!res) return false;
+    setText(res.text);
+    requestAnimationFrame(() => el.setSelectionRange(res.cursor, res.cursor));
+    return true;
   };
 
   const handleListIndent = (el: HTMLTextAreaElement, outdent: boolean): boolean => {
-    const start = el.selectionStart;
-    const end = el.selectionEnd;
-    if (start !== end) return false;
-    const lineStart = text.lastIndexOf("\n", start - 1) + 1;
-    const lineEndIdx = text.indexOf("\n", start);
-    const lineEnd = lineEndIdx === -1 ? text.length : lineEndIdx;
-    const currentLine = text.slice(lineStart, lineEnd);
-    if (!/^([ \t]*)(\d+[.)]|[-*•])[ \t]+/.test(currentLine)) return false;
+    const res = applyListTab(text, el.selectionStart, el.selectionEnd, outdent);
+    if (!res) return false;
+    setText(res.text);
+    requestAnimationFrame(() => el.setSelectionRange(res.cursor, res.cursor));
+    return true;
+  };
 
-    if (outdent) {
-      if (currentLine.startsWith("  ")) {
-        const nextText = text.slice(0, lineStart) + currentLine.slice(2) + text.slice(lineEnd);
-        const nextPos = Math.max(lineStart, start - 2);
-        setText(nextText);
-        requestAnimationFrame(() => el.setSelectionRange(nextPos, nextPos));
-        return true;
-      }
-      return false;
-    }
-    const nextText = text.slice(0, lineStart) + "  " + currentLine + text.slice(lineEnd);
-    const nextPos = start + 2;
-    setText(nextText);
-    requestAnimationFrame(() => el.setSelectionRange(nextPos, nextPos));
+  const handleListBackspace = (el: HTMLTextAreaElement): boolean => {
+    const res = applyListBackspace(text, el.selectionStart, el.selectionEnd);
+    if (!res) return false;
+    setText(res.text);
+    requestAnimationFrame(() => el.setSelectionRange(res.cursor, res.cursor));
     return true;
   };
 
@@ -1789,18 +1775,19 @@ export const App: React.FC = () => {
       setCopiedDir(true);
       setTimeout(() => setCopiedDir(false), 1500);
     } catch {
-      window.prompt("房间协作目录：", roomDetail.collab_dir);
+      window.prompt(tr(lang, "房间协作目录：", "Room collab directory:"), roomDetail.collab_dir);
     }
   };
 
   const hasPasskeyReady = Boolean(authStatus && authStatus.credentials.length > 0 && touchIdReady);
   const canUseTouchId = Boolean(hasPasskeyReady && touchIdHwAvailable !== false);
-  const noRoomView = deriveNoRoomView(roomsStatus, roomsError);
+  const noRoomView = deriveNoRoomView(roomsStatus, roomsError, lang);
   const totalOpenAlerts = settings.human_mention_alerts_enabled
     ? rooms.reduce((sum, r) => sum + (r.open_alerts || 0), 0)
     : 0;
 
   return (
+    <I18nProvider lang={lang}>
     <div
       className={`app-shell ${dragOver ? "is-dragging" : ""}`}
       onDrop={(e) => {
@@ -1815,8 +1802,15 @@ export const App: React.FC = () => {
       {dragOver && activeSlug && (
         <div className="drop-overlay">
           <div className="drop-card">
-            释放文件以存入 <code>rooms/{activeSlug}/</code>
-            <span>图片/视频生成独立媒体消息 · 其他文件粘贴为文件标签</span>
+            {tr(lang, "释放文件以存入 ", "Drop files to save in ")}
+            <code>rooms/{activeSlug}/</code>
+            <span>
+              {tr(
+                lang,
+                "图片/视频生成独立媒体消息 · 其他文件粘贴为文件标签",
+                "Images/videos send as media messages · other files attach as file chips"
+              )}
+            </span>
           </div>
         </div>
       )}
@@ -1833,7 +1827,7 @@ export const App: React.FC = () => {
       <aside
         ref={sidebarRef}
         className={`sidebar ${mobileNavOpen ? "open" : ""}`}
-        aria-label="房间与成员导航"
+        aria-label={tr(lang, "房间与成员导航", "Rooms and members navigation")}
         aria-hidden={isMobile && !mobileNavOpen ? true : undefined}
         inert={isMobile && !mobileNavOpen ? true : undefined}
       >
@@ -1843,12 +1837,15 @@ export const App: React.FC = () => {
             Crosstalk
           </div>
           <div className="sidebar-brand-right">
-            <span className={`sse-dot ${sseConnected ? "on" : "off"}`} title={sseConnected ? "实时连接正常" : "重连中"} />
+            <span
+              className={`sse-dot ${sseConnected ? "on" : "off"}`}
+              title={sseConnected ? tr(lang, "实时连接正常", "Live connection active") : tr(lang, "重连中", "Reconnecting")}
+            />
             <button
               ref={mobileCloseBtnRef}
               type="button"
               className="btn-ghost-xs mobile-nav-close"
-              aria-label="关闭侧边栏"
+              aria-label={tr(lang, "关闭侧边栏", "Close sidebar")}
               onClick={() => setMobileNavOpen(false)}
             >
               ×
@@ -1858,9 +1855,9 @@ export const App: React.FC = () => {
 
         <div className="sidebar-section sidebar-rooms">
           <div className="section-head">
-            <span>聊天室</span>
+            <span>{tr(lang, "聊天室", "Rooms")}</span>
             <button type="button" className="btn-ghost-xs" onClick={() => setNewRoomOpen((v) => !v)}>
-              + 新建
+              {tr(lang, "+ 新建", "+ New")}
             </button>
           </div>
           {newRoomOpen && (
@@ -1868,7 +1865,7 @@ export const App: React.FC = () => {
               <input
                 ref={newRoomInputRef}
                 type="text"
-                placeholder="房间名 (如 VisionExp)"
+                placeholder={tr(lang, "房间名 (如 VisionExp)", "Room slug (e.g. MyProject)")}
                 value={newRoomSlug}
                 onChange={(e) => setNewRoomSlug(e.target.value)}
                 className="input-sm"
@@ -1876,17 +1873,17 @@ export const App: React.FC = () => {
               />
               <input
                 type="text"
-                placeholder="简介（可选）"
+                placeholder={tr(lang, "简介（可选）", "Description (optional)")}
                 value={newRoomDesc}
                 onChange={(e) => setNewRoomDesc(e.target.value)}
                 className="input-sm"
               />
               <div className="row-gap">
                 <button type="submit" className="btn-primary-xs">
-                  创建
+                  {tr(lang, "创建", "Create")}
                 </button>
                 <button type="button" className="btn-ghost-xs" onClick={() => setNewRoomOpen(false)}>
-                  取消
+                  {tr(lang, "取消", "Cancel")}
                 </button>
               </div>
             </form>
@@ -1894,17 +1891,17 @@ export const App: React.FC = () => {
           <nav className="room-list">
             {rooms.length === 0 && roomsStatus === "error" ? (
               <div className="muted-xs">
-                加载失败{" "}
+                {tr(lang, "加载失败 ", "Load failed ")}
                 <button
                   type="button"
                   className="btn-ghost-xs"
                   onClick={() => void loadRooms({ showLoading: true })}
                 >
-                  重试
+                  {tr(lang, "重试", "Retry")}
                 </button>
               </div>
             ) : rooms.length === 0 && roomsStatus === "ready" ? (
-              <div className="muted-xs">暂无聊天室</div>
+              <div className="muted-xs">{tr(lang, "暂无聊天室", "No rooms yet")}</div>
             ) : (
               rooms.map((r) => (
                 <button
@@ -1924,14 +1921,14 @@ export const App: React.FC = () => {
 
         <div className="sidebar-section sidebar-members">
           <div className="section-head">
-            <span>成员状态 ({members.length})</span>
+            <span>{tr(lang, `成员状态 (${members.length})`, `Members (${members.length})`)}</span>
           </div>
           {members.length === 0 ? (
-            <div className="muted-xs">暂无 Agent 入群</div>
+            <div className="muted-xs">{tr(lang, "暂无 Agent 入群", "No agents joined yet")}</div>
           ) : (
             <div className="member-list">
               {members.map((m) => {
-                const usage = deriveMemberContextSummary(m.token_usage);
+                const usage = deriveMemberContextSummary(m.token_usage, lang);
                 return (
                   <div
                     key={m.conv_id}
@@ -1954,10 +1951,10 @@ export const App: React.FC = () => {
                     <div className="member-sub">
                       <span>
                         {m.status}
-                        {m.status_stale ? " (超时)" : ""}
+                        {m.status_stale ? tr(lang, " (超时)", " (stale)") : ""}
                       </span>
-                      <span>已读 #{m.last_read_seq}</span>
-                      {m.watch_online && <span className="watch-on">⚡在线</span>}
+                      <span>{tr(lang, `已读 #${m.last_read_seq}`, `Read #${m.last_read_seq}`)}</span>
+                      {m.watch_online && <span className="watch-on">{tr(lang, "⚡在线", "⚡Live")}</span>}
                     </div>
                     {usage && (
                       <div className="member-usage" title={usage.title}>
@@ -2002,9 +1999,9 @@ export const App: React.FC = () => {
               setSettingsModalOpen(true);
             }}
           >
-            <span>⚙ 设置</span>
+            <span>{tr(lang, "⚙ 设置", "⚙ Settings")}</span>
             <span className="settings-pill">
-              @{humanName} {settings.human_mention_alerts_enabled ? "开" : "关"}
+              @{humanName} {settings.human_mention_alerts_enabled ? tr(lang, "开", "ON") : tr(lang, "关", "OFF")}
             </span>
           </button>
           <button
@@ -2018,13 +2015,13 @@ export const App: React.FC = () => {
             <span>
               {authStatus?.credentials.length
                 ? touchIdHwAvailable === false
-                  ? "Touch ID 暂不可用 · 密码"
-                  : "Touch ID 已启用"
+                  ? tr(lang, "Touch ID 暂不可用 · 密码", "Touch ID off · Password")
+                  : tr(lang, "Touch ID 已启用", "Touch ID Ready")
                 : authStatus?.password_configured
-                  ? "密码已启用 · 绑定指纹"
-                  : `初始化 ${humanName} 密码`}
+                  ? tr(lang, "密码已启用 · 绑定指纹", "Password · Add Touch ID")
+                  : tr(lang, `初始化 ${humanName} 密码`, `Set ${humanName} Password`)}
             </span>
-            <span className="zero-cookie-pill">零 Cookie</span>
+            <span className="zero-cookie-pill">{tr(lang, "零 Cookie", "No Cookie")}</span>
           </button>
         </div>
       </aside>
@@ -2037,7 +2034,7 @@ export const App: React.FC = () => {
             {alerts.map((a) => (
               <div key={a.id} className="alert-banner">
                 <button type="button" className="alert-jump" onClick={() => jumpToAlert(a)}>
-                  <strong>@{humanName} 待确认</strong> · #{a.room} #{a.message_seq} (@{a.sender_handle}):{" "}
+                  <strong>{tr(lang, `@${humanName} 待确认`, `@${humanName} attention`)}</strong> · #{a.room} #{a.message_seq} (@{a.sender_handle}):{" "}
                   <span>{a.preview}</span>
                 </button>
                 <button
@@ -2045,7 +2042,7 @@ export const App: React.FC = () => {
                   className="btn-ghost-xs"
                   onClick={() => api.dismissAlert(a.id)}
                 >
-                  已处理
+                  {tr(lang, "已处理", "Dismiss")}
                 </button>
               </div>
             ))}
@@ -2055,9 +2052,15 @@ export const App: React.FC = () => {
         {/* First-time password setup nudge */}
         {authStatus && !authStatus.password_configured && (
           <div className="setup-nudge">
-            <span>首次使用请先设置 {humanName} 密码并绑定 Safari Touch ID（全程零 Cookie）。</span>
+            <span>
+              {tr(
+                lang,
+                `首次使用请先设置 ${humanName} 密码并绑定 Safari Touch ID（全程零 Cookie）。`,
+                `First time? Set your ${humanName} password and bind Safari Touch ID (zero cookies).`
+              )}
+            </span>
             <button type="button" className="btn-primary-xs" onClick={() => setAuthModalOpen(true)}>
-              立即设置
+              {tr(lang, "立即设置", "Set Up")}
             </button>
           </div>
         )}
@@ -2069,7 +2072,7 @@ export const App: React.FC = () => {
               ref={mobileMenuBtnRef}
               type="button"
               className="mobile-nav-btn"
-              aria-label="打开房间与成员菜单"
+              aria-label={tr(lang, "打开房间与成员菜单", "Open rooms and members menu")}
               aria-expanded={mobileNavOpen}
               onClick={() => setMobileNavOpen((v) => !v)}
             >
@@ -2087,7 +2090,7 @@ export const App: React.FC = () => {
                   type="text"
                   value={renameSlug}
                   onChange={(e) => setRenameSlug(e.target.value)}
-                  placeholder="新房间名"
+                  placeholder={tr(lang, "新房间名", "New room slug")}
                   className="input-sm"
                   required
                 />
@@ -2095,18 +2098,18 @@ export const App: React.FC = () => {
                   type="text"
                   value={renameDesc}
                   onChange={(e) => setRenameDesc(e.target.value)}
-                  placeholder="房间简介"
+                  placeholder={tr(lang, "房间简介", "Description")}
                   className="input-sm rename-desc-in"
                 />
                 <button type="submit" className="btn-primary-xs">
-                  保存
+                  {tr(lang, "保存", "Save")}
                 </button>
                 <button
                   type="button"
                   className="btn-ghost-xs"
                   onClick={() => setRenameRoomOpen(false)}
                 >
-                  取消
+                  {tr(lang, "取消", "Cancel")}
                 </button>
               </form>
             ) : (
@@ -2128,9 +2131,9 @@ export const App: React.FC = () => {
                   type="button"
                   className="btn-ghost-xs"
                   onClick={() => setReportsOpen(true)}
-                  title="查看 Agent 在本房间发过的全部报告汇总"
+                  title={tr(lang, "查看 Agent 在本房间发过的全部报告汇总", "View all reports shared by agents in this room")}
                 >
-                  报告汇总
+                  {tr(lang, "报告汇总", "Reports")}
                 </button>
               )}
               {roomDetail && (
@@ -2143,7 +2146,7 @@ export const App: React.FC = () => {
                     setRenameRoomOpen(true);
                   }}
                 >
-                  重命名
+                  {tr(lang, "重命名", "Rename")}
                 </button>
               )}
               {roomDetail && (
@@ -2153,7 +2156,7 @@ export const App: React.FC = () => {
                   onClick={copyCollabDir}
                   title={roomDetail.collab_dir}
                 >
-                  {copiedDir ? "✓ 已复制协作目录" : "复制协作目录"}
+                  {copiedDir ? tr(lang, "✓ 已复制协作目录", "✓ Copied dir") : tr(lang, "复制协作目录", "Copy dir")}
                 </button>
               )}
               {settings.human_mention_alerts_enabled &&
@@ -2164,7 +2167,7 @@ export const App: React.FC = () => {
                     className="btn-ghost-xs"
                     onClick={() => void Notification.requestPermission()}
                   >
-                    开启浏览器通知
+                    {tr(lang, "开启浏览器通知", "Enable Notifications")}
                   </button>
                 )}
             </div>
@@ -2193,8 +2196,12 @@ export const App: React.FC = () => {
           <div className={`jump-banner ${jumpBanner.status === "error" ? "is-error" : ""}`}>
             <span>
               {jumpBanner.status === "loading"
-                ? `正在定位 #${jumpBanner.seq}…`
-                : `定位 #${jumpBanner.seq} 失败：${jumpBanner.error || "请求失败"}`}
+                ? tr(lang, `正在定位 #${jumpBanner.seq}…`, `Jumping to #${jumpBanner.seq}…`)
+                : tr(
+                    lang,
+                    `定位 #${jumpBanner.seq} 失败：${jumpBanner.error || "请求失败"}`,
+                    `Failed to jump to #${jumpBanner.seq}: ${jumpBanner.error || "Request failed"}`
+                  )}
             </span>
             <div className="row-gap">
               {jumpBanner.status === "error" && (
@@ -2203,11 +2210,11 @@ export const App: React.FC = () => {
                   className="btn-primary-xs"
                   onClick={() => requestRoomJump(jumpBanner.seq, jumpBanner.room)}
                 >
-                  重试
+                  {tr(lang, "重试", "Retry")}
                 </button>
               )}
               <button type="button" className="btn-ghost-xs" onClick={cancelPendingJump}>
-                {jumpBanner.status === "loading" ? "取消" : "关闭"}
+                {jumpBanner.status === "loading" ? tr(lang, "取消", "Cancel") : tr(lang, "关闭", "Close")}
               </button>
             </div>
           </div>
@@ -2231,7 +2238,7 @@ export const App: React.FC = () => {
                   className="btn-primary-xs"
                   onClick={() => void loadRooms({ showLoading: true })}
                 >
-                  重试
+                  {tr(lang, "重试", "Retry")}
                 </button>
               )}
               {noRoomView.action === "create" && (
@@ -2240,31 +2247,39 @@ export const App: React.FC = () => {
                   className="btn-primary-xs"
                   onClick={openNewRoomForm}
                 >
-                  + 新建聊天室
+                  {tr(lang, "+ 新建聊天室", "+ New Room")}
                 </button>
               )}
             </div>
           ) : roomLoadError ? (
             <div className="empty-stream">
-              <div className="empty-title">加载 #{activeSlug} 失败</div>
+              <div className="empty-title">{tr(lang, `加载 #${activeSlug} 失败`, `Failed to load #${activeSlug}`)}</div>
               <p>{roomLoadError}</p>
               <button
                 type="button"
                 className="btn-primary-xs"
                 onClick={() => selectRoom(activeSlug)}
               >
-                重试
+                {tr(lang, "重试", "Retry")}
               </button>
             </div>
           ) : loadingRoom && messages.length === 0 ? (
             <div className="empty-stream">
-              <div className="empty-title">正在切换至 #{activeSlug}…</div>
+              <div className="empty-title">{tr(lang, `正在切换至 #${activeSlug}…`, `Switching to #${activeSlug}…`)}</div>
             </div>
           ) : messages.length === 0 ? (
             <div className="empty-stream">
-              <div className="empty-title">#{activeSlug} 还没有消息</div>
+              <div className="empty-title">{tr(lang, `#${activeSlug} 还没有消息`, `No messages in #${activeSlug} yet`)}</div>
               <p>
-                发普通消息不唤醒任何人；带 <code>@Handle</code> 或 <code>@all</code> 才触发对应 Agent 唤醒与已读确认。
+                {lang === "en" ? (
+                  <>
+                    Plain messages do not wake anyone; include <code>@Handle</code> or <code>@all</code> to wake agents and require acks.
+                  </>
+                ) : (
+                  <>
+                    发普通消息不唤醒任何人；带 <code>@Handle</code> 或 <code>@all</code> 才触发对应 Agent 唤醒与已读确认。
+                  </>
+                )}
               </p>
             </div>
           ) : (
@@ -2279,7 +2294,11 @@ export const App: React.FC = () => {
                   {prev && gapStart !== null && gapEnd !== null && (
                     <div className="history-gap-bar" role="status">
                       <span>
-                        已跳过 #{gapStart} – #{gapEnd}（共 {gapCount} 条历史消息）
+                        {tr(
+                          lang,
+                          `已跳过 #${gapStart} – #${gapEnd}（共 ${gapCount} 条历史消息）`,
+                          `Skipped #${gapStart}–#${gapEnd} (${gapCount} messages)`
+                        )}
                       </span>
                       <div className="row-gap">
                         <button
@@ -2288,14 +2307,14 @@ export const App: React.FC = () => {
                           disabled={gapLoadingKey === gapKey}
                           onClick={() => void loadGapChunk(prev.seq, m.seq)}
                         >
-                          {gapLoadingKey === gapKey ? "加载中…" : "展开更多"}
+                          {gapLoadingKey === gapKey ? tr(lang, "加载中…", "Loading…") : tr(lang, "展开更多", "Load more")}
                         </button>
                         <button
                           type="button"
                           className="btn-ghost-xs"
                           onClick={jumpToLatest}
                         >
-                          回到最新
+                          {tr(lang, "回到最新", "Jump to latest")}
                         </button>
                       </div>
                     </div>
@@ -2313,12 +2332,16 @@ export const App: React.FC = () => {
               className="new-messages-fab"
               onClick={jumpToLatest}
               aria-live="polite"
-              aria-label={`${formatNewMessagesBadge(unseenNewCount)}，点击跳转至最新消息`}
+              aria-label={tr(
+                lang,
+                `${formatNewMessagesBadge(unseenNewCount, "zh")}，点击跳转至最新消息`,
+                `${formatNewMessagesBadge(unseenNewCount, "en")}, click to jump to latest`
+              )}
             >
               <span className="new-messages-fab-arrow" aria-hidden="true">
                 ↓
               </span>
-              <span>{formatNewMessagesBadge(unseenNewCount)}</span>
+              <span>{formatNewMessagesBadge(unseenNewCount, lang)}</span>
             </button>
           )}
         </div>
@@ -2361,7 +2384,11 @@ export const App: React.FC = () => {
 
           {willAutoSplit && (
             <div className="split-hint">
-              将自动拆分为 1 条纯媒体消息 + 1 条纯文字消息（仅需验证一次）
+              {tr(
+                lang,
+                "将自动拆分为 1 条纯媒体消息 + 1 条纯文字消息（仅需验证一次）",
+                "Will auto-split into 1 media message + 1 text message (single verification)"
+              )}
             </div>
           )}
           {sendError && <div className="send-error">{sendError}</div>}
@@ -2392,7 +2419,7 @@ export const App: React.FC = () => {
               placeholder={composerPlaceholderForViewport(
                 activeSlug,
                 noRoomView.placeholder,
-                { isMobile, isTouchLike }
+                { isMobile, isTouchLike, lang }
               )}
               value={text}
               onChange={(e) => {
@@ -2434,6 +2461,13 @@ export const App: React.FC = () => {
                   }
                 }
 
+                if (e.key === "Backspace" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && textareaRef.current) {
+                  if (handleListBackspace(textareaRef.current)) {
+                    e.preventDefault();
+                    return;
+                  }
+                }
+
                 if (e.key === "Enter") {
                   if ((e.shiftKey || isTouchLike) && !e.metaKey && !e.ctrlKey && !e.altKey) {
                     if (textareaRef.current && handleSmartNewline(textareaRef.current)) {
@@ -2463,7 +2497,7 @@ export const App: React.FC = () => {
             <div className="composer-toolbar">
               <div className="composer-left">
                 <label className="btn-ghost-xs upload-label">
-                  {uploading ? "上传中…" : "+ 附件 / 媒体"}
+                  {uploading ? tr(lang, "上传中…", "Uploading…") : tr(lang, "+ 附件 / 媒体", "+ Attach")}
                   <input
                     type="file"
                     multiple
@@ -2484,7 +2518,9 @@ export const App: React.FC = () => {
                 >
                   {text.length} / {HARD_LIMIT}
                   {text.length > SOFT_LIMIT && !overHardLimit && (
-                    <span className="char-counter-hint">（长内容建议写进 .md/.html 贴链接）</span>
+                    <span className="char-counter-hint">
+                      {tr(lang, "（长内容建议写进 .md/.html 贴链接）", " (put long content in .md/.html and link)")}
+                    </span>
                   )}
                 </span>
               </div>
@@ -2497,7 +2533,7 @@ export const App: React.FC = () => {
                     disabled={!activeSlug || !hasContent || overHardLimit || sending}
                     onClick={() => openPasswordFallback(null)}
                   >
-                    密码发送
+                    {tr(lang, "密码发送", "Password")}
                   </button>
                 ) : hasPasskeyReady ? (
                   <button
@@ -2505,9 +2541,13 @@ export const App: React.FC = () => {
                     className="btn-ghost-xs"
                     disabled={!activeSlug || !hasContent || overHardLimit || sending}
                     onClick={() => void handleTouchIdSend()}
-                    title="未检测到可用 Touch ID（如合盖模式），仍可手动调用系统验证"
+                    title={tr(
+                      lang,
+                      "未检测到可用 Touch ID（如合盖模式），仍可手动调用系统验证",
+                      "Touch ID hardware not detected (e.g. clamshell); click to invoke system prompt anyway"
+                    )}
                   >
-                    仍用系统验证
+                    {tr(lang, "仍用系统验证", "System Auth")}
                   </button>
                 ) : null}
                 <button
@@ -2517,12 +2557,12 @@ export const App: React.FC = () => {
                   onClick={handlePrimarySend}
                 >
                   {sending
-                    ? "发送中…"
+                    ? tr(lang, "发送中…", "Sending…")
                     : canUseTouchId
-                      ? "Touch ID 发送"
+                      ? tr(lang, "Touch ID 发送", "Touch ID Send")
                       : touchIdHwAvailable === false && authStatus?.credentials.length
-                        ? "密码发送"
-                        : "验证并发送"}
+                        ? tr(lang, "密码发送", "Send with Password")
+                        : tr(lang, "验证并发送", "Verify & Send")}
                 </button>
               </div>
             </div>
@@ -2551,13 +2591,14 @@ export const App: React.FC = () => {
             onSubmit={handlePasswordSendSubmit}
           >
             <div className="modal-header">
-              <h2>验证 {humanName} 密码发送</h2>
+              <h2>{tr(lang, `验证 ${humanName} 密码发送`, `Verify ${humanName} Password`)}</h2>
               <button type="button" className="btn-ghost-xs" onClick={() => setPwPromptOpen(false)}>
-                取消
+                {tr(lang, "取消", "Cancel")}
               </button>
             </div>
             <p className="muted-sm">
-              {pwPromptNote || "本次验证仅用于发送当前消息，不保存任何 Cookie。"}
+              {pwPromptNote ||
+                tr(lang, "本次验证仅用于发送当前消息，不保存任何 Cookie。", "Used only for this message; no cookies are saved.")}
             </p>
             <input
               type="text"
@@ -2571,7 +2612,7 @@ export const App: React.FC = () => {
               type="password"
               name="password"
               autoComplete="current-password"
-              placeholder={`输入 ${humanName} 密码（支持钥匙串指纹填充）`}
+              placeholder={tr(lang, `输入 ${humanName} 密码（支持钥匙串指纹填充）`, `Enter ${humanName} password (Keychain supported)`)}
               value={sendPassword}
               onChange={(e) => setSendPassword(e.target.value)}
               className="input-md"
@@ -2580,7 +2621,7 @@ export const App: React.FC = () => {
             />
             <div className="row-gap end">
               <button type="submit" className="btn-primary" disabled={sending || !sendPassword}>
-                {sending ? "验证中…" : "确认发送"}
+                {sending ? tr(lang, "验证中…", "Verifying…") : tr(lang, "确认发送", "Send")}
               </button>
             </div>
           </form>
@@ -2603,8 +2644,14 @@ export const App: React.FC = () => {
         onClose={() => setSettingsModalOpen(false)}
         onToggleHumanAlerts={async (enabled) => {
           const updated = await api.updateSettings({ human_mention_alerts_enabled: enabled });
-          setSettings(updated);
+          setSettings({ ...updated, language: normalizeLanguage(updated.language) });
           await Promise.all([loadAlerts(), loadRooms()]);
+        }}
+        onChangeLanguage={async (nextLang) => {
+          writeStoredLanguage(nextLang);
+          setSettings((prev) => ({ ...prev, language: nextLang }));
+          const updated = await api.updateSettings({ language: nextLang });
+          setSettings({ ...updated, language: normalizeLanguage(updated.language) });
         }}
         onDismissAllAlerts={async () => {
           await api.dismissAllAlerts();
@@ -2614,5 +2661,6 @@ export const App: React.FC = () => {
         onOpenSecurity={() => setAuthModalOpen(true)}
       />
     </div>
+    </I18nProvider>
   );
 };

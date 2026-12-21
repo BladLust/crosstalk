@@ -1,3 +1,4 @@
+import type { Language } from "./i18n";
 import type {
   AgentTokenUsage,
   QuotaBucket,
@@ -38,13 +39,19 @@ export function formatCompactTokens(tokens: number): string {
   return String(Math.round(tokens));
 }
 
-export function shortWindowLabel(bucket: Pick<QuotaBucket, "window" | "label">): string {
+export function shortWindowLabel(
+  bucket: Pick<QuotaBucket, "window" | "label">,
+  lang: Language = "zh"
+): string {
   const w = (bucket.window || "").trim().toLowerCase();
   const label = (bucket.label || "").trim();
   const dotIdx = label.indexOf("·");
   const suffix = dotIdx >= 0 ? label.slice(dotIdx + 1).trim() : "";
   if (w === "5h") return suffix ? `5h·${suffix}` : "5h";
-  if (w === "weekly" || w === "7d") return suffix ? `周·${suffix}` : "周";
+  if (w === "weekly" || w === "7d") {
+    const base = lang === "en" ? "7d" : "周";
+    return suffix ? `${base}·${suffix}` : base;
+  }
   return bucket.window || label;
 }
 
@@ -71,25 +78,33 @@ export function isBucketExpired(
   return Number.isFinite(target) && target < nowMs;
 }
 
-export function formatResetCountdown(resetIso: string | null, nowMs: number = Date.now()): string | null {
+export function formatResetCountdown(
+  resetIso: string | null,
+  nowMs: number = Date.now(),
+  lang: Language = "zh"
+): string | null {
   if (!resetIso) return null;
   const target = Date.parse(resetIso);
   if (!Number.isFinite(target)) return null;
+  const isEn = lang === "en";
   const diffSec = Math.floor((target - nowMs) / 1000);
   if (diffSec <= 0) {
+    if (isEn) return diffSec < -120 ? "Expired" : "Resetting soon";
     return diffSec < -120 ? "已过重置时间" : "即将重置";
   }
   const mins = Math.ceil(diffSec / 60);
   if (mins < 60) {
-    return `${mins}m 后重置`;
+    return isEn ? `Resets in ${mins}m` : `${mins}m 后重置`;
   }
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
   if (hours < 24) {
+    if (isEn) return remMins > 0 ? `Resets in ${hours}h ${remMins}m` : `Resets in ${hours}h`;
     return remMins > 0 ? `${hours}h ${remMins}m 后重置` : `${hours}h 后重置`;
   }
   const days = Math.floor(hours / 24);
   const remHours = hours % 24;
+  if (isEn) return remHours > 0 ? `Resets in ${days}d ${remHours}h` : `Resets in ${days}d`;
   return remHours > 0 ? `${days}d ${remHours}h 后重置` : `${days}d 后重置`;
 }
 
@@ -165,11 +180,13 @@ export interface MemberQuotaSummary {
 }
 
 export function deriveMemberContextSummary(
-  tokenUsage: AgentTokenUsage | null | undefined
+  tokenUsage: AgentTokenUsage | null | undefined,
+  lang: Language = "zh"
 ): MemberQuotaSummary | null {
   if (!tokenUsage || tokenUsage.remaining_pct == null || !Number.isFinite(tokenUsage.remaining_pct)) {
     return null;
   }
+  const isEn = lang === "en";
   const pct = clampPct(tokenUsage.remaining_pct);
   const hasExact =
     tokenUsage.remaining_tokens != null &&
@@ -178,18 +195,27 @@ export function deriveMemberContextSummary(
   const detail = hasExact
     ? `${formatCompactTokens(tokenUsage.remaining_tokens!)}/${formatCompactTokens(tokenUsage.limit_tokens!)}`
     : tokenUsage.model || null;
-  const titleParts = [`当前会话上下文剩余 ${pct.toFixed(1)}%`];
+  const titleParts = [
+    isEn ? `Session context remaining: ${pct.toFixed(1)}%` : `当前会话上下文剩余 ${pct.toFixed(1)}%`,
+  ];
   if (tokenUsage.used_tokens != null && tokenUsage.limit_tokens != null) {
     titleParts.push(
-      `已用 ${tokenUsage.used_tokens.toLocaleString()} / ${tokenUsage.limit_tokens.toLocaleString()} tokens`
+      isEn
+        ? `Used ${tokenUsage.used_tokens.toLocaleString()} / ${tokenUsage.limit_tokens.toLocaleString()} tokens`
+        : `已用 ${tokenUsage.used_tokens.toLocaleString()} / ${tokenUsage.limit_tokens.toLocaleString()} tokens`
     );
   }
-  if (tokenUsage.model) titleParts.push(`模型: ${tokenUsage.model}`);
-  if (tokenUsage.source === "codex_session") titleParts.push("来源: 本地 Codex 会话自动采样");
-  else if (tokenUsage.source === "reported") titleParts.push("来源: Agent 主动上报");
+  if (tokenUsage.model) {
+    titleParts.push(isEn ? `Model: ${tokenUsage.model}` : `模型: ${tokenUsage.model}`);
+  }
+  if (tokenUsage.source === "codex_session") {
+    titleParts.push(isEn ? "Source: local Codex session log" : "来源: 本地 Codex 会话自动采样");
+  } else if (tokenUsage.source === "reported") {
+    titleParts.push(isEn ? "Source: agent-reported" : "来源: Agent 主动上报");
+  }
   return {
     kind: "context",
-    label: `上下文剩 ${formatPct(pct)}`,
+    label: isEn ? `Context ${formatPct(pct)}` : `上下文剩 ${formatPct(pct)}`,
     detail,
     pct,
     level: quotaLevel(pct),
@@ -202,10 +228,11 @@ export function deriveMemberQuotaSummary(
   _hostId: string,
   tokenUsage: AgentTokenUsage | null | undefined,
   _snapshot?: QuotaSnapshot | null,
-  _nowMs?: number
+  _nowMs?: number,
+  lang: Language = "zh"
 ): MemberQuotaSummary | null {
   // Member status bars strictly show per-session context remaining %, never platform quota.
-  return deriveMemberContextSummary(tokenUsage);
+  return deriveMemberContextSummary(tokenUsage, lang);
 }
 
 export type WeeklyRingPlatform = "claude" | "codex" | "antigravity";
@@ -264,14 +291,16 @@ function selectPrimaryWeeklyBucket(
 
 export function extractWeeklyRingQuotas(
   snapshot: QuotaSnapshot | null,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  lang: Language = "zh"
 ): WeeklyRingQuota[] {
+  const isEn = lang === "en";
   return WEEKLY_RING_ORDER.map(({ platform, label }) => {
     const provider = snapshot?.providers.find(
       (p) => normalizePlatformKey(p.platform) === platform
     );
     if (!provider || !provider.available || provider.groups.length === 0) {
-      const reason = provider?.error || "暂无周额度数据";
+      const reason = provider?.error || (isEn ? "No weekly quota data" : "暂无周额度数据");
       return {
         platform,
         label,
@@ -280,7 +309,9 @@ export function extractWeeklyRingQuotas(
         pct: 0,
         level: "none",
         resetText: null,
-        title: `${label} 周额度：不可用（${reason}）`,
+        title: isEn
+          ? `${label} weekly quota: unavailable (${reason})`
+          : `${label} 周额度：不可用（${reason}）`,
       };
     }
 
@@ -294,18 +325,24 @@ export function extractWeeklyRingQuotas(
         pct: 0,
         level: "none",
         resetText: null,
-        title: `${label} 周额度：暂无每周额度字段`,
+        title: isEn
+          ? `${label} weekly quota: no weekly bucket`
+          : `${label} 周额度：暂无每周额度字段`,
       };
     }
 
     const { group, bucket } = selected;
     const expired = isBucketExpired(bucket, nowMs);
     const pct = clampPct(bucket.remaining_pct);
-    const resetText = formatResetCountdown(bucket.reset_time, nowMs);
+    const resetText = formatResetCountdown(bucket.reset_time, nowMs, lang);
     const groupSuffix = provider.groups.length > 1 ? ` (${shortGroupName(group)})` : "";
     const title = expired
-      ? `${label}${groupSuffix} 周额度：已过期（旧采样 ${pct.toFixed(1)}%，待刷新）`
-      : `${label}${groupSuffix} 周额度：剩余 ${pct.toFixed(1)}%${resetText ? `（${resetText}）` : ""}`;
+      ? isEn
+        ? `${label}${groupSuffix} weekly quota: expired (last ${pct.toFixed(1)}%, refresh needed)`
+        : `${label}${groupSuffix} 周额度：已过期（旧采样 ${pct.toFixed(1)}%，待刷新）`
+      : isEn
+        ? `${label}${groupSuffix} weekly quota: ${pct.toFixed(1)}% left${resetText ? ` (${resetText})` : ""}`
+        : `${label}${groupSuffix} 周额度：剩余 ${pct.toFixed(1)}%${resetText ? `（${resetText}）` : ""}`;
 
     return {
       platform,

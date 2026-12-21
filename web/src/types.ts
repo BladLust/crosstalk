@@ -134,6 +134,7 @@ export interface AuthStatus {
 export interface AppSettings {
   human_name: string;
   human_mention_alerts_enabled: boolean;
+  language?: "zh" | "en";
 }
 
 export interface UploadedItem {

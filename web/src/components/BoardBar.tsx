@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { tr, useLanguage } from "../i18n";
 import type { BoardItem, BoardState } from "../types";
 
 /**
@@ -105,6 +106,7 @@ interface Props {
 }
 
 export const BoardBar: React.FC<Props> = ({ board, isMobile = false, onSave, onDelete }) => {
+  const lang = useLanguage();
   const [editing, setEditing] = useState(false);
   const [mobileExpanded, setMobileExpanded] = useState(false);
   const triggerBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -201,7 +203,7 @@ export const BoardBar: React.FC<Props> = ({ board, isMobile = false, onSave, onD
         .replace(/^-|-$/g, "") ||
       `item-${Date.now().toString(36)}`;
     if (!labelInput.trim() || !valueInput.trim()) {
-      setErr("请填写标题和内容");
+      setErr(tr(lang, "请填写标题和内容", "Please fill in label and value"));
       return;
     }
     setBusy(true);
@@ -223,14 +225,14 @@ export const BoardBar: React.FC<Props> = ({ board, isMobile = false, onSave, onD
       <input
         ref={keyInputRef}
         type="text"
-        placeholder="key (如 gpu)"
+        placeholder={tr(lang, "key (如 gpu)", "key (e.g. gpu)")}
         value={keyInput}
         onChange={(e) => setKeyInput(e.target.value)}
         className="input-sm board-in-key"
       />
       <input
         type="text"
-        placeholder="标题 (如 GPU)"
+        placeholder={tr(lang, "标题 (如 GPU)", "Label (e.g. GPU)")}
         value={labelInput}
         onChange={(e) => setLabelInput(e.target.value)}
         className="input-sm board-in-label"
@@ -238,7 +240,7 @@ export const BoardBar: React.FC<Props> = ({ board, isMobile = false, onSave, onD
       />
       <input
         type="text"
-        placeholder="内容 (如 0,1,3,4 → Neon)"
+        placeholder={tr(lang, "内容 (如 0,1,3,4 → Neon)", "Value (e.g. 0,1 → Neon)")}
         value={valueInput}
         onChange={(e) => setValueInput(e.target.value)}
         className="input-sm board-in-val"
@@ -248,9 +250,9 @@ export const BoardBar: React.FC<Props> = ({ board, isMobile = false, onSave, onD
         value={iconInput}
         onChange={(e) => setIconInput(e.target.value)}
         className="input-sm board-in-icon"
-        title="选择内置图标，留空使用文字占位"
+        title={tr(lang, "选择内置图标，留空使用文字占位", "Choose an icon or leave empty for text badge")}
       >
-        <option value="">占位符</option>
+        <option value="">{tr(lang, "占位符", "Badge")}</option>
         {Object.keys(BOARD_ICONS).map((k) => (
           <option key={k} value={k}>
             {k}
@@ -259,10 +261,10 @@ export const BoardBar: React.FC<Props> = ({ board, isMobile = false, onSave, onD
       </select>
       <div className="board-editor-actions">
         <button type="submit" className="btn-primary-xs" disabled={busy}>
-          保存
+          {tr(lang, "保存", "Save")}
         </button>
         <button type="button" className="btn-ghost-xs" onClick={() => setEditing(false)}>
-          取消
+          {tr(lang, "取消", "Cancel")}
         </button>
       </div>
       {err && <span className="board-err">{err}</span>}
@@ -279,25 +281,35 @@ export const BoardBar: React.FC<Props> = ({ board, isMobile = false, onSave, onD
             aria-expanded={!collapsed}
             onClick={() => setMobileExpanded((v) => !v)}
           >
-            <span className="board-bar-title">置顶追踪</span>
+            <span className="board-bar-title">{tr(lang, "置顶追踪", "Pinned")}</span>
             <span className="board-count-badge">{board.items.length}</span>
             <span className="board-chevron" aria-hidden="true">
               {collapsed ? "▾" : "▴"}
             </span>
           </button>
         ) : (
-          <span className="board-bar-title">置顶追踪</span>
+          <span className="board-bar-title">{tr(lang, "置顶追踪", "Pinned")}</span>
         )}
         {!collapsed && (
           <div className="board-pills">
             {board.items.length === 0 ? (
-              <span className="board-empty">暂无条目 — 任意成员可通过 CLI 或右侧按钮记录共享状态</span>
+              <span className="board-empty">
+                {tr(
+                  lang,
+                  "暂无条目 — 任意成员可通过 CLI 或右侧按钮记录共享状态",
+                  "No pinned items — add shared facts via CLI or the button on the right"
+                )}
+              </span>
             ) : (
               board.items.map((item) => (
                 <div
                   key={item.key}
                   className="board-pill"
-                  title={`Key: ${item.key} · 更新人: ${item.updated_by} · ${item.updated_at}`}
+                  title={tr(
+                    lang,
+                    `Key: ${item.key} · 更新人: ${item.updated_by} · ${item.updated_at}`,
+                    `Key: ${item.key} · Updated by ${item.updated_by} · ${item.updated_at}`
+                  )}
                 >
                   {renderIconBadge(item)}
                   <span className="board-pill-label">{item.label}</span>
@@ -306,7 +318,7 @@ export const BoardBar: React.FC<Props> = ({ board, isMobile = false, onSave, onD
                   <button
                     type="button"
                     className="board-pill-btn"
-                    title="编辑"
+                    title={tr(lang, "编辑", "Edit")}
                     onClick={(e) => startEdit(item, e.currentTarget)}
                   >
                     ✎
@@ -314,7 +326,7 @@ export const BoardBar: React.FC<Props> = ({ board, isMobile = false, onSave, onD
                   <button
                     type="button"
                     className="board-pill-btn"
-                    title="删除"
+                    title={tr(lang, "删除", "Delete")}
                     onClick={() => onDelete(item.key)}
                   >
                     ×
@@ -333,7 +345,7 @@ export const BoardBar: React.FC<Props> = ({ board, isMobile = false, onSave, onD
             className="btn-ghost-xs"
             onClick={(e) => startNew(e.currentTarget)}
           >
-            + 条目
+            {tr(lang, "+ 条目", "+ Item")}
           </button>
         </div>
       </div>
@@ -349,17 +361,21 @@ export const BoardBar: React.FC<Props> = ({ board, isMobile = false, onSave, onD
                     className="modal-panel modal-sm"
                     role="dialog"
                     aria-modal="true"
-                    aria-label="编辑置顶追踪条目"
+                    aria-label={tr(lang, "编辑置顶追踪条目", "Edit pinned board item")}
                     onClick={(e) => e.stopPropagation()}
                   >
                     <div className="modal-header">
-                      <h2>{keyInput ? "编辑置顶条目" : "新增置顶条目"}</h2>
+                      <h2>
+                        {keyInput
+                          ? tr(lang, "编辑置顶条目", "Edit Pinned Item")
+                          : tr(lang, "新增置顶条目", "Add Pinned Item")}
+                      </h2>
                       <button
                         type="button"
                         className="btn-ghost-xs"
                         onClick={() => setEditing(false)}
                       >
-                        关闭
+                        {tr(lang, "关闭", "Close")}
                       </button>
                     </div>
                     {editorForm}

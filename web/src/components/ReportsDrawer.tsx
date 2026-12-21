@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api";
+import { tr, useLanguage } from "../i18n";
 import type { RoomReportItem } from "../types";
 import { handleColor } from "./MessageItem";
 
@@ -44,6 +45,7 @@ export const ReportsDrawer: React.FC<Props> = ({
   onClose,
   onJumpToMessage,
 }) => {
+  const lang = useLanguage();
   const [reports, setReports] = useState<RoomReportItem[]>([]);
   const [totalCount, setTotalCount] = useState<number>(0);
   const [senders, setSenders] = useState<string[]>([]);
@@ -192,7 +194,7 @@ export const ReportsDrawer: React.FC<Props> = ({
       setCopiedPath(p);
       setTimeout(() => setCopiedPath((cur) => (cur === p ? null : cur)), 1500);
     } catch {
-      window.prompt("复制报告路径：", p);
+      window.prompt(tr(lang, "复制报告路径：", "Copy report path:"), p);
     }
   };
 
@@ -204,16 +206,24 @@ export const ReportsDrawer: React.FC<Props> = ({
         className="modal-panel reports-panel"
         role="dialog"
         aria-modal="true"
-        aria-label={`#${room} 报告汇总`}
+        aria-label={tr(lang, `#${room} 报告汇总`, `#${room} Reports`)}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header reports-header">
           <div>
-            <h2>#{room} 报告汇总</h2>
+            <h2>{tr(lang, `#${room} 报告汇总`, `#${room} Reports`)}</h2>
             <p className="modal-sub">
               {status === "ready"
-                ? `显示 ${reports.length} 份（房间全历史共 ${totalCount} 份${includeAllFiles ? "文件" : "报告"}）`
-                : "汇总 Agent 在本房间全历史中发送的报告与文件"}
+                ? tr(
+                    lang,
+                    `显示 ${reports.length} 份（房间全历史共 ${totalCount} 份${includeAllFiles ? "文件" : "报告"}）`,
+                    `Showing ${reports.length} of ${totalCount} ${includeAllFiles ? "files" : "reports"} in room history`
+                  )
+                : tr(
+                    lang,
+                    "汇总 Agent 在本房间全历史中发送的报告与文件",
+                    "All reports and files shared by agents in this room"
+                  )}
             </p>
           </div>
           <div className="row-gap">
@@ -223,10 +233,10 @@ export const ReportsDrawer: React.FC<Props> = ({
               disabled={status === "loading"}
               onClick={() => void fetchReports()}
             >
-              刷新
+              {tr(lang, "刷新", "Refresh")}
             </button>
             <button type="button" className="btn-ghost-xs" onClick={onClose}>
-              关闭
+              {tr(lang, "关闭", "Close")}
             </button>
           </div>
         </div>
@@ -236,10 +246,10 @@ export const ReportsDrawer: React.FC<Props> = ({
             ref={searchRef}
             type="search"
             className="input-sm reports-search"
-            placeholder="搜索文件名、摘要或路径…"
+            placeholder={tr(lang, "搜索文件名、摘要或路径…", "Search filename, excerpt, or path…")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            aria-label="搜索报告"
+            aria-label={tr(lang, "搜索报告", "Search reports")}
           />
           <div className="reports-filter-row">
             <button
@@ -248,7 +258,7 @@ export const ReportsDrawer: React.FC<Props> = ({
               aria-pressed={onlyMentionsHuman}
               onClick={() => setOnlyMentionsHuman((v) => !v)}
             >
-              仅看 @{humanName}
+              {tr(lang, `仅看 @${humanName}`, `@${humanName} only`)}
             </button>
             <button
               type="button"
@@ -256,15 +266,15 @@ export const ReportsDrawer: React.FC<Props> = ({
               aria-pressed={includeAllFiles}
               onClick={() => setIncludeAllFiles((v) => !v)}
             >
-              全部文件
+              {tr(lang, "全部文件", "All files")}
             </button>
             <select
               className="input-sm reports-sender-select"
-              aria-label="按发送者筛选"
+              aria-label={tr(lang, "按发送者筛选", "Filter by sender")}
               value={senderFilter}
               onChange={(e) => setSenderFilter(e.target.value)}
             >
-              <option value="">全部 Agent</option>
+              <option value="">{tr(lang, "全部 Agent", "All agents")}</option>
               {senders.map((s) => (
                 <option key={s} value={s}>
                   @{s}
@@ -276,28 +286,32 @@ export const ReportsDrawer: React.FC<Props> = ({
 
         <div className="reports-list">
           {status === "loading" && reports.length === 0 ? (
-            <div className="reports-empty">正在加载报告汇总…</div>
+            <div className="reports-empty">{tr(lang, "正在加载报告汇总…", "Loading reports…")}</div>
           ) : status === "error" ? (
             <div className="reports-empty">
-              <div className="alert-err">{error || "加载报告失败"}</div>
+              <div className="alert-err">{error || tr(lang, "加载报告失败", "Failed to load reports")}</div>
               <button
                 type="button"
                 className="btn-primary-xs"
                 onClick={() => void fetchReports()}
               >
-                重试
+                {tr(lang, "重试", "Retry")}
               </button>
             </div>
           ) : reports.length === 0 ? (
             <div className="reports-empty">
               <div>
                 {totalCount === 0
-                  ? `Agent 尚未在 #${room} 发送过${includeAllFiles ? "文件" : "报告"}`
-                  : "当前筛选条件下没有匹配的报告"}
+                  ? tr(
+                      lang,
+                      `Agent 尚未在 #${room} 发送过${includeAllFiles ? "文件" : "报告"}`,
+                      `No ${includeAllFiles ? "files" : "reports"} shared by agents in #${room} yet`
+                    )
+                  : tr(lang, "当前筛选条件下没有匹配的报告", "No reports match the current filters")}
               </div>
               {hasActiveFilters && (
                 <button type="button" className="btn-ghost-xs" onClick={resetFilters}>
-                  重置筛选
+                  {tr(lang, "重置筛选", "Reset filters")}
                 </button>
               )}
             </div>
@@ -324,7 +338,9 @@ export const ReportsDrawer: React.FC<Props> = ({
                     {r.mentions_human && (
                       <span className="mention-pill mention-human">@{humanName}</span>
                     )}
-                    {!r.exists && <span className="report-missing-tag">文件不存在</span>}
+                    {!r.exists && (
+                      <span className="report-missing-tag">{tr(lang, "文件不存在", "Missing")}</span>
+                    )}
                   </div>
                   {r.size != null && <span className="file-chip-size">{formatSize(r.size)}</span>}
                 </div>
@@ -337,7 +353,9 @@ export const ReportsDrawer: React.FC<Props> = ({
                     />
                     @{r.latest_sender_handle}
                     {r.senders.length > 1 && (
-                      <span className="report-meta-muted">等 {r.senders.length} 位</span>
+                      <span className="report-meta-muted">
+                        {tr(lang, `等 ${r.senders.length} 位`, `+${r.senders.length - 1}`)}
+                      </span>
                     )}
                   </span>
                   <span className="report-meta-muted">#{r.latest_seq}</span>
@@ -345,7 +363,9 @@ export const ReportsDrawer: React.FC<Props> = ({
                     {formatDateTime(r.latest_created_at)}
                   </time>
                   {r.mention_count > 1 && (
-                    <span className="report-meta-muted">引用 {r.mention_count} 次</span>
+                    <span className="report-meta-muted">
+                      {tr(lang, `引用 ${r.mention_count} 次`, `${r.mention_count} refs`)}
+                    </span>
                   )}
                 </div>
 
@@ -359,7 +379,7 @@ export const ReportsDrawer: React.FC<Props> = ({
                       target="_blank"
                       rel="noopener noreferrer"
                     >
-                      排版预览
+                      {tr(lang, "排版预览", "Preview")}
                     </a>
                   )}
                   {r.servable && (
@@ -369,7 +389,7 @@ export const ReportsDrawer: React.FC<Props> = ({
                       target="_blank"
                       rel="noopener noreferrer"
                     >
-                      {r.previewable ? "原文" : "打开"}
+                      {r.previewable ? tr(lang, "原文", "Raw") : tr(lang, "打开", "Open")}
                     </a>
                   )}
                   <button
@@ -381,14 +401,14 @@ export const ReportsDrawer: React.FC<Props> = ({
                       onJumpToMessage(r.latest_seq);
                     }}
                   >
-                    跳至 #{r.latest_seq}
+                    {tr(lang, `跳至 #${r.latest_seq}`, `Jump #${r.latest_seq}`)}
                   </button>
                   <button
                     type="button"
                     className="chip-btn"
                     onClick={() => void copyPath(r.path)}
                   >
-                    {copiedPath === r.path ? "已复制" : "复制路径"}
+                    {copiedPath === r.path ? tr(lang, "已复制", "Copied") : tr(lang, "复制路径", "Copy path")}
                   </button>
                 </div>
               </article>

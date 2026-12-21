@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { api } from "../api";
+import { tr, useLanguage } from "../i18n";
 import type { AuthStatus } from "../types";
 import {
   isWebAuthnSupported,
@@ -15,6 +16,7 @@ interface Props {
 }
 
 export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdated }) => {
+  const lang = useLanguage();
   const [setupPw1, setSetupPw1] = useState("");
   const [setupPw2, setSetupPw2] = useState("");
   const [regPw, setRegPw] = useState("");
@@ -42,11 +44,11 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
     setErrMsg(null);
     setStatusMsg(null);
     if (setupPw1.length < 4) {
-      setErrMsg("密码至少 4 位");
+      setErrMsg(tr(lang, "密码至少 4 位", "Password must be at least 4 characters"));
       return;
     }
     if (setupPw1 !== setupPw2) {
-      setErrMsg("两次输入不一致");
+      setErrMsg(tr(lang, "两次输入不一致", "Passwords do not match"));
       return;
     }
     setBusy(true);
@@ -55,7 +57,13 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
       setRegPw(setupPw1);
       setSetupPw1("");
       setSetupPw2("");
-      setStatusMsg(`${humanName} 密码已初始化！现在可以在下方绑定 Apple Touch ID。`);
+      setStatusMsg(
+        tr(
+          lang,
+          `${humanName} 密码已初始化！现在可以在下方绑定 Apple Touch ID。`,
+          `${humanName} password set! You can now register Apple Touch ID below.`
+        )
+      );
       await onUpdated();
     } catch (ex) {
       setErrMsg(ex instanceof Error ? ex.message : String(ex));
@@ -77,7 +85,13 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
       const resp = await api.webauthnRegisterOptions(regPw, regLabel.trim() || "Mac Touch ID");
       const publicKey = prepareCreationOptions(resp.options);
       setPreparedReg({ challengeId: resp.challenge_id, publicKey });
-      setStatusMsg("验证通过！请点击下方「立即按 Touch ID 绑定」完成指纹登记。");
+      setStatusMsg(
+        tr(
+          lang,
+          "验证通过！请点击下方「立即按 Touch ID 绑定」完成指纹登记。",
+          "Verified! Click 'Register Touch ID now' below to enroll."
+        )
+      );
     } catch (ex) {
       setErrMsg(ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -97,7 +111,7 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
       // Called directly in click handler with ZERO prior await for Safari user-activation compliance
       const cred = (await navigator.credentials.create({ publicKey })) as PublicKeyCredential | null;
       if (!cred) {
-        setErrMsg("已取消 Touch ID 绑定");
+        setErrMsg(tr(lang, "已取消 Touch ID 绑定", "Touch ID registration cancelled"));
         return;
       }
       setBusy(true);
@@ -105,7 +119,13 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
       await api.webauthnRegisterVerify(challengeId, serialized);
       setPreparedReg(null);
       setRegPw("");
-      setStatusMsg("Touch ID 绑定成功！之后发送消息只需轻触指纹，全程零 Cookie。");
+      setStatusMsg(
+        tr(
+          lang,
+          "Touch ID 绑定成功！之后发送消息只需轻触指纹，全程零 Cookie。",
+          "Touch ID registered! You can now verify messages with Touch ID (zero cookies)."
+        )
+      );
       await onUpdated();
     } catch (ex) {
       setPreparedReg(null);
@@ -119,14 +139,14 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
     setErrMsg(null);
     setStatusMsg(null);
     if (!delPw) {
-      setErrMsg("请先在下方输入当前密码以移除凭证");
+      setErrMsg(tr(lang, "请先在下方输入当前密码以移除凭证", "Enter your current password below to remove this credential"));
       return;
     }
     setBusy(true);
     try {
       await api.webauthnDeleteCredential(credId, delPw);
       setDelPw("");
-      setStatusMsg("已移除该 Touch ID 凭证");
+      setStatusMsg(tr(lang, "已移除该 Touch ID 凭证", "Touch ID credential removed"));
       await onUpdated();
     } catch (ex) {
       setErrMsg(ex instanceof Error ? ex.message : String(ex));
@@ -144,7 +164,7 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
       await api.changePassword(curPw, newPw);
       setCurPw("");
       setNewPw("");
-      setStatusMsg("密码已修改");
+      setStatusMsg(tr(lang, "密码已修改", "Password updated"));
     } catch (ex) {
       setErrMsg(ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -157,13 +177,17 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div>
-            <h2>{humanName} 身份安全设置</h2>
+            <h2>{tr(lang, `${humanName} 身份安全设置`, `${humanName} Security`)}</h2>
             <p className="modal-sub">
-              零 Cookie 架构 · 仅在发送消息时逐条验证 Touch ID 或密码
+              {tr(
+                lang,
+                "零 Cookie 架构 · 仅在发送消息时逐条验证 Touch ID 或密码",
+                "Zero-cookie architecture · Touch ID or password verified per message"
+              )}
             </p>
           </div>
           <button type="button" className="btn-ghost-xs" onClick={onClose}>
-            关闭
+            {tr(lang, "关闭", "Close")}
           </button>
         </div>
 
@@ -172,12 +196,18 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
 
         {!authStatus.password_configured ? (
           <form className="auth-section" onSubmit={handleSetupPassword}>
-            <h3>第一步：设置 {humanName} 密码</h3>
-            <p className="muted-sm">密码仅存加盐 scrypt 哈希，任何 Agent 无法接触明文。</p>
+            <h3>{tr(lang, `第一步：设置 ${humanName} 密码`, `Step 1: Set ${humanName} Password`)}</h3>
+            <p className="muted-sm">
+              {tr(
+                lang,
+                "密码仅存加盐 scrypt 哈希，任何 Agent 无法接触明文。",
+                "Stored only as a salted scrypt hash; agents cannot access it."
+              )}
+            </p>
             <input
               type="password"
               autoComplete="new-password"
-              placeholder="设置密码（至少 4 位）"
+              placeholder={tr(lang, "设置密码（至少 4 位）", "Password (min 4 characters)")}
               value={setupPw1}
               onChange={(e) => setSetupPw1(e.target.value)}
               className="input-md"
@@ -186,27 +216,29 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
             <input
               type="password"
               autoComplete="new-password"
-              placeholder="再次确认密码"
+              placeholder={tr(lang, "再次确认密码", "Confirm password")}
               value={setupPw2}
               onChange={(e) => setSetupPw2(e.target.value)}
               className="input-md"
               required
             />
             <button type="submit" className="btn-primary" disabled={busy}>
-              初始化密码
+              {tr(lang, "初始化密码", "Set Password")}
             </button>
           </form>
         ) : (
           <>
             <div className="auth-section">
-              <h3>Apple Touch ID 指纹发送（WebAuthn）</h3>
+              <h3>{tr(lang, "Apple Touch ID 指纹发送（WebAuthn）", "Apple Touch ID (WebAuthn)")}</h3>
               {!isLocalhost && (
                 <div className="alert-err">
-                  当前访问地址不是 <code>localhost</code>，Safari 要求通过{" "}
+                  {tr(lang, "当前访问地址不是 ", "Current host is not ")}
+                  <code>localhost</code>
+                  {tr(lang, "，Safari 要求通过 ", "; Safari requires ")}
                   <a href={`http://localhost:${window.location.port || "42917"}`}>
                     http://localhost:{window.location.port || "42917"}
-                  </a>{" "}
-                  使用 Touch ID。
+                  </a>
+                  {tr(lang, " 使用 Touch ID。", " for Touch ID.")}
                 </div>
               )}
 
@@ -217,8 +249,8 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
                       <div>
                         <div className="cred-label">{c.label}</div>
                         <div className="cred-meta">
-                          ID: {c.credential_id.slice(0, 12)}… · 上次使用:{" "}
-                          {c.last_used_at ? new Date(c.last_used_at).toLocaleString() : "尚未使用"}
+                          ID: {c.credential_id.slice(0, 12)}… · {tr(lang, "上次使用: ", "Last used: ")}
+                          {c.last_used_at ? new Date(c.last_used_at).toLocaleString() : tr(lang, "尚未使用", "Never")}
                         </div>
                       </div>
                       <button
@@ -227,13 +259,13 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
                         onClick={() => handleDeleteCred(c.credential_id)}
                         disabled={busy}
                       >
-                        移除
+                        {tr(lang, "移除", "Remove")}
                       </button>
                     </div>
                   ))}
                   <input
                     type="password"
-                    placeholder="如需移除上方凭证，先在此输入当前密码"
+                    placeholder={tr(lang, "如需移除上方凭证，先在此输入当前密码", "Enter current password to remove a credential")}
                     value={delPw}
                     onChange={(e) => setDelPw(e.target.value)}
                     className="input-sm"
@@ -245,7 +277,7 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
                 <form className="inline-stack" onSubmit={handlePrepareTouchId}>
                   <input
                     type="text"
-                    placeholder="设备名称（如 Mac Touch ID）"
+                    placeholder={tr(lang, "设备名称（如 Mac Touch ID）", "Device name (e.g. Mac Touch ID)")}
                     value={regLabel}
                     onChange={(e) => setRegLabel(e.target.value)}
                     className="input-md"
@@ -253,7 +285,7 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
                   <input
                     type="password"
                     autoComplete="current-password"
-                    placeholder={`输入当前 ${humanName} 密码以授权绑定指纹`}
+                    placeholder={tr(lang, `输入当前 ${humanName} 密码以授权绑定指纹`, `Current ${humanName} password to authorize Touch ID`)}
                     value={regPw}
                     onChange={(e) => setRegPw(e.target.value)}
                     className="input-md"
@@ -264,12 +296,14 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
                     className="btn-primary"
                     disabled={busy || !webauthnOk}
                   >
-                    1. 验证密码并准备 Touch ID
+                    {tr(lang, "1. 验证密码并准备 Touch ID", "1. Verify password & prepare Touch ID")}
                   </button>
                 </form>
               ) : (
                 <div className="touchid-ready-box">
-                  <p className="muted-sm">已就绪，点击下方按钮立即呼出 Safari Touch ID 弹窗：</p>
+                  <p className="muted-sm">
+                    {tr(lang, "已就绪，点击下方按钮立即呼出 Safari Touch ID 弹窗：", "Ready — click below to open Safari Touch ID prompt:")}
+                  </p>
                   <div className="row-gap">
                     <button
                       type="button"
@@ -277,14 +311,14 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
                       onClick={handleExecuteTouchIdRegister}
                       disabled={busy}
                     >
-                      2. 立即按 Touch ID 绑定
+                      {tr(lang, "2. 立即按 Touch ID 绑定", "2. Register Touch ID now")}
                     </button>
                     <button
                       type="button"
                       className="btn-ghost-xs"
                       onClick={() => setPreparedReg(null)}
                     >
-                      取消
+                      {tr(lang, "取消", "Cancel")}
                     </button>
                   </div>
                 </div>
@@ -292,11 +326,11 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
             </div>
 
             <form className="auth-section" onSubmit={handleChangePassword}>
-              <h3>修改密码</h3>
+              <h3>{tr(lang, "修改密码", "Change Password")}</h3>
               <input
                 type="password"
                 autoComplete="current-password"
-                placeholder="当前密码"
+                placeholder={tr(lang, "当前密码", "Current password")}
                 value={curPw}
                 onChange={(e) => setCurPw(e.target.value)}
                 className="input-md"
@@ -305,14 +339,14 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
               <input
                 type="password"
                 autoComplete="new-password"
-                placeholder="新密码（至少 4 位）"
+                placeholder={tr(lang, "新密码（至少 4 位）", "New password (min 4 characters)")}
                 value={newPw}
                 onChange={(e) => setNewPw(e.target.value)}
                 className="input-md"
                 required
               />
               <button type="submit" className="btn-secondary" disabled={busy}>
-                更新密码
+                {tr(lang, "更新密码", "Update Password")}
               </button>
             </form>
           </>

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { tr, useLanguage } from "../i18n";
 import type { QuotaSnapshot } from "../types";
 import {
   clampPct,
@@ -112,11 +113,12 @@ export const QuotaPanel: React.FC<Props> = ({
     }
   }, [isCompact]);
 
+  const lang = useLanguage();
   const effectiveNow = nowMs ?? Date.now();
   const availableProviders = (snapshot?.providers || []).filter(
     (p) => p.available && p.groups.length > 0
   );
-  const weeklyRings = extractWeeklyRingQuotas(snapshot, effectiveNow);
+  const weeklyRings = extractWeeklyRingQuotas(snapshot, effectiveNow, lang);
 
   const toggle = () => {
     userToggledRef.current = true;
@@ -135,8 +137,8 @@ export const QuotaPanel: React.FC<Props> = ({
           <span className="quota-chevron" aria-hidden="true">
             {collapsed ? "▸" : "▾"}
           </span>
-          <span className="quota-title-label">额度</span>
-          <span className="quota-rings" aria-label="三平台周额度概览">
+          <span className="quota-title-label">{tr(lang, "额度", "QUOTA")}</span>
+          <span className="quota-rings" aria-label={tr(lang, "三平台周额度概览", "Weekly quota overview")}>
             {weeklyRings.map((ring) => {
               const offset = RING_CIRCUMFERENCE * (1 - ring.pct / 100);
               return (
@@ -182,8 +184,8 @@ export const QuotaPanel: React.FC<Props> = ({
           className="btn-ghost-xs quota-refresh-btn"
           disabled={refreshing}
           onClick={onRefresh}
-          title="刷新平台额度与本地会话上下文"
-          aria-label="刷新额度"
+          title={tr(lang, "刷新平台额度与本地会话上下文", "Refresh platform quotas & local session context")}
+          aria-label={tr(lang, "刷新额度", "Refresh quota")}
         >
           <RefreshCircleIcon spinning={refreshing} />
         </button>
@@ -192,21 +194,29 @@ export const QuotaPanel: React.FC<Props> = ({
       {!collapsed && (
         <div className="quota-body">
           {status === "loading" && !snapshot ? (
-            <div className="muted-xs">正在读取平台额度…</div>
+            <div className="muted-xs">{tr(lang, "正在读取平台额度…", "Loading platform quotas…")}</div>
           ) : status === "error" && !snapshot ? (
             <div className="quota-err-row">
-              <span className="muted-xs">{error || "读取额度失败"}</span>
+              <span className="muted-xs">{error || tr(lang, "读取额度失败", "Failed to load quotas")}</span>
               <button type="button" className="btn-ghost-xs" onClick={onRefresh}>
-                重试
+                {tr(lang, "重试", "Retry")}
               </button>
             </div>
           ) : availableProviders.length === 0 ? (
             <div className="muted-xs">
-              未检测到平台额度（支持 Claude 上报、Codex 会话与 agy CLI）
+              {tr(
+                lang,
+                "未检测到平台额度（支持 Claude 上报、Codex 会话与 agy CLI）",
+                "No platform quotas detected (Claude report, Codex sessions, agy CLI)"
+              )}
             </div>
           ) : (
             <div className="quota-providers">
-              {error && <div className="quota-inline-err">刷新失败：{error}</div>}
+              {error && (
+                <div className="quota-inline-err">
+                  {tr(lang, `刷新失败：${error}`, `Refresh failed: ${error}`)}
+                </div>
+              )}
               {availableProviders.map((prov) => (
                 <div key={prov.platform} className="quota-provider">
                   <div className="quota-provider-head">
@@ -224,21 +234,29 @@ export const QuotaPanel: React.FC<Props> = ({
                         const expired = isBucketExpired(b, effectiveNow);
                         const pct = clampPct(b.remaining_pct);
                         const lvl = expired ? "stale" : quotaLevel(pct);
-                        const reset = formatResetCountdown(b.reset_time, effectiveNow);
+                        const reset = formatResetCountdown(b.reset_time, effectiveNow, lang);
                         return (
                           <div
                             key={b.id}
                             className="quota-bucket"
                             title={
                               expired
-                                ? `${grp.name} · ${b.label}: 已过重置时间（旧采样 ${pct.toFixed(1)}%，待刷新）`
-                                : `${grp.name} · ${b.label}: 剩余 ${pct.toFixed(1)}%${reset ? `（${reset}）` : ""}`
+                                ? tr(
+                                    lang,
+                                    `${grp.name} · ${b.label}: 已过重置时间（旧采样 ${pct.toFixed(1)}%，待刷新）`,
+                                    `${grp.name} · ${shortWindowLabel(b, lang)}: Expired (last ${pct.toFixed(1)}%, refresh needed)`
+                                  )
+                                : tr(
+                                    lang,
+                                    `${grp.name} · ${b.label}: 剩余 ${pct.toFixed(1)}%${reset ? `（${reset}）` : ""}`,
+                                    `${grp.name} · ${shortWindowLabel(b, lang)}: ${pct.toFixed(1)}% left${reset ? ` (${reset})` : ""}`
+                                  )
                             }
                           >
                             <div className="quota-bucket-top">
-                              <span className="quota-win">{shortWindowLabel(b)}</span>
+                              <span className="quota-win">{shortWindowLabel(b, lang)}</span>
                               <span className={`quota-pct lvl-${lvl}`}>
-                                {expired ? "已过期" : formatPct(pct)}
+                                {expired ? tr(lang, "已过期", "Expired") : formatPct(pct)}
                               </span>
                               {reset && <span className="quota-reset">{reset}</span>}
                             </div>

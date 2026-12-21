@@ -45,6 +45,15 @@ def human_mention_alerts_enabled() -> bool:
     return bool(load_settings().get("human_mention_alerts_enabled", False))
 
 
+VALID_UI_LANGUAGES = {"zh", "en"}
+
+
+def ui_language() -> str:
+    """UI language preference stored in git-ignored data/settings.json ('zh' or 'en')."""
+    raw = str(load_settings().get("language", "")).strip().lower()
+    return raw if raw in VALID_UI_LANGUAGES else "zh"
+
+
 def _load_human_handle() -> str:
     """The human's display name stays local: env, then git-ignored data/settings.json."""
     name = os.environ.get("CHATROOM_HUMAN_NAME", "").strip()

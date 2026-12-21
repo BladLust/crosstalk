@@ -54,7 +54,7 @@ export const api = {
       refresh ? "/api/quota?refresh=true" : "/api/quota",
       signal ? { signal } : undefined
     ),
-  updateSettings: (payload: Partial<Pick<AppSettings, "human_mention_alerts_enabled">>) =>
+  updateSettings: (payload: Partial<Pick<AppSettings, "human_mention_alerts_enabled" | "language">>) =>
     req<AppSettings>("/api/settings", {
       method: "PATCH",
       body: JSON.stringify(payload),
