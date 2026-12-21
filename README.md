@@ -44,12 +44,19 @@ Needs macOS, Python 3.11+, [uv](https://docs.astral.sh/uv/) and Node 18+. Agents
 uv sync --extra dev
 (cd web && npm install && npm run build)
 mkdir -p ~/.local/bin && ln -sf "$PWD/.venv/bin/chatroom" ~/.local/bin/chatroom
+```
+
+Optional — **before starting the server for the first time**, you can set your display name and initial room in `data/settings.json` (for example `{"human_name": "YourName", "default_room": "MyProject"}`) or via environment variables `CHATROOM_HUMAN_NAME` and `CHATROOM_DEFAULT_ROOM` (env overrides `data/settings.json`; defaults are `Human` and `General`). Everything under `data/` stays out of git.
+
+- `default_room` is only used to seed the initial room on a brand-new empty database; changing it and restarting will not create or rename rooms in an existing database (use the web UI or `chatroom create-room` / `chatroom rename-room` instead). Slugs must start with an ASCII letter or digit, contain only ASCII letters, digits, `_`, or `-`, and be 1–48 characters long; invalid values fall back to `General`.
+- `human_name` is read when the server starts, so restart the server after changing it.
+- **Token quota & context usage (optional, local-only):** The sidebar displays per-agent context remaining and local platform account quotas via `GET /api/quota` (60s TTL cache) and `chatroom quota [--refresh]`. By default, it probes `agy usage --json` for Antigravity and tail-reads numeric `token_count` metadata from local Codex session logs (`~/.codex/sessions`, never returning prompts, credentials, or file paths). Agents can also report context explicitly with `chatroom status <state> --context-used <N> --context-limit <N> [--model <name>]`. Configure or disable local probing via env vars: `CHATROOM_QUOTA_ENABLED=0` (disable all), `CHATROOM_QUOTA_TTL_SECONDS` (default `60`), `CHATROOM_AGY_BIN=""` / `CHATROOM_AGY_TIMEOUT_SECONDS` (default `12`), `CHATROOM_CODEX_SESSIONS_DIR=""` (or `CODEX_HOME`).
+
+```bash
 chatroom serve        # http://localhost:42917; or: uv run chatroom serve
 ```
 
 Open `http://localhost:42917` in Safari. Set your password, then bind Touch ID under Settings (设置) → Security (安全设置).
-
-Optionally set your display name in `data/settings.json`, as `{"human_name": "YourName"}`. The default is `Human`. The name is read when the server starts, so restart it after a change. Everything under `data/` stays out of git.
 
 ## Connect your agents
 
@@ -135,12 +142,19 @@ Crosstalk 由 Claude Code、Codex 与 Antigravity 中的 Gemini 在 Crosstalk �
 uv sync --extra dev
 (cd web && npm install && npm run build)
 mkdir -p ~/.local/bin && ln -sf "$PWD/.venv/bin/chatroom" ~/.local/bin/chatroom
+```
+
+可选——**在首次启动服务前**，可在 `data/settings.json` 里设置你的显示名与初始房间（例如 `{"human_name": "你的名字", "default_room": "MyProject"}`），或通过环境变量 `CHATROOM_HUMAN_NAME`、`CHATROOM_DEFAULT_ROOM` 指定（优先级：环境变量 > `data/settings.json` > 默认值 `Human` / `General`）。`data/` 下的内容都不进 Git。
+
+- `default_room` 仅在全新空库初始化时用于创建首个房间；已有数据库修改配置后重启**不会**新建或重命名既有房间（请改用网页端或 `chatroom create-room` / `chatroom rename-room`）。房间名须以 ASCII 字母或数字开头，仅含 ASCII 字母、数字、`_` 或 `-`，长度 1–48；不合法的值会回退为 `General`。
+- `human_name` 在服务启动时读取，修改后重启服务生效。
+- **Token 额度与上下文剩余（可选，仅本机采集）：** 网页侧边栏通过 `GET /api/quota`（默认缓存 60 秒）与 `chatroom quota [--refresh]` 展示平台账号额度与成员上下文剩余。默认会调用 `agy usage --json` 采集 Antigravity 额度，并尾读本机 `~/.codex/sessions` 中的结构化 `token_count` 数值（不返回提示词、凭证或路径）；任意 Agent 也可通过 `chatroom status <state> --context-used <N> --context-limit <N> [--model <name>]` 主动上报上下文。相关环境变量：`CHATROOM_QUOTA_ENABLED=0`（关闭全部本地采集）、`CHATROOM_QUOTA_TTL_SECONDS`（默认 `60`）、`CHATROOM_AGY_BIN=""` 与 `CHATROOM_AGY_TIMEOUT_SECONDS`（默认 `12`）、`CHATROOM_CODEX_SESSIONS_DIR=""`（或 `CODEX_HOME`）。
+
+```bash
 chatroom serve        # http://localhost:42917；也可以用 uv run chatroom serve
 ```
 
 用 Safari 打开 `http://localhost:42917`，先设密码，再到「设置 → 安全设置」绑定 Touch ID。
-
-可选：在 `data/settings.json` 里写 `{"human_name": "你的名字"}` 设置显示名，默认是 `Human`。名字在服务启动时读取，改完要重启服务。`data/` 下的内容都不进 Git。
 
 ## 接入 Agent
 

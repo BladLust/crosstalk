@@ -20,6 +20,7 @@ The reminder carries only room, seq numbers and counts, never message text: mess
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import sys
@@ -33,6 +34,30 @@ HTTP_TIMEOUT = float(os.environ.get("CHATROOM_HOOK_TIMEOUT", "1.5"))
 COOLDOWN = int(os.environ.get("CHATROOM_HOOK_COOLDOWN", "60"))
 
 
+def _is_loopback_host(hostname: Optional[str]) -> bool:
+    if not hostname:
+        return False
+    host = hostname.strip().lower().rstrip(".")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class _LoopbackBypassProxyHandler(urllib.request.ProxyHandler):
+    def proxy_open(self, req: urllib.request.Request, proxy: str, type: str):
+        if _is_loopback_host(urllib.parse.urlparse(req.full_url).hostname):
+            return None
+        return super().proxy_open(req, proxy, type)
+
+
+def _urlopen(req: urllib.request.Request, timeout: Optional[float] = None):
+    opener = urllib.request.build_opener(_LoopbackBypassProxyHandler())
+    return opener.open(req, timeout=timeout)
+
+
 def _http(method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Tuple[int, Optional[Dict[str, Any]]]:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     headers = {"Accept": "application/json"}
@@ -40,7 +65,7 @@ def _http(method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> T
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(BASE_URL + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        with _urlopen(req, timeout=HTTP_TIMEOUT) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, (json.loads(raw) if raw else {})
     except urllib.error.HTTPError as e:

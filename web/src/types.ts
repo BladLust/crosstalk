@@ -11,6 +11,16 @@ export interface RoomSummary {
   open_alerts?: number;
 }
 
+export interface AgentTokenUsage {
+  used_tokens: number | null;
+  limit_tokens: number | null;
+  remaining_tokens: number | null;
+  remaining_pct: number | null;
+  model: string | null;
+  updated_at: string | null;
+  source: "reported" | "codex_session" | string;
+}
+
 export interface RoomMember {
   conv_id: string;
   handle: string;
@@ -24,6 +34,7 @@ export interface RoomMember {
   watch_online: boolean;
   last_read_seq: number;
   joined_at: string;
+  token_usage?: AgentTokenUsage | null;
 }
 
 export interface FileRef {
@@ -132,4 +143,61 @@ export interface UploadedItem {
   kind: "media" | "file";
   media_type: "image" | "video" | null;
   size: number;
+}
+
+export interface RoomReportItem {
+  path: string;
+  name: string;
+  ext: string;
+  exists: boolean;
+  size: number | null;
+  servable: boolean;
+  previewable: boolean;
+  latest_seq: number;
+  latest_created_at: string;
+  latest_sender_handle: string;
+  latest_sender_conv_id: string | null;
+  latest_excerpt: string;
+  mentions_human: boolean;
+  senders: string[];
+  mention_count: number;
+  message_seqs: number[];
+}
+
+export interface RoomReportsResponse {
+  room: string;
+  total_count: number;
+  senders: string[];
+  reports: RoomReportItem[];
+}
+
+export interface QuotaBucket {
+  id: string;
+  window: string;
+  label: string;
+  remaining_pct: number;
+  reset_time: string | null;
+}
+
+export interface QuotaGroup {
+  id: string;
+  name: string;
+  buckets: QuotaBucket[];
+}
+
+export interface QuotaProvider {
+  platform: string;
+  label: string;
+  available: boolean;
+  source: string;
+  updated_at: string;
+  error: string | null;
+  plan_type?: string | null;
+  groups: QuotaGroup[];
+}
+
+export interface QuotaSnapshot {
+  fetched_at: string;
+  cache_ttl_seconds: number;
+  providers: QuotaProvider[];
 }

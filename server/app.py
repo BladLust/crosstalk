@@ -3,27 +3,45 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import math
 import mimetypes
 import os
 import re
 import secrets
 import shutil
+import stat
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterable
 
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import alarms, auth, codex_queue, config, db, macos, mentions
+from . import alarms, auth, codex_queue, config, db, macos, mentions, quota
 from .events import broker
 
-ROOM_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+ROOM_SLUG_RE = config.ROOM_SLUG_RE
 HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 BOARD_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
+MAX_CONTEXT_TOKENS = (1 << 63) - 1  # SQLite signed INT64 max
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    if isinstance(val, float) and not math.isfinite(val):
+        return str(val)
+    if isinstance(val, dict):
+        return {k: _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_json_value(v) for v in val]
+    if isinstance(val, tuple):
+        return [_sanitize_json_value(v) for v in val]
+    return val
 
 
 def _validate_handle(handle: str) -> str:
@@ -58,7 +76,79 @@ def _is_busy_stale(status: str, status_updated_at: str | None) -> bool:
     return age >= config.STALE_BUSY_SECONDS
 
 
+def _db_token_usage(row: Any) -> dict[str, Any] | None:
+    keys = row.keys() if hasattr(row, "keys") else ()
+    if "context_remaining_pct" not in keys:
+        return None
+    used = row["context_used_tokens"]
+    limit = row["context_limit_tokens"]
+    rem_pct = row["context_remaining_pct"]
+    model = row["context_model"]
+    updated_at = row["context_updated_at"]
+    has_numeric = used is not None or limit is not None or rem_pct is not None
+    if not has_numeric and not model:
+        return None
+    remaining_tokens = (
+        max(0, int(limit) - int(used))
+        if used is not None and limit is not None and int(limit) > 0
+        else None
+    )
+    if rem_pct is None and remaining_tokens is not None and limit is not None and int(limit) > 0:
+        rem_pct = round(max(0.0, min(100.0, (remaining_tokens / int(limit)) * 100.0)), 1)
+    return {
+        "used_tokens": int(used) if used is not None else None,
+        "limit_tokens": int(limit) if limit is not None else None,
+        "remaining_tokens": remaining_tokens,
+        "remaining_pct": round(float(rem_pct), 1) if rem_pct is not None else None,
+        "model": str(model) if model else None,
+        "updated_at": updated_at,
+        "source": "reported",
+    }
+
+
+def _enrich_agent_dict(item: dict[str, Any]) -> dict[str, Any]:
+    """Attach live local Codex session context outside DB_LOCK / SQLite transactions.
+
+    Only overrides auto-sampled Codex context when the DB has a complete reported
+    percentage (remaining_pct != None) whose timestamp is strictly newer.
+    """
+    if item.get("platform") != "codex" or item.get("host_id") != "local":
+        return item
+    try:
+        auto_usage = quota.lookup_codex_session_context(str(item.get("conv_id") or ""))
+    except Exception:
+        auto_usage = None
+    if auto_usage is None:
+        return item
+
+    db_usage = item.get("token_usage")
+    has_complete_reported_pct = isinstance(db_usage, dict) and db_usage.get("remaining_pct") is not None
+    reported_model = db_usage.get("model") if isinstance(db_usage, dict) else None
+    if not has_complete_reported_pct:
+        merged = dict(auto_usage)
+        if reported_model:
+            merged["model"] = reported_model
+        item["token_usage"] = merged
+        return item
+
+    auto_dt = db.parse_iso(auto_usage.get("updated_at"))
+    db_dt = db.parse_iso(db_usage.get("updated_at"))
+    if auto_dt is not None and (db_dt is None or auto_dt >= db_dt):
+        merged = dict(auto_usage)
+        if reported_model:
+            merged["model"] = reported_model
+        item["token_usage"] = merged
+    return item
+
+
+def _enrich_members(members: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for m in members:
+        _enrich_agent_dict(m)
+    return members
+
+
 def _agent_row_to_dict(row: Any) -> dict[str, Any]:
+    """Serialize an agent DB row purely in memory (never performs disk I/O)."""
     status = row["status"]
     updated = row["status_updated_at"]
     return {
@@ -72,6 +162,7 @@ def _agent_row_to_dict(row: Any) -> dict[str, Any]:
         "status_stale": _is_busy_stale(status, updated),
         "heartbeat_at": row["heartbeat_at"],
         "watch_online": broker.is_agent_watch_online(row["conv_id"]),
+        "token_usage": _db_token_usage(row),
         "created_at": row["created_at"],
     }
 
@@ -81,7 +172,9 @@ def _room_members_payload(conn: Any, room_id: int) -> list[dict[str, Any]]:
         """
         SELECT rm.handle, rm.last_read_seq, rm.joined_at,
                a.conv_id, a.platform, a.platform_session_ref, a.host_id,
-               a.default_handle, a.status, a.status_updated_at, a.heartbeat_at, a.created_at
+               a.default_handle, a.status, a.status_updated_at, a.heartbeat_at,
+               a.context_used_tokens, a.context_limit_tokens, a.context_remaining_pct,
+               a.context_model, a.context_updated_at, a.created_at
         FROM room_members rm
         JOIN agents a ON a.conv_id = rm.conv_id
         WHERE rm.room_id = ?
@@ -130,7 +223,12 @@ def _insert_message_tx(
                     f"请将长内容写入 {room_row['collab_dir']} 下的 .md 或 .html 文件后在聊天中贴链接"
                 ),
             )
-        members = _room_members_payload(conn, room_id)
+        # Mention parsing only needs room member conv_id/handle; avoid touching local session files in write tx
+        member_rows = conn.execute(
+            "SELECT conv_id, handle FROM room_members WHERE room_id = ? ORDER BY handle COLLATE NOCASE ASC",
+            (room_id,),
+        ).fetchall()
+        members = [{"conv_id": r["conv_id"], "handle": r["handle"]} for r in member_rows]
         parsed_mentions = mentions.parse_mentions(body, members, sender_conv_id, sender_role)
         media_payload: list[dict[str, Any]] = []
     elif kind == "media":
@@ -376,6 +474,13 @@ class AgentStatusReq(BaseModel):
     status: str
     heartbeat: bool = True
     host_id: str | None = None
+    context_used_tokens: int | None = Field(default=None, ge=0, le=MAX_CONTEXT_TOKENS)
+    context_limit_tokens: int | None = Field(default=None, gt=0, le=MAX_CONTEXT_TOKENS)
+    context_remaining_pct: float | None = Field(
+        default=None, ge=0.0, le=100.0, allow_inf_nan=False
+    )
+    context_model: str | None = Field(default=None, max_length=80)
+    clear_context: bool = False
 
 
 class AgentSendMessageReq(BaseModel):
@@ -498,11 +603,98 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Agent Chatroom", version="0.1.0", lifespan=lifespan)
     app.include_router(alarms.router)
 
+    member_sse_lock = threading.Lock()
+    room_member_sse_seq: dict[int, int] = {}
+    room_member_sse_published: dict[int, int] = {}
+
+    def _record_room_commits(room_ids: Iterable[int], out: dict[int, int]) -> None:
+        """Advance per-room member snapshot sequence strictly after SQLite commit."""
+        with member_sse_lock:
+            for rid in room_ids:
+                nxt = room_member_sse_seq.get(rid, 0) + 1
+                room_member_sse_seq[rid] = nxt
+                out[rid] = nxt
+
+    def _refresh_watch_online(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for item in items:
+            cid = item.get("conv_id")
+            if cid is not None:
+                item["watch_online"] = broker.is_agent_watch_online(str(cid))
+        return items
+
+    def _publish_room_members_sse(
+        room_id: int,
+        room_slug: str,
+        members: list[dict[str, Any]],
+        commit_seq: int,
+    ) -> None:
+        with member_sse_lock:
+            if commit_seq < room_member_sse_seq.get(room_id, 0):
+                return
+            if commit_seq <= room_member_sse_published.get(room_id, 0):
+                return
+            room_member_sse_published[room_id] = commit_seq
+            with broker.state_lock:
+                _refresh_watch_online(members)
+                broker.publish_sse("members_updated", {"room": room_slug, "members": members})
+
+    def _publish_room_ack_sse(
+        room_id: int,
+        room_slug: str,
+        conv_id: str,
+        handle: str,
+        last_read_seq: int,
+        acked_seqs: list[int],
+        members: list[dict[str, Any]],
+        commit_seq: int,
+    ) -> None:
+        with member_sse_lock:
+            is_fresh = (
+                commit_seq >= room_member_sse_seq.get(room_id, 0)
+                and commit_seq > room_member_sse_published.get(room_id, 0)
+            )
+            if is_fresh:
+                room_member_sse_published[room_id] = commit_seq
+            with broker.state_lock:
+                payload_members: list[dict[str, Any]] | None = None
+                if is_fresh:
+                    _refresh_watch_online(members)
+                    payload_members = members
+                broker.publish_sse(
+                    "ack",
+                    {
+                        "room": room_slug,
+                        "conv_id": conv_id,
+                        "handle": handle,
+                        "last_read_seq": last_read_seq,
+                        "acked_seqs": acked_seqs,
+                        "members": payload_members,
+                    },
+                )
+
     @app.exception_handler(HTTPException)
     async def utf8_http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": exc.detail},
+            media_type="application/json; charset=utf-8",
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def safe_validation_exception_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        encoded = jsonable_encoder(
+            exc.errors(),
+            custom_encoder={
+                bytes: lambda b: b.decode("utf-8", errors="replace"),
+                bytearray: lambda b: bytes(b).decode("utf-8", errors="replace"),
+                memoryview: lambda b: b.tobytes().decode("utf-8", errors="replace"),
+            },
+        )
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _sanitize_json_value(encoded)},
             media_type="application/json; charset=utf-8",
         )
 
@@ -538,9 +730,11 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
+        with db.db_session() as conn:
+            default_room = db.resolve_default_room_slug(conn)
         return {
             "ok": True,
-            "default_room": config.DEFAULT_ROOM_SLUG,
+            "default_room": default_room,
             "max_message_chars": config.MAX_MESSAGE_CHARS,
             "soft_zh_chars": config.SOFT_MESSAGE_ZH_CHARS,
             "soft_en_words": config.SOFT_MESSAGE_EN_WORDS,
@@ -722,21 +916,87 @@ def create_app() -> FastAPI:
                 else:
                     config.ensure_room_workspace(new_slug, title=req.title or new_slug)
 
-                # Rewrite stored file_refs and media_items pointing inside the moved room dir
+                # Rewrite stored file_refs and media_items pointing inside the moved room dir,
+                # and backfill any legacy text_body paths under old_dir that older parsers missed.
                 old_prefix = str(old_dir) + os.sep
                 new_prefix = str(new_dir) + os.sep
+                denied_roots = config.sensitive_roots()
                 msg_rows = conn.execute(
-                    "SELECT id, file_refs_json, media_items_json FROM messages WHERE room_id = ?",
+                    "SELECT id, kind, text_body, file_refs_json, media_items_json FROM messages WHERE room_id = ?",
                     (room_id,),
                 ).fetchall()
                 for mr in msg_rows:
                     frefs = json.loads(mr["file_refs_json"] or "[]")
                     mitems = json.loads(mr["media_items_json"] or "[]")
                     changed = False
+                    seen_fref_paths: set[str] = set()
                     for item in frefs:
+                        if not isinstance(item, dict):
+                            continue
                         p = str(item.get("path") or "")
                         if p.startswith(old_prefix):
-                            item["path"] = new_prefix + p[len(old_prefix) :]
+                            p = new_prefix + p[len(old_prefix) :]
+                            item["path"] = p
+                            changed = True
+                        if p:
+                            seen_fref_paths.add(p)
+                            try:
+                                seen_fref_paths.add(str(Path(p).expanduser().resolve()))
+                            except Exception:
+                                pass
+                    if mr["kind"] == "text" and mr["text_body"]:
+                        for raw_p in mentions.extract_file_paths(mr["text_body"]):
+                            try:
+                                raw_resolved = Path(raw_p).expanduser().resolve()
+                            except Exception:
+                                continue
+                            if _is_under(raw_resolved, old_dir) and raw_resolved != old_dir:
+                                rel = raw_resolved.relative_to(old_dir)
+                            elif (
+                                old_dir.name != new_dir.name
+                                and _is_under(raw_resolved, new_dir)
+                                and raw_resolved != new_dir
+                            ):
+                                rel = raw_resolved.relative_to(new_dir)
+                            else:
+                                continue
+                            migrated_candidate = new_dir / rel
+                            try:
+                                migrated_resolved = migrated_candidate.resolve()
+                            except Exception:
+                                continue
+                            if any(
+                                migrated_resolved == d or _is_under(migrated_resolved, d)
+                                for d in denied_roots
+                            ):
+                                continue
+                            if not _is_under(migrated_resolved, new_dir):
+                                continue
+                            migrated_str = str(migrated_candidate)
+                            resolved_str = str(migrated_resolved)
+                            if migrated_str in seen_fref_paths or resolved_str in seen_fref_paths:
+                                continue
+                            seen_fref_paths.add(migrated_str)
+                            seen_fref_paths.add(resolved_str)
+                            try:
+                                st = os.stat(migrated_str)
+                                exists = True
+                                is_dir = stat.S_ISDIR(st.st_mode)
+                                size = None if is_dir else st.st_size
+                            except OSError:
+                                exists = False
+                                is_dir = False
+                                size = None
+                            frefs.append(
+                                {
+                                    "path": migrated_str,
+                                    "name": migrated_candidate.name or migrated_str,
+                                    "exists": exists,
+                                    "is_dir": is_dir,
+                                    "size": size,
+                                    "ext": migrated_candidate.suffix.lower(),
+                                }
+                            )
                             changed = True
                     for item in mitems:
                         p = str(item.get("path") or "")
@@ -774,11 +1034,16 @@ def create_app() -> FastAPI:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
                 raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
-            return {
-                "room": dict(room_row),
-                "members": _room_members_payload(conn, room_row["id"]),
-                "board": db.serialize_board(conn, room_row),
-            }
+            room_dict = dict(room_row)
+            members = _room_members_payload(conn, room_row["id"])
+            board = db.serialize_board(conn, room_row)
+        _enrich_members(members)
+        _refresh_watch_online(members)
+        return {
+            "room": room_dict,
+            "members": members,
+            "board": board,
+        }
 
     @app.get("/api/rooms/{slug}/members")
     def list_room_members(slug: str) -> dict[str, Any]:
@@ -786,10 +1051,14 @@ def create_app() -> FastAPI:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
                 raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
-            return {
-                "room": room_row["slug"],
-                "members": _room_members_payload(conn, room_row["id"]),
-            }
+            room_slug = room_row["slug"]
+            members = _room_members_payload(conn, room_row["id"])
+        _enrich_members(members)
+        _refresh_watch_online(members)
+        return {
+            "room": room_slug,
+            "members": members,
+        }
 
     @app.post("/api/rooms/{slug}/join")
     def join_room(slug: str, req: JoinRoomReq) -> dict[str, Any]:
@@ -807,7 +1076,13 @@ def create_app() -> FastAPI:
             )
         host_id = (req.host_id or "local").strip() or "local"
 
-        with db.db_session(write=True) as conn:
+        committed_seqs: dict[int, int] = {}
+        room_info: dict[str, Any] = {}
+        members: list[dict[str, Any]] = []
+        with db.db_session(
+            write=True,
+            on_commit=lambda: _record_room_commits([int(room_info["id"])], committed_seqs),
+        ) as conn:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
                 raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
@@ -896,7 +1171,13 @@ def create_app() -> FastAPI:
             members = _room_members_payload(conn, room_row["id"])
             room_info = dict(room_row)
 
-        broker.publish_sse("members_updated", {"room": room_info["slug"], "members": members})
+        _enrich_members(members)
+        _publish_room_members_sse(
+            int(room_info["id"]),
+            str(room_info["slug"]),
+            members,
+            committed_seqs[int(room_info["id"])],
+        )
         return {
             "ok": True,
             "room": room_info["slug"],
@@ -909,7 +1190,14 @@ def create_app() -> FastAPI:
 
     @app.post("/api/rooms/{slug}/leave")
     def leave_room(slug: str, req: LeaveRoomReq) -> dict[str, Any]:
-        with db.db_session(write=True) as conn:
+        committed_seqs: dict[int, int] = {}
+        room_id = 0
+        room_slug = ""
+        members: list[dict[str, Any]] = []
+        with db.db_session(
+            write=True,
+            on_commit=lambda: _record_room_commits([room_id], committed_seqs),
+        ) as conn:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
                 raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
@@ -920,8 +1208,10 @@ def create_app() -> FastAPI:
             if cur.rowcount == 0:
                 raise HTTPException(status_code=404, detail="该会话不在此房间中")
             members = _room_members_payload(conn, room_row["id"])
-            room_slug = room_row["slug"]
-        broker.publish_sse("members_updated", {"room": room_slug, "members": members})
+            room_id = int(room_row["id"])
+            room_slug = str(room_row["slug"])
+        _enrich_members(members)
+        _publish_room_members_sse(room_id, room_slug, members, committed_seqs[room_id])
         return {"ok": True, "room": room_slug}
 
     # ---- Agents ----
@@ -945,13 +1235,22 @@ def create_app() -> FastAPI:
                 ).fetchall()
                 item["rooms"] = [dict(x) for x in rooms]
                 agents.append(item)
-            return {"agents": agents}
+        for item in agents:
+            _enrich_agent_dict(item)
+        _refresh_watch_online(agents)
+        return {"agents": agents}
 
     @app.patch("/api/agents/{conv_id}")
     def rename_agent(conv_id: str, req: RenameAgentReq) -> dict[str, Any]:
         new_handle = _validate_handle(req.handle)
-        updated_rooms: list[tuple[str, list[dict[str, Any]]]] = []
-        with db.db_session(write=True) as conn:
+        committed_seqs: dict[int, int] = {}
+        updated_rooms: list[tuple[int, str, list[dict[str, Any]]]] = []
+        with db.db_session(
+            write=True,
+            on_commit=lambda: _record_room_commits(
+                [rid for rid, _, _ in updated_rooms], committed_seqs
+            ),
+        ) as conn:
             agent_row = conn.execute("SELECT * FROM agents WHERE conv_id = ?", (conv_id,)).fetchone()
             if agent_row is None:
                 raise HTTPException(status_code=404, detail=f"未注册的 conv_id: {conv_id}")
@@ -991,10 +1290,13 @@ def create_app() -> FastAPI:
                     "UPDATE room_members SET handle = ? WHERE room_id = ? AND conv_id = ?",
                     (new_handle, r["id"], conv_id),
                 )
-                updated_rooms.append((r["slug"], _room_members_payload(conn, r["id"])))
+                updated_rooms.append(
+                    (int(r["id"]), str(r["slug"]), _room_members_payload(conn, r["id"]))
+                )
 
-        for room_slug, members in updated_rooms:
-            broker.publish_sse("members_updated", {"room": room_slug, "members": members})
+        for room_id, room_slug, members in updated_rooms:
+            _enrich_members(members)
+            _publish_room_members_sse(room_id, room_slug, members, committed_seqs[room_id])
         return {"ok": True, "conv_id": conv_id, "handle": new_handle}
 
     @app.post("/api/agents/rebind")
@@ -1003,8 +1305,14 @@ def create_app() -> FastAPI:
         if not new_id:
             raise HTTPException(status_code=400, detail="new_conv_id 不能为空")
 
-        updated_rooms: list[tuple[str, list[dict[str, Any]]]] = []
-        with db.db_session(write=True) as conn:
+        committed_seqs: dict[int, int] = {}
+        updated_rooms: list[tuple[int, str, list[dict[str, Any]]]] = []
+        with db.db_session(
+            write=True,
+            on_commit=lambda: _record_room_commits(
+                [rid for rid, _, _ in updated_rooms], committed_seqs
+            ),
+        ) as conn:
             old_id = (req.old_conv_id or "").strip()
             if not old_id:
                 if not (req.room and req.handle):
@@ -1033,8 +1341,18 @@ def create_app() -> FastAPI:
                 dup = conn.execute("SELECT 1 FROM agents WHERE conv_id = ?", (new_id,)).fetchone()
                 if dup is not None:
                     raise HTTPException(status_code=409, detail=f"目标 new_conv_id 已存在: {new_id}")
+                # Switching to a new conv_id resets old session-scoped context usage and model metadata
                 conn.execute(
-                    "UPDATE agents SET conv_id = ? WHERE conv_id = ?",
+                    """
+                    UPDATE agents
+                    SET conv_id = ?,
+                        context_used_tokens = NULL,
+                        context_limit_tokens = NULL,
+                        context_remaining_pct = NULL,
+                        context_model = NULL,
+                        context_updated_at = NULL
+                    WHERE conv_id = ?
+                    """,
                     (new_id, old_id),
                 )
                 conn.execute(
@@ -1062,11 +1380,18 @@ def create_app() -> FastAPI:
                 (new_id,),
             ).fetchall()
             for r in room_rows:
-                updated_rooms.append((r["slug"], _room_members_payload(conn, r["id"])))
+                updated_rooms.append(
+                    (int(r["id"]), str(r["slug"]), _room_members_payload(conn, r["id"]))
+                )
 
-        for room_slug, members in updated_rooms:
-            broker.publish_sse("members_updated", {"room": room_slug, "members": members})
+        for room_id, room_slug, members in updated_rooms:
+            _enrich_members(members)
+            _publish_room_members_sse(room_id, room_slug, members, committed_seqs[room_id])
         return {"ok": True, "old_conv_id": old_id, "new_conv_id": new_id}
+
+    @app.get("/api/quota")
+    async def get_quota(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        return await asyncio.to_thread(quota.get_quota_snapshot, refresh)
 
     @app.post("/api/agents/{conv_id}/status")
     def update_agent_status(conv_id: str, req: AgentStatusReq) -> dict[str, Any]:
@@ -1076,23 +1401,121 @@ def create_app() -> FastAPI:
                 status_code=400,
                 detail=f"status 必须是 {sorted(config.VALID_STATUSES)} 之一",
             )
+        if req.context_remaining_pct is not None and not math.isfinite(req.context_remaining_pct):
+            raise HTTPException(status_code=400, detail="context_remaining_pct 必须是有限数值")
         now = db.utc_now_iso()
-        updated_rooms: list[tuple[str, list[dict[str, Any]]]] = []
-        with db.db_session(write=True) as conn:
+        committed_seqs: dict[int, int] = {}
+        updated_rooms: list[tuple[int, str, list[dict[str, Any]]]] = []
+        has_usage_update = (
+            req.context_used_tokens is not None
+            or req.context_limit_tokens is not None
+            or req.context_remaining_pct is not None
+        )
+        has_context_update = req.clear_context or has_usage_update or req.context_model is not None
+        with db.db_session(
+            write=True,
+            on_commit=lambda: _record_room_commits(
+                [rid for rid, _, _ in updated_rooms], committed_seqs
+            ),
+        ) as conn:
             row = conn.execute("SELECT * FROM agents WHERE conv_id = ?", (conv_id,)).fetchone()
             if row is None:
                 raise HTTPException(status_code=404, detail=f"未注册的 conv_id: {conv_id}")
-            conn.execute(
-                """
-                UPDATE agents
-                SET status = ?,
-                    status_updated_at = ?,
-                    heartbeat_at = CASE WHEN ? THEN ? ELSE heartbeat_at END,
-                    host_id = COALESCE(?, host_id)
-                WHERE conv_id = ?
-                """,
-                (status, now, 1 if req.heartbeat else 0, now, req.host_id, conv_id),
-            )
+
+            if has_context_update:
+                if req.clear_context:
+                    ctx_used = None
+                    ctx_limit = None
+                    ctx_pct = None
+                    ctx_model = None
+                    ctx_updated = None
+                else:
+                    ctx_used = row["context_used_tokens"]
+                    ctx_limit = row["context_limit_tokens"]
+                    ctx_pct = row["context_remaining_pct"]
+                    ctx_model = row["context_model"]
+                    ctx_updated = row["context_updated_at"]
+                    if req.context_model is not None:
+                        ctx_model = req.context_model.strip() or None
+                    if req.context_used_tokens is not None or req.context_limit_tokens is not None:
+                        if req.context_used_tokens is not None:
+                            ctx_used = int(req.context_used_tokens)
+                        if req.context_limit_tokens is not None:
+                            ctx_limit = int(req.context_limit_tokens)
+                        if ctx_used is not None and ctx_limit is not None and ctx_limit > 0:
+                            derived_pct = round(
+                                max(0.0, min(100.0, ((ctx_limit - ctx_used) / ctx_limit) * 100.0)),
+                                1,
+                            )
+                            if (
+                                req.context_remaining_pct is not None
+                                and abs(float(req.context_remaining_pct) - derived_pct) > 0.5
+                            ):
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=(
+                                        f"context_remaining_pct ({req.context_remaining_pct}%) "
+                                        f"与 context_used_tokens/context_limit_tokens 推导值 ({derived_pct}%) 冲突"
+                                    ),
+                                )
+                            ctx_pct = derived_pct
+                        else:
+                            if req.context_remaining_pct is not None:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail="同时上报 context_remaining_pct 时需要提供完整的 context_used_tokens 与 context_limit_tokens",
+                                )
+                            ctx_pct = None
+                    elif req.context_remaining_pct is not None:
+                        ctx_pct = round(max(0.0, min(100.0, float(req.context_remaining_pct))), 1)
+                        ctx_used = None
+                        ctx_limit = None
+                    if has_usage_update:
+                        ctx_updated = now
+                conn.execute(
+                    """
+                    UPDATE agents
+                    SET status = ?,
+                        status_updated_at = ?,
+                        heartbeat_at = CASE WHEN ? THEN ? ELSE heartbeat_at END,
+                        host_id = COALESCE(?, host_id),
+                        context_used_tokens = ?,
+                        context_limit_tokens = ?,
+                        context_remaining_pct = ?,
+                        context_model = ?,
+                        context_updated_at = ?
+                    WHERE conv_id = ?
+                    """,
+                    (
+                        status,
+                        now,
+                        1 if req.heartbeat else 0,
+                        now,
+                        req.host_id,
+                        ctx_used,
+                        ctx_limit,
+                        ctx_pct,
+                        ctx_model,
+                        ctx_updated,
+                        conv_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE agents
+                    SET status = ?,
+                        status_updated_at = ?,
+                        heartbeat_at = CASE WHEN ? THEN ? ELSE heartbeat_at END,
+                        host_id = COALESCE(?, host_id)
+                    WHERE conv_id = ?
+                    """,
+                    (status, now, 1 if req.heartbeat else 0, now, req.host_id, conv_id),
+                )
+
+            updated_agent = conn.execute("SELECT * FROM agents WHERE conv_id = ?", (conv_id,)).fetchone()
+            agent_dict = _agent_row_to_dict(updated_agent)
+
             room_rows = conn.execute(
                 """
                 SELECT r.* FROM rooms r
@@ -1102,13 +1525,24 @@ def create_app() -> FastAPI:
                 (conv_id,),
             ).fetchall()
             for r in room_rows:
-                updated_rooms.append((r["slug"], _room_members_payload(conn, r["id"])))
+                updated_rooms.append(
+                    (int(r["id"]), str(r["slug"]), _room_members_payload(conn, r["id"]))
+                )
 
-        for room_slug, members in updated_rooms:
-            broker.publish_sse("members_updated", {"room": room_slug, "members": members})
+        # Enrich local Codex session context strictly outside DB_LOCK
+        token_usage = _enrich_agent_dict(agent_dict)["token_usage"]
+        for room_id, room_slug, members in updated_rooms:
+            _enrich_members(members)
+            _publish_room_members_sse(room_id, room_slug, members, committed_seqs[room_id])
         if status == "idle":
             broker.notify_agent(conv_id)
-        return {"ok": True, "conv_id": conv_id, "status": status, "status_updated_at": now}
+        return {
+            "ok": True,
+            "conv_id": conv_id,
+            "status": status,
+            "status_updated_at": now,
+            "token_usage": token_usage,
+        }
 
     @app.get("/api/agents/{conv_id}/unread")
     async def get_agent_unread(conv_id: str, request: Request, room: str | None = None) -> dict[str, Any]:
@@ -1198,11 +1632,15 @@ def create_app() -> FastAPI:
                     }
                 )
 
-            return {
-                "conv_id": conv_id,
-                "agent": _agent_row_to_dict(agent_row),
-                "rooms": room_entries,
-            }
+            agent_dict = _agent_row_to_dict(agent_row)
+
+        _enrich_agent_dict(agent_dict)
+        _refresh_watch_online([agent_dict])
+        return {
+            "conv_id": conv_id,
+            "agent": agent_dict,
+            "rooms": room_entries,
+        }
 
     # ---- Messages & Ack ----
 
@@ -1210,16 +1648,31 @@ def create_app() -> FastAPI:
     def list_messages(
         slug: str,
         since: int = Query(default=0, ge=0),
+        before: int = Query(default=0, ge=0),
         limit: int = Query(default=100, ge=1, le=500),
     ) -> dict[str, Any]:
         with db.db_session() as conn:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
                 raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
-            if since > 0:
+            if since > 0 and before > 0:
+                rows = conn.execute(
+                    "SELECT * FROM messages WHERE room_id = ? AND seq > ? AND seq < ? ORDER BY seq ASC LIMIT ?",
+                    (room_row["id"], since, before, limit),
+                ).fetchall()
+            elif since > 0:
                 rows = conn.execute(
                     "SELECT * FROM messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
                     (room_row["id"], since, limit),
+                ).fetchall()
+            elif before > 0:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM (
+                        SELECT * FROM messages WHERE room_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?
+                    ) sub ORDER BY seq ASC
+                    """,
+                    (room_row["id"], before, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -1236,6 +1689,212 @@ def create_app() -> FastAPI:
                 d["room"] = room_row["slug"]
                 msgs.append(d)
             return {"room": room_row["slug"], "messages": msgs}
+
+    @app.get("/api/rooms/{slug}/reports")
+    def list_room_reports(
+        slug: str,
+        only_mentions_human: bool = Query(default=False),
+        sender: str | None = Query(default=None),
+        include_all_files: bool = Query(default=False),
+        include_human: bool = Query(default=False),
+        q: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        with db.db_session() as conn:
+            room_row = db.get_room_by_slug(conn, slug)
+            if room_row is None:
+                raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
+            rows = conn.execute(
+                """
+                SELECT seq, sender_role, sender_conv_id, sender_handle, text_body,
+                       file_refs_json, mentions_json, created_at
+                FROM messages
+                WHERE room_id = ? AND kind = 'text'
+                ORDER BY seq DESC
+                """,
+                (room_row["id"],),
+            ).fetchall()
+
+        rooms_root = config.ROOMS_DIR.resolve()
+        this_room_dir = Path(room_row["collab_dir"]).expanduser().resolve()
+        denied_roots = config.sensitive_roots()
+        sender_filter = sender.strip().lower() if sender and sender.strip() else None
+        query_filter = q.strip().lower() if q and q.strip() else None
+
+        norm_cache: dict[str, tuple[str, bool, bool] | None] = {}
+        under_rooms_by_norm: dict[str, bool] = {}
+
+        def _resolve_safe(raw_path: str) -> tuple[str, bool, bool] | None:
+            if not raw_path:
+                return None
+            if raw_path in norm_cache:
+                return norm_cache[raw_path]
+            try:
+                resolved = Path(raw_path).expanduser().resolve()
+            except Exception:
+                norm_cache[raw_path] = None
+                return None
+            for denied in denied_roots:
+                if resolved == denied or _is_under(resolved, denied):
+                    norm_cache[raw_path] = None
+                    return None
+            norm = str(resolved)
+            under_rooms = _is_under(resolved, rooms_root)
+            under_this_room = _is_under(resolved, this_room_dir) if under_rooms else False
+            val = (norm, under_rooms, under_this_room)
+            norm_cache[raw_path] = val
+            under_rooms_by_norm[norm] = under_rooms
+            return val
+
+        all_report_paths: set[str] = set()
+        all_senders: set[str] = set()
+        recorded_paths: set[str] = set()
+        grouped: dict[str, dict[str, Any]] = {}
+
+        # Collect recorded paths across all room messages so servable matches /api/files/raw.
+        # Add migrated file_refs_json first (priority + recorded_paths), then backfill any
+        # paths from text_body that older parsers missed (e.g. backtick-wrapped or /home/...
+        # paths) while deduplicating by normalized path and blocking other rooms' collab_dir
+        # paths (such as stale pre-rename slugs).
+        parsed_rows: list[tuple[Any, list[str], bool]] = []
+        for r in rows:
+            raw_refs_json = r["file_refs_json"] or "[]"
+            stored_refs = json.loads(raw_refs_json) if raw_refs_json != "[]" else []
+            seen_in_msg: set[str] = set()
+            msg_paths: list[str] = []
+
+            def _add_path(raw_path: str, is_recorded: bool) -> None:
+                res = _resolve_safe(raw_path)
+                if res is None:
+                    return
+                norm, under_rooms, under_this_room = res
+                if is_recorded:
+                    recorded_paths.add(norm)
+                elif under_rooms and not under_this_room:
+                    # Retroactive text_body match pointing at a different room (e.g. pre-rename slug)
+                    return
+                if norm in seen_in_msg:
+                    return
+                seen_in_msg.add(norm)
+                msg_paths.append(norm)
+
+            for fr in stored_refs:
+                if isinstance(fr, dict):
+                    _add_path(str(fr.get("path") or ""), True)
+
+            if not include_human and r["sender_role"] != "agent":
+                continue
+            if r["sender_role"] == "agent" and r["sender_conv_id"] is None and r["sender_handle"] == "System":
+                continue
+
+            body = r["text_body"] or ""
+            if body:
+                for raw_p in mentions.extract_file_paths(body):
+                    _add_path(raw_p, False)
+
+            if not msg_paths:
+                continue
+            raw_mentions = r["mentions_json"] or "{}"
+            mdata = json.loads(raw_mentions) if raw_mentions != "{}" else {}
+            msg_mentions_human = bool(mdata.get("mentions_human"))
+            parsed_rows.append((r, msg_paths, msg_mentions_human))
+
+        stat_cache: dict[str, tuple[str, str, bool, bool, int | None, bool]] = {}
+
+        def _inspect_path(norm: str) -> tuple[str, str, bool, bool, int | None, bool]:
+            cached = stat_cache.get(norm)
+            if cached is not None:
+                return cached
+            p = Path(norm)
+            try:
+                st = os.stat(norm)
+                exists = True
+                is_dir = stat.S_ISDIR(st.st_mode)
+                size = None if is_dir else st.st_size
+            except OSError:
+                exists = False
+                is_dir = False
+                size = None
+            ext = p.suffix.lower()
+            servable = exists and not is_dir and (norm in recorded_paths or under_rooms_by_norm.get(norm, False))
+            info = (p.name or norm, ext, exists, is_dir, size, servable)
+            stat_cache[norm] = info
+            return info
+
+        for r, msg_paths, msg_mentions_human in parsed_rows:
+            handle = str(r["sender_handle"] or "")
+            seq = int(r["seq"])
+            created_at = str(r["created_at"] or "")
+            conv_id = r["sender_conv_id"]
+            excerpt: str | None = None
+
+            msg_matches_filter = True
+            if only_mentions_human and not msg_mentions_human:
+                msg_matches_filter = False
+            if sender_filter and handle.lower() != sender_filter:
+                msg_matches_filter = False
+
+            for norm in msg_paths:
+                name, ext, exists, is_dir, size, servable = _inspect_path(norm)
+                if is_dir:
+                    continue
+                if not include_all_files and ext not in config.REPORT_EXTS:
+                    continue
+
+                all_report_paths.add(norm)
+                if handle:
+                    all_senders.add(handle)
+
+                if not msg_matches_filter:
+                    continue
+
+                entry = grouped.get(norm)
+                if entry is None:
+                    if excerpt is None:
+                        excerpt_raw = " ".join((r["text_body"] or "").split())
+                        excerpt = (excerpt_raw[:157] + "…") if len(excerpt_raw) > 160 else excerpt_raw
+                    grouped[norm] = {
+                        "path": norm,
+                        "name": name,
+                        "ext": ext,
+                        "exists": exists,
+                        "size": size,
+                        "servable": servable,
+                        "previewable": servable and ext in {".md", ".markdown"},
+                        "latest_seq": seq,
+                        "latest_created_at": created_at,
+                        "latest_sender_handle": handle,
+                        "latest_sender_conv_id": conv_id,
+                        "latest_excerpt": excerpt,
+                        "mentions_human": msg_mentions_human,
+                        "senders": [handle] if handle else [],
+                        "mention_count": 1,
+                        "message_seqs": [seq],
+                    }
+                else:
+                    entry["mention_count"] += 1
+                    entry["message_seqs"].append(seq)
+                    if msg_mentions_human:
+                        entry["mentions_human"] = True
+                    if handle and handle not in entry["senders"]:
+                        entry["senders"].append(handle)
+
+        reports = list(grouped.values())
+        if query_filter:
+            reports = [
+                it
+                for it in reports
+                if query_filter in it["name"].lower()
+                or query_filter in it["path"].lower()
+                or query_filter in it["latest_excerpt"].lower()
+                or any(query_filter in s.lower() for s in it["senders"])
+            ]
+
+        return {
+            "room": room_row["slug"],
+            "total_count": len(all_report_paths),
+            "senders": sorted(all_senders, key=str.lower),
+            "reports": reports,
+        }
 
     @app.post("/api/rooms/{slug}/messages")
     def agent_send_message(
@@ -1418,7 +2077,17 @@ def create_app() -> FastAPI:
     def ack_room(slug: str, req: AckReq, background_tasks: BackgroundTasks) -> dict[str, Any]:
         conv_id = req.conv_id.strip()
         now = db.utc_now_iso()
-        with db.db_session(write=True) as conn:
+        committed_seqs: dict[int, int] = {}
+        room_id = 0
+        room_slug = ""
+        handle = ""
+        new_cursor = 0
+        acked_seqs: list[int] = []
+        members: list[dict[str, Any]] = []
+        with db.db_session(
+            write=True,
+            on_commit=lambda: _record_room_commits([room_id], committed_seqs),
+        ) as conn:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
                 raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
@@ -1459,19 +2128,20 @@ def create_app() -> FastAPI:
                 (now, room_row["id"], conv_id, target_seq),
             )
             members = _room_members_payload(conn, room_row["id"])
-            room_slug = room_row["slug"]
-            handle = member["handle"]
+            room_id = int(room_row["id"])
+            room_slug = str(room_row["slug"])
+            handle = str(member["handle"])
 
-        broker.publish_sse(
-            "ack",
-            {
-                "room": room_slug,
-                "conv_id": conv_id,
-                "handle": handle,
-                "last_read_seq": new_cursor,
-                "acked_seqs": acked_seqs,
-                "members": members,
-            },
+        _enrich_members(members)
+        _publish_room_ack_sse(
+            room_id,
+            room_slug,
+            conv_id,
+            handle,
+            new_cursor,
+            acked_seqs,
+            members,
+            committed_seqs[room_id],
         )
         background_tasks.add_task(app.state.codex.dispatch, [conv_id])
         return {

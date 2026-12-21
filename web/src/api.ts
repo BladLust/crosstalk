@@ -4,7 +4,9 @@ import type {
   BoardState,
   ChatMessage,
   HumanAlert,
+  QuotaSnapshot,
   RoomMember,
+  RoomReportsResponse,
   RoomSummary,
   UploadedItem,
 } from "./types";
@@ -47,6 +49,11 @@ export const api = {
   authStatus: () => req<AuthStatus>("/api/auth/status"),
   authBiometry: () => req<{ touch_id_available: boolean | null }>("/api/auth/biometry"),
   getSettings: () => req<AppSettings>("/api/settings"),
+  getQuota: (refresh = false, signal?: AbortSignal) =>
+    req<QuotaSnapshot>(
+      refresh ? "/api/quota?refresh=true" : "/api/quota",
+      signal ? { signal } : undefined
+    ),
   updateSettings: (payload: Partial<Pick<AppSettings, "human_mention_alerts_enabled">>) =>
     req<AppSettings>("/api/settings", {
       method: "PATCH",
@@ -115,11 +122,38 @@ export const api = {
       board: BoardState;
     }>(`/api/rooms/${encodeURIComponent(slug)}`, signal ? { signal } : undefined),
 
-  listMessages: (slug: string, since = 0, limit = 200, signal?: AbortSignal) =>
-    req<{ room: string; messages: ChatMessage[] }>(
-      `/api/rooms/${encodeURIComponent(slug)}/messages?since=${since}&limit=${limit}`,
+  listMessages: (slug: string, since = 0, limit = 200, signal?: AbortSignal, before = 0) => {
+    const params = new URLSearchParams({ since: String(since), limit: String(limit) });
+    if (before > 0) params.set("before", String(before));
+    return req<{ room: string; messages: ChatMessage[] }>(
+      `/api/rooms/${encodeURIComponent(slug)}/messages?${params.toString()}`,
       signal ? { signal } : undefined
-    ),
+    );
+  },
+
+  listReports: (
+    slug: string,
+    opts?: {
+      only_mentions_human?: boolean;
+      sender?: string;
+      include_all_files?: boolean;
+      include_human?: boolean;
+      q?: string;
+    },
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams();
+    if (opts?.only_mentions_human) params.set("only_mentions_human", "true");
+    if (opts?.sender) params.set("sender", opts.sender);
+    if (opts?.include_all_files) params.set("include_all_files", "true");
+    if (opts?.include_human) params.set("include_human", "true");
+    if (opts?.q) params.set("q", opts.q);
+    const qs = params.toString();
+    return req<RoomReportsResponse>(
+      `/api/rooms/${encodeURIComponent(slug)}/reports${qs ? `?${qs}` : ""}`,
+      signal ? { signal } : undefined
+    );
+  },
 
   humanSend: (
     slug: string,

@@ -16,7 +16,7 @@ from server.app import create_app
 from server.events import broker
 
 CID = "01234567-abcd-7abc-8def-1234567890ab"
-BASE = "/api/rooms/RLGrasp"
+BASE = "/api/rooms/General"
 URL = BASE + "/alarms"
 
 
@@ -42,7 +42,7 @@ def add(c, **kwargs):
     return r.json()["id"]
 
 
-def messages(slug="RLGrasp"):
+def messages(slug="General"):
     with db.db_session() as conn:
         return [db.serialize_message(conn, m) for m in conn.execute("""
             SELECT * FROM messages WHERE room_id=(SELECT id FROM rooms WHERE slug=?) ORDER BY seq

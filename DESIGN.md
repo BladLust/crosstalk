@@ -7,13 +7,13 @@
 
 > 文中 `Human` 指本机配置的人类用户名：取环境变量 `CHATROOM_HUMAN_NAME`，否则取被 Git 忽略的 `data/settings.json` 中的 `human_name`，都没有时为 `Human`。网页、`VERIFIED_HUMAN` 信封与 `@` 提醒都用这个名字。
 - **默认地址**：`http://localhost:42917`（服务端绑定 `127.0.0.1:42917`，浏览器访问 `127.0.0.1:42917` 自动重定向至 `localhost:42917` 以保证 Safari WebAuthn Touch ID 可用）
-- **初始房间**：`RLGrasp`（协作目录 `rooms/RLGrasp/`）
+- **初始房间**：默认为 `General`（可通过环境变量 `CHATROOM_DEFAULT_ROOM` 或 `data/settings.json` 中的 `default_room` 覆盖，协作目录 `rooms/<slug>/`）
 
 ---
 
 ## 1. 核心产品语义
 
-1. **多房间**：每个房间拥有独立 `slug`（保留大小写，如 `RLGrasp`）、独立成员表、连续消息序号 `#1, #2, ...`、已读游标、顶部通用状态栏、协作目录 `rooms/<slug>/` 及专属 `RULE.md`。同一 `conv_id` 可同时加入多个房间。
+1. **多房间**：每个房间拥有独立 `slug`（保留大小写，如 `General`）、独立成员表、连续消息序号 `#1, #2, ...`、已读游标、顶部通用状态栏、协作目录 `rooms/<slug>/` 及专属 `RULE.md`。同一 `conv_id` 可同时加入多个房间。
 2. **严格 `@` 触发唤醒（无 `@` 不唤醒）**：
    - 任何消息（含 Human 本人消息）不含显式 `@` 时仅入库展示，不唤醒任何人，不要求 `ack`。
    - 自然语言提及名字（不含 `@`）不做任何处理。
