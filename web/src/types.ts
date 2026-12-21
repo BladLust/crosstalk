@@ -172,6 +172,43 @@ export interface RoomReportsResponse {
   reports: RoomReportItem[];
 }
 
+export interface RoomSearchResultItem {
+  seq: number;
+  kind: "text" | "media";
+  sender_role: "human" | "agent";
+  verified_human: boolean;
+  sender_handle: string;
+  created_at: string;
+  excerpt: string;
+  match_terms: string[];
+  file_names: string[];
+}
+
+export interface RoomSearchResponse {
+  room: string;
+  query: string;
+  total_matches: number;
+  senders: string[];
+  results: RoomSearchResultItem[];
+}
+
+export interface RoomCalendarDay {
+  date: string; // YYYY-MM-DD in requester's local timezone
+  count: number;
+  first_seq: number;
+  last_seq: number;
+  first_created_at: string;
+}
+
+export interface RoomCalendarResponse {
+  room: string;
+  tz_offset_minutes: number;
+  total_messages: number;
+  first_date: string | null;
+  last_date: string | null;
+  days: RoomCalendarDay[];
+}
+
 export interface QuotaBucket {
   id: string;
   window: string;

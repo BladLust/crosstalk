@@ -4,7 +4,7 @@ import { AuthModal } from "./components/AuthModal";
 import { BoardBar } from "./components/BoardBar";
 import { handleColor, MessageItem, setHumanHandle } from "./components/MessageItem";
 import { QuotaPanel } from "./components/QuotaPanel";
-import { ReportsDrawer } from "./components/ReportsDrawer";
+import { SearchDrawer, type SearchTab } from "./components/SearchDrawer";
 import { SettingsModal } from "./components/SettingsModal";
 import {
   applyListBackspace,
@@ -91,8 +91,9 @@ export const App: React.FC = () => {
   }));
   const lang: Language = normalizeLanguage(settings.language);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
-  const [reportsOpen, setReportsOpen] = useState(false);
-  const [reportsRefreshTick, setReportsRefreshTick] = useState(0);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchInitialTab, setSearchInitialTab] = useState<SearchTab>("chat");
+  const [searchRefreshTick, setSearchRefreshTick] = useState(0);
   const [quotaSnapshot, setQuotaSnapshot] = useState<QuotaSnapshot | null>(null);
   const [quotaStatus, setQuotaStatus] = useState<"loading" | "ready" | "error">("loading");
   const [quotaError, setQuotaError] = useState<string | null>(null);
@@ -206,9 +207,11 @@ export const App: React.FC = () => {
   messagesRef.current = messages;
   const membersRef = useRef(members);
   membersRef.current = members;
-  const reportsOpenRef = useRef(reportsOpen);
-  reportsOpenRef.current = reportsOpen;
+  const searchOpenRef = useRef(searchOpen);
+  searchOpenRef.current = searchOpen;
+  const searchTriggerRef = useRef<HTMLButtonElement | null>(null);
   const reportsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const activeSearchTriggerRef = useRef<HTMLButtonElement | null>(null);
   const quotaAbortRef = useRef<AbortController | null>(null);
   const quotaReqSeqRef = useRef(0);
   const quotaRefreshingRef = useRef(false);
@@ -789,7 +792,7 @@ export const App: React.FC = () => {
       pendingRoomLoadSlugRef.current = slug;
       inFlightRoomLoadRef.current = null;
       setMobileNavOpen(false);
-      setReportsOpen(false);
+      setSearchOpen(false);
       setRenameRoomOpen(false);
       setMentionQuery(null);
       setRoomLoadError(null);
@@ -1280,8 +1283,8 @@ export const App: React.FC = () => {
           const cacheRes = insertLiveMessage(cached.messages, data.message);
           if (cacheRes.inserted) cached.messages = cacheRes.messages;
         }
-        if (reportsOpenRef.current && data.message.kind === "text") {
-          setReportsRefreshTick((t) => t + 1);
+        if (searchOpenRef.current) {
+          setSearchRefreshTick((t) => t + 1);
         }
       } else if (cached) {
         const cacheRes = insertLiveMessage(cached.messages, data.message);
@@ -1762,7 +1765,26 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleCloseReports = useCallback(() => setReportsOpen(false), []);
+  const openSearch = useCallback((tab: SearchTab, trigger?: HTMLButtonElement | null) => {
+    activeSearchTriggerRef.current =
+      trigger || (tab === "file" ? reportsTriggerRef.current : searchTriggerRef.current);
+    setSearchInitialTab(tab);
+    setSearchOpen(true);
+  }, []);
+
+  const handleCloseSearch = useCallback(() => setSearchOpen(false), []);
+
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
+        if (!activeSlugRef.current || authModalOpen || settingsModalOpen || pwPromptOpen) return;
+        e.preventDefault();
+        openSearch("chat", searchTriggerRef.current);
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, [authModalOpen, settingsModalOpen, pwPromptOpen, openSearch]);
 
   const jumpToAlert = (a: HumanAlert) => {
     requestRoomJump(a.message_seq, a.room);
@@ -2127,10 +2149,40 @@ export const App: React.FC = () => {
             <div className="room-header-actions">
               {roomDetail && (
                 <button
+                  ref={searchTriggerRef}
+                  type="button"
+                  className="btn-ghost-xs search-trigger-btn"
+                  onClick={() => openSearch("chat", searchTriggerRef.current)}
+                  title={tr(
+                    lang,
+                    "在当前房间动态搜索聊天、文件与日期（⌘K / Ctrl+K）",
+                    "Search chat, files, and dates in this room (⌘K / Ctrl+K)"
+                  )}
+                >
+                  <svg
+                    className="search-trigger-icon"
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="11" cy="11" r="7" />
+                    <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                  </svg>
+                  <span>{tr(lang, "搜索", "Search")}</span>
+                </button>
+              )}
+              {roomDetail && (
+                <button
                   ref={reportsTriggerRef}
                   type="button"
                   className="btn-ghost-xs"
-                  onClick={() => setReportsOpen(true)}
+                  onClick={() => openSearch("file", reportsTriggerRef.current)}
                   title={tr(lang, "查看 Agent 在本房间发过的全部报告汇总", "View all reports shared by agents in this room")}
                 >
                   {tr(lang, "报告汇总", "Reports")}
@@ -2570,15 +2622,16 @@ export const App: React.FC = () => {
         </footer>
       </main>
 
-      {/* Room Reports Summary Modal / Drawer */}
-      <ReportsDrawer
+      {/* Room Search (Chat / Files & Reports / Date Calendar) Modal */}
+      <SearchDrawer
         key={activeSlug || "__no_room__"}
-        open={reportsOpen && Boolean(activeSlug)}
+        open={searchOpen && Boolean(activeSlug)}
+        initialTab={searchInitialTab}
         room={activeSlug}
         humanName={humanName}
-        refreshSignal={reportsRefreshTick}
-        triggerRef={reportsTriggerRef}
-        onClose={handleCloseReports}
+        refreshSignal={searchRefreshTick}
+        triggerRef={activeSearchTriggerRef}
+        onClose={handleCloseSearch}
         onJumpToMessage={(seq) => requestRoomJump(seq, activeSlug)}
       />
 

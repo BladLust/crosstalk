@@ -12,7 +12,7 @@ import shutil
 import stat
 import threading
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Iterable
 
@@ -1923,6 +1923,182 @@ def create_app() -> FastAPI:
             "total_count": len(all_report_paths),
             "senders": sorted(all_senders, key=str.lower),
             "reports": reports,
+        }
+
+    @app.get("/api/rooms/{slug}/search")
+    def search_room_messages(
+        slug: str,
+        q: str = Query(default=""),
+        sender: str | None = Query(default=None),
+        limit: int = Query(default=60, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        with db.db_session() as conn:
+            room_row = db.get_room_by_slug(conn, slug)
+            if room_row is None:
+                raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
+            rows = conn.execute(
+                """
+                SELECT seq, kind, sender_role, sender_conv_id, sender_handle, text_body,
+                       file_refs_json, media_items_json, created_at
+                FROM messages
+                WHERE room_id = ?
+                ORDER BY seq DESC
+                """,
+                (room_row["id"],),
+            ).fetchall()
+
+        raw_query = q.strip()
+        seen_terms: set[str] = set()
+        terms: list[str] = []
+        for tok in raw_query.split():
+            low = tok.lower()
+            if low and low not in seen_terms:
+                seen_terms.add(low)
+                terms.append(low)
+
+        sender_filter = sender.strip().lower() if sender and sender.strip() else None
+        all_senders: set[str] = set()
+        for r in rows:
+            h = str(r["sender_handle"] or "").strip()
+            if h:
+                all_senders.add(h)
+        sorted_senders = sorted(all_senders, key=str.lower)
+
+        if not terms and not sender_filter:
+            return {
+                "room": room_row["slug"],
+                "query": raw_query,
+                "total_matches": 0,
+                "senders": sorted_senders,
+                "results": [],
+            }
+
+        def _make_excerpt(text: str, match_terms: list[str], max_len: int = 180) -> str:
+            cleaned = " ".join(text.split())
+            if len(cleaned) <= max_len:
+                return cleaned
+            low = cleaned.lower()
+            hit_pos = -1
+            for t in match_terms:
+                idx = low.find(t)
+                if idx != -1 and (hit_pos == -1 or idx < hit_pos):
+                    hit_pos = idx
+            if hit_pos == -1:
+                return cleaned[: max_len - 1] + "…"
+            start = max(0, min(hit_pos - 52, len(cleaned) - max_len))
+            end = min(len(cleaned), start + max_len)
+            prefix = "…" if start > 0 else ""
+            suffix = "…" if end < len(cleaned) else ""
+            return f"{prefix}{cleaned[start:end]}{suffix}"
+
+        matched: list[dict[str, Any]] = []
+        for r in rows:
+            handle = str(r["sender_handle"] or "")
+            if sender_filter and handle.lower() != sender_filter:
+                continue
+
+            seq = int(r["seq"])
+            body = str(r["text_body"] or "")
+            file_names: list[str] = []
+            raw_refs = r["file_refs_json"] or "[]"
+            if raw_refs != "[]":
+                for fr in json.loads(raw_refs):
+                    if isinstance(fr, dict):
+                        name = str(fr.get("name") or "").strip()
+                        if not name and fr.get("path"):
+                            name = Path(str(fr["path"])).name
+                        if name and name not in file_names:
+                            file_names.append(name)
+            raw_media = r["media_items_json"] or "[]"
+            if raw_media != "[]":
+                for mi in json.loads(raw_media):
+                    if isinstance(mi, dict):
+                        fname = str(mi.get("filename") or "").strip()
+                        if fname and fname not in file_names:
+                            file_names.append(fname)
+
+            if terms:
+                haystack = f"{body}\n{handle}\n#{seq}\n{' '.join(file_names)}".lower()
+                if not all(t in haystack for t in terms):
+                    continue
+
+            display_source = body if body.strip() else ", ".join(file_names)
+            matched.append(
+                {
+                    "seq": seq,
+                    "kind": str(r["kind"]),
+                    "sender_role": str(r["sender_role"]),
+                    "verified_human": r["sender_role"] == "human",
+                    "sender_handle": handle,
+                    "created_at": str(r["created_at"] or ""),
+                    "excerpt": _make_excerpt(display_source, terms),
+                    "match_terms": terms,
+                    "file_names": file_names,
+                }
+            )
+
+        page = matched[offset : offset + limit]
+        return {
+            "room": room_row["slug"],
+            "query": raw_query,
+            "total_matches": len(matched),
+            "senders": sorted_senders,
+            "results": page,
+        }
+
+    @app.get("/api/rooms/{slug}/calendar")
+    def room_activity_calendar(
+        slug: str,
+        tz_offset_minutes: int = Query(default=0, ge=-840, le=840),
+    ) -> dict[str, Any]:
+        with db.db_session() as conn:
+            room_row = db.get_room_by_slug(conn, slug)
+            if room_row is None:
+                raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
+            rows = conn.execute(
+                """
+                SELECT seq, created_at
+                FROM messages
+                WHERE room_id = ?
+                ORDER BY seq ASC
+                """,
+                (room_row["id"],),
+            ).fetchall()
+
+        # JS Date.getTimezoneOffset() returns (UTC - local) in minutes, so local = UTC - offset.
+        offset_delta = timedelta(minutes=tz_offset_minutes)
+        by_day: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            seq = int(r["seq"])
+            raw_ts = str(r["created_at"] or "")
+            dt = db.parse_iso(raw_ts)
+            if dt is None:
+                continue
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            local_day = (dt.astimezone(timezone.utc) - offset_delta).date().isoformat()
+            entry = by_day.get(local_day)
+            if entry is None:
+                by_day[local_day] = {
+                    "date": local_day,
+                    "count": 1,
+                    "first_seq": seq,
+                    "last_seq": seq,
+                    "first_created_at": raw_ts,
+                }
+            else:
+                entry["count"] += 1
+                entry["last_seq"] = seq
+
+        days = [by_day[k] for k in sorted(by_day.keys())]
+        return {
+            "room": room_row["slug"],
+            "tz_offset_minutes": tz_offset_minutes,
+            "total_messages": len(rows),
+            "first_date": days[0]["date"] if days else None,
+            "last_date": days[-1]["date"] if days else None,
+            "days": days,
         }
 
     @app.post("/api/rooms/{slug}/messages")

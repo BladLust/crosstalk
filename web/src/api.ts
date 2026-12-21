@@ -5,8 +5,10 @@ import type {
   ChatMessage,
   HumanAlert,
   QuotaSnapshot,
+  RoomCalendarResponse,
   RoomMember,
   RoomReportsResponse,
+  RoomSearchResponse,
   RoomSummary,
   UploadedItem,
 } from "./types";
@@ -151,6 +153,36 @@ export const api = {
     const qs = params.toString();
     return req<RoomReportsResponse>(
       `/api/rooms/${encodeURIComponent(slug)}/reports${qs ? `?${qs}` : ""}`,
+      signal ? { signal } : undefined
+    );
+  },
+
+  searchRoom: (
+    slug: string,
+    opts?: {
+      q?: string;
+      sender?: string;
+      limit?: number;
+      offset?: number;
+    },
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams();
+    if (opts?.q) params.set("q", opts.q);
+    if (opts?.sender) params.set("sender", opts.sender);
+    if (opts?.limit != null) params.set("limit", String(opts.limit));
+    if (opts?.offset != null && opts.offset > 0) params.set("offset", String(opts.offset));
+    const qs = params.toString();
+    return req<RoomSearchResponse>(
+      `/api/rooms/${encodeURIComponent(slug)}/search${qs ? `?${qs}` : ""}`,
+      signal ? { signal } : undefined
+    );
+  },
+
+  roomCalendar: (slug: string, tzOffsetMinutes: number, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ tz_offset_minutes: String(tzOffsetMinutes) });
+    return req<RoomCalendarResponse>(
+      `/api/rooms/${encodeURIComponent(slug)}/calendar?${params.toString()}`,
       signal ? { signal } : undefined
     );
   },
