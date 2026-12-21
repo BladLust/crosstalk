@@ -5,6 +5,9 @@ or raw file paths):
   - Antigravity: `agy usage --json` (configurable via CHATROOM_AGY_BIN)
   - Codex: local `token_count` events under `~/.codex/sessions` (configurable
     via CHATROOM_CODEX_SESSIONS_DIR / CODEX_HOME)
+  - Claude: plan limits pushed by the Claude side (POST /api/quota/claude, see
+    hooks/claude/report_usage.py) and kept in DATA_DIR/claude-quota.json, since
+    Claude Code exposes them to the session but not to a local file or CLI
 
 Every probe degrades gracefully when a CLI or local session directory is absent.
 """
@@ -24,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import db
+from . import config, db
 
 DEFAULT_QUOTA_TTL_SECONDS = 60.0
 DEFAULT_AGY_TIMEOUT_SECONDS = 12.0
@@ -673,6 +676,95 @@ def fetch_codex_quota() -> dict[str, Any]:
     return base
 
 
+CLAUDE_QUOTA_FILE = "claude-quota.json"
+_claude_write_lock = threading.Lock()
+
+
+def _claude_quota_path() -> Path:
+    return config.DATA_DIR / CLAUDE_QUOTA_FILE
+
+
+def store_claude_quota(plan: str | None, source: str, buckets: list[dict[str, Any]]) -> dict[str, Any]:
+    """Normalize and persist a Claude plan-limit report; returns the resulting provider payload.
+
+    Each bucket is {window, label?, used_pct, reset_time?}. Reported order is kept within a window rank,
+    so "Weekly · all models" stays ahead of a per-model weekly limit.
+    """
+    ranked: list[tuple[int, int, dict[str, Any]]] = []
+    seen_ids: set[str] = set()
+    for idx, b in enumerate(buckets):
+        used = _finite_float(b.get("used_pct"))
+        if used is None:
+            continue
+        win, default_label, rank = _window_meta(str(b.get("window") or ""))
+        label = str(b.get("label") or "").strip()[:80] or default_label
+        bid = f"claude-{_slugify(label)}"
+        while bid in seen_ids:
+            bid += "-x"
+        seen_ids.add(bid)
+        ranked.append(
+            (
+                rank,
+                idx,
+                {
+                    "id": bid,
+                    "window": win,
+                    "label": label,
+                    "remaining_pct": _clamp_pct(100.0 - used),
+                    "reset_time": _normalize_iso(b.get("reset_time")),
+                },
+            )
+        )
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    record = {
+        "plan": (plan or "").strip()[:40] or None,
+        "source": (source or "").strip()[:40] or "reported",
+        "updated_at": db.utc_now_iso(),
+        "buckets": [b for _, _, b in ranked],
+    }
+    path = _claude_quota_path()
+    with _claude_write_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    return fetch_claude_quota()
+
+
+def fetch_claude_quota() -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "platform": "claude",
+        "label": "Claude",
+        "available": False,
+        "source": "claude_report",
+        "updated_at": db.utc_now_iso(),
+        "error": None,
+        "plan_type": None,
+        "groups": [],
+    }
+    if not is_quota_enabled():
+        base["error"] = "已禁用本地额度探测"
+        return base
+    try:
+        record = json.loads(_claude_quota_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        base["error"] = "尚未收到 Claude 额度上报"
+        return base
+    except (OSError, ValueError):
+        base["error"] = "Claude 额度记录无法读取"
+        return base
+    buckets = record.get("buckets") if isinstance(record, dict) else None
+    if not isinstance(buckets, list) or not buckets:
+        base["error"] = "Claude 额度上报中没有额度数据"
+        return base
+    base["available"] = True
+    base["source"] = str(record.get("source") or "reported")
+    base["updated_at"] = _normalize_iso(record.get("updated_at")) or base["updated_at"]
+    base["plan_type"] = record.get("plan") or None
+    base["groups"] = [{"id": "claude", "name": "Claude", "buckets": buckets}]
+    return base
+
+
 def _safe_provider_result(
     fut: Any,
     *,
@@ -733,3 +825,22 @@ def get_quota_snapshot(force_refresh: bool = False) -> dict[str, Any]:
         _quota_cache = snapshot
         _quota_cache_monotonic = time.monotonic()
         return snapshot
+
+
+def get_quota_snapshot_with_claude(force_refresh: bool = False) -> dict[str, Any]:
+    """The cached probe snapshot plus the Claude report, which is read fresh on every call (a small local file)."""
+    snapshot = get_quota_snapshot(force_refresh)
+    try:
+        claude = fetch_claude_quota()
+    except Exception:
+        claude = {
+            "platform": "claude",
+            "label": "Claude",
+            "available": False,
+            "source": "claude_report",
+            "updated_at": db.utc_now_iso(),
+            "error": "Claude 额度采集异常",
+            "plan_type": None,
+            "groups": [],
+        }
+    return {**snapshot, "providers": [*snapshot.get("providers", []), claude]}

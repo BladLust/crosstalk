@@ -17,6 +17,12 @@ Events (configure each in ~/.claude/settings.json; hooks/claude/install_hooks.py
   StopFailure                       -> status idle.
 The reminder carries only room, seq numbers and counts, never message text: message bodies are read through
 `chatroom unread`, whose envelope marks VERIFIED_HUMAN vs AGENT senders.
+
+Context usage: every status report also carries the session's context size, read from the last main-thread
+assistant message in the transcript (`transcript_path` on stdin): input + cache-creation + cache-read tokens, plus
+the model id. Only these numbers leave the transcript. The window size is not guessed: the app's real window (its
+auto-compact window, often well below the model's 1M) is reported by hooks/claude/report_usage.py and kept by the
+server, or set CHATROOM_CLAUDE_CONTEXT_LIMIT to send a fixed one.
 """
 from __future__ import annotations
 
@@ -32,6 +38,7 @@ from typing import Any, Dict, List, Optional, Tuple
 BASE_URL = os.environ.get("CHATROOM_URL", "http://127.0.0.1:42917").rstrip("/")
 HTTP_TIMEOUT = float(os.environ.get("CHATROOM_HOOK_TIMEOUT", "1.5"))
 COOLDOWN = int(os.environ.get("CHATROOM_HOOK_COOLDOWN", "60"))
+TAIL_BYTES = (1 << 20, 8 << 20)  # read the transcript tail; widen once if the last reply is further back
 
 
 def _is_loopback_host(hostname: Optional[str]) -> bool:
@@ -87,10 +94,66 @@ def _q(conv_id: str) -> str:
     return urllib.parse.quote(conv_id, safe="")
 
 
-def set_status(ids: List[str], status: str) -> Optional[str]:
+def _tail_lines(path: str, max_bytes: int) -> List[bytes]:
+    with open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        start = max(0, size - max_bytes)
+        fh.seek(start)
+        chunk = fh.read()
+    lines = chunk.splitlines()
+    return lines[1:] if start > 0 else lines  # the first line of a mid-file chunk is partial
+
+
+def last_context(transcript_path: str) -> Optional[Tuple[int, str]]:
+    """(context tokens, model) of the newest main-thread assistant reply, or None."""
+    for max_bytes in TAIL_BYTES:
+        try:
+            lines = _tail_lines(transcript_path, max_bytes)
+        except OSError:
+            return None
+        for line in reversed(lines):
+            if b'"assistant"' not in line or b'"usage"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            msg = obj.get("message") if isinstance(obj, dict) else None
+            if obj.get("type") != "assistant" or obj.get("isSidechain") or not isinstance(msg, dict):
+                continue
+            usage, model = msg.get("usage"), str(msg.get("model") or "")
+            if not isinstance(usage, dict) or not model or model.startswith("<"):
+                continue  # "<synthetic>" replies carry no real usage
+            try:
+                used = sum(int(usage.get(k) or 0) for k in
+                           ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+            except (TypeError, ValueError):
+                continue
+            if used > 0:
+                return used, model[:80]
+    return None
+
+
+def context_fields(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Status fields for the context bar. Without a limit the server keeps the last reported window."""
+    path = str(payload.get("transcript_path") or "")
+    found = last_context(path) if path else None
+    if not found:
+        return {}
+    used, model = found
+    out: Dict[str, Any] = {"context_used_tokens": used, "context_model": model}
+    raw = os.environ.get("CHATROOM_CLAUDE_CONTEXT_LIMIT", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        out["context_limit_tokens"] = int(raw)
+    return out
+
+
+def set_status(ids: List[str], status: str, extra: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """Report status for the first registered id; returns that id, or None (unregistered / server down)."""
+    body = {"status": status, "heartbeat": True, **(extra or {})}
     for conv_id in ids:
-        code, _ = _http("POST", f"/api/agents/{_q(conv_id)}/status", {"status": status, "heartbeat": True})
+        code, _ = _http("POST", f"/api/agents/{_q(conv_id)}/status", body)
         if code == 200:
             return conv_id
         if code != 404:  # server down or erroring: do not keep trying
@@ -123,14 +186,15 @@ def wake_reason(conv_id: str, items: List[Dict[str, Any]]) -> str:
 
 
 def handle_stop(ids: List[str], payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    ctx = context_fields(payload)
     if payload.get("stop_hook_active"):  # already continuing because of a Stop hook: never chain reminders
-        set_status(ids, "idle")
+        set_status(ids, "idle", ctx)
         return None
     conv_id, items = find_pending(ids)
     if conv_id is None:
         return None
     if not items:
-        set_status([conv_id], "idle")
+        set_status([conv_id], "idle", ctx)
         return None
     for it in items:
         up_to = int(it.get("latest_trigger_seq") or 0)
@@ -159,14 +223,14 @@ def main() -> None:
     event = str(payload.get("hook_event_name") or "")
     out: Optional[Dict[str, Any]] = None
     if event == "UserPromptSubmit":
-        set_status(ids, "busy")
+        set_status(ids, "busy", context_fields(payload))
     elif event == "Notification":
         if is_permission_notice(payload):
             set_status(ids, "waiting_approval")
     elif event == "Stop":
         out = handle_stop(ids, payload)
     elif event == "StopFailure":
-        set_status(ids, "idle")
+        set_status(ids, "idle", context_fields(payload))
     if out is not None:
         sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
         sys.stdout.flush()

@@ -483,6 +483,19 @@ class AgentStatusReq(BaseModel):
     clear_context: bool = False
 
 
+class ClaudeQuotaBucketReq(BaseModel):
+    window: str = Field(max_length=32)
+    label: str | None = Field(default=None, max_length=80)
+    used_pct: float = Field(ge=0.0, le=1000.0, allow_inf_nan=False)
+    reset_time: str | None = Field(default=None, max_length=64)
+
+
+class ClaudeQuotaReq(BaseModel):
+    plan: str | None = Field(default=None, max_length=40)
+    source: str = Field(default="reported", max_length=40)
+    buckets: list[ClaudeQuotaBucketReq] = Field(max_length=12)
+
+
 class AgentSendMessageReq(BaseModel):
     conv_id: str
     kind: str = "text"
@@ -1391,7 +1404,12 @@ def create_app() -> FastAPI:
 
     @app.get("/api/quota")
     async def get_quota(refresh: bool = Query(default=False)) -> dict[str, Any]:
-        return await asyncio.to_thread(quota.get_quota_snapshot, refresh)
+        return await asyncio.to_thread(quota.get_quota_snapshot_with_claude, refresh)
+
+    @app.post("/api/quota/claude")
+    def report_claude_quota(req: ClaudeQuotaReq) -> dict[str, Any]:
+        """Claude Code shows plan limits only inside the session, so the Claude side pushes them here."""
+        return quota.store_claude_quota(req.plan, req.source, [b.model_dump() for b in req.buckets])
 
     @app.post("/api/agents/{conv_id}/status")
     def update_agent_status(conv_id: str, req: AgentStatusReq) -> dict[str, Any]:
