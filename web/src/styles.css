@@ -918,6 +918,15 @@ code {
 }
 
 /* Messages Stream */
+.messages-stage {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .messages-pane {
   flex: 1 1 0;
   min-height: 0;
@@ -925,7 +934,54 @@ code {
   padding: 18px 22px;
   display: flex;
   flex-direction: column;
+}
+
+.messages-content {
+  display: flex;
+  flex-direction: column;
   gap: 12px;
+  flex: 1 0 auto;
+  min-width: 0;
+}
+
+.new-messages-fab {
+  position: absolute;
+  right: 20px;
+  bottom: 14px;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-family: inherit;
+  line-height: 1.2;
+  box-shadow: var(--shadow), 0 4px 14px rgba(37, 99, 235, 0.32);
+  cursor: pointer;
+  max-width: calc(100% - 24px);
+  white-space: nowrap;
+  transition: transform 0.14s ease, filter 0.14s ease, box-shadow 0.14s ease;
+}
+.new-messages-fab:hover {
+  filter: brightness(1.06);
+  transform: translateY(-1px);
+}
+.new-messages-fab:active {
+  transform: translateY(0);
+}
+.new-messages-fab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.new-messages-fab-arrow {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .empty-stream {
@@ -2006,9 +2062,19 @@ a.report-title-link:hover {
 
   .messages-pane {
     padding: 12px 10px;
-    gap: 10px;
     -webkit-overflow-scrolling: touch;
     overscroll-behavior: contain;
+  }
+
+  .messages-content {
+    gap: 10px;
+  }
+
+  .new-messages-fab {
+    right: 12px;
+    bottom: 10px;
+    padding: 8px 13px;
+    font-size: 12.5px;
   }
 
   .msg-card {
@@ -2211,6 +2277,13 @@ a.report-title-link:hover {
   .board-bar {
     padding: 4px 12px;
     max-height: 16dvh;
+  }
+
+  .new-messages-fab {
+    right: 10px;
+    bottom: 8px;
+    padding: 6px 11px;
+    font-size: 12px;
   }
 
   .composer-wrap {

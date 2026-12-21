@@ -15,10 +15,19 @@ import {
 import { deriveMemberQuotaSummary } from "./quotaFormat";
 import {
   computeJumpWindow,
+  countRefreshNewMessages,
+  decideResizeReaction,
+  decideTailArrivalAction,
   deriveNoRoomView,
+  formatNewMessagesBadge,
+  insertLiveMessage,
+  isNearBottom,
   mergeMessagesBySeq,
+  mergeRoomLoadSnapshot,
   pickActiveRoomSlug,
+  shouldReleaseBottomOnGapLoad,
   shouldSyncRoomsOnSseOpen,
+  type PendingRoomAck,
   type RoomListStatus,
   type RoomSnapshot,
 } from "./roomState";
@@ -113,6 +122,7 @@ export const App: React.FC = () => {
     error: string | null;
   } | null>(null);
   const [gapLoadingKey, setGapLoadingKey] = useState<string | null>(null);
+  const [unseenNewCount, setUnseenNewCount] = useState(0);
   const [copiedDir, setCopiedDir] = useState(false);
 
   // Pre-fetched Safari-ready Touch ID challenge + live macOS biometry availability
@@ -135,8 +145,25 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("resize", resize);
   }, [text, activeSlug]);
   const messagesPaneRef = useRef<HTMLElement | null>(null);
+  const messagesContentRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledRoomRef = useRef<string>("");
-  const lastTailSeqRef = useRef<number>(0);
+  const isAtBottomRef = useRef<boolean>(true);
+  const autoScrollingToBottomRef = useRef<boolean>(false);
+  const autoScrollLastTopRef = useRef<number>(0);
+  const lastScrollTopRef = useRef<number>(0);
+  const lastScrollHeightRef = useRef<number>(0);
+  const autoScrollTimerRef = useRef<number | null>(null);
+  const pendingLiveArrivalCountRef = useRef<number>(0);
+  const forceScrollToBottomRef = useRef<boolean>(false);
+  const pinBottomOnRenderRef = useRef<boolean>(false);
+  const bottomIntentSeqRef = useRef<number>(0);
+  const inFlightRoomLoadRef = useRef<{
+    slug: string;
+    liveMessages: ChatMessage[];
+    acks: PendingRoomAck[];
+  } | null>(null);
+  const highlightSeqRef = useRef<number | null>(highlightSeq);
+  highlightSeqRef.current = highlightSeq;
   const activeSlugRef = useRef(activeSlug);
   activeSlugRef.current = activeSlug;
   const roomsRef = useRef(rooms);
@@ -388,6 +415,163 @@ export const App: React.FC = () => {
     }
   }, [preloadChallenge, setPreparedChallenge]);
 
+  const clearAutoScrollTimer = useCallback(() => {
+    if (autoScrollTimerRef.current !== null) {
+      window.clearTimeout(autoScrollTimerRef.current);
+      autoScrollTimerRef.current = null;
+    }
+  }, []);
+
+  const cancelAutoScroll = useCallback(() => {
+    clearAutoScrollTimer();
+    autoScrollingToBottomRef.current = false;
+  }, [clearAutoScrollTimer]);
+
+  const syncIsAtBottom = useCallback(() => {
+    const pane = messagesPaneRef.current;
+    if (!pane) return;
+    lastScrollTopRef.current = pane.scrollTop;
+    lastScrollHeightRef.current = pane.scrollHeight;
+    const atBottom = isNearBottom(pane.scrollTop, pane.clientHeight, pane.scrollHeight);
+    isAtBottomRef.current = atBottom;
+    if (atBottom) {
+      setUnseenNewCount(0);
+    }
+  }, []);
+
+  const armAutoScrollIdleTimer = useCallback(() => {
+    clearAutoScrollTimer();
+    autoScrollTimerRef.current = window.setTimeout(() => {
+      autoScrollTimerRef.current = null;
+      autoScrollingToBottomRef.current = false;
+      syncIsAtBottom();
+    }, 450);
+  }, [clearAutoScrollTimer, syncIsAtBottom]);
+
+  const scrollToBottom = useCallback(
+    (behavior: ScrollBehavior = "smooth") => {
+      const pane = messagesPaneRef.current;
+      if (!pane) return;
+      clearAutoScrollTimer();
+      const reduceMotion =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const effectiveBehavior: ScrollBehavior = reduceMotion ? "auto" : behavior;
+      isAtBottomRef.current = true;
+      if (effectiveBehavior === "auto" || typeof pane.scrollTo !== "function") {
+        autoScrollingToBottomRef.current = false;
+        pane.scrollTop = pane.scrollHeight;
+        lastScrollTopRef.current = pane.scrollTop;
+        lastScrollHeightRef.current = pane.scrollHeight;
+        return;
+      }
+      autoScrollingToBottomRef.current = true;
+      autoScrollLastTopRef.current = pane.scrollTop;
+      lastScrollTopRef.current = pane.scrollTop;
+      lastScrollHeightRef.current = pane.scrollHeight;
+      armAutoScrollIdleTimer();
+      pane.scrollTo({ top: pane.scrollHeight, behavior: "smooth" });
+    },
+    [armAutoScrollIdleTimer, clearAutoScrollTimer]
+  );
+
+  const handleMessagesScroll = useCallback(() => {
+    const pane = messagesPaneRef.current;
+    if (!pane) return;
+    const prevScrollTop = lastScrollTopRef.current;
+    const prevScrollHeight = lastScrollHeightRef.current;
+    const curTop = pane.scrollTop;
+    const curHeight = pane.scrollHeight;
+    lastScrollTopRef.current = curTop;
+    lastScrollHeightRef.current = curHeight;
+
+    const distance = Math.max(0, curHeight - (curTop + pane.clientHeight));
+    const atBottom = isNearBottom(curTop, pane.clientHeight, curHeight);
+    if (atBottom) {
+      if (!isAtBottomRef.current) {
+        bottomIntentSeqRef.current += 1;
+      }
+      isAtBottomRef.current = true;
+      setUnseenNewCount(0);
+      if (autoScrollingToBottomRef.current) {
+        if (distance <= 1) {
+          cancelAutoScroll();
+        } else {
+          autoScrollLastTopRef.current = curTop;
+          armAutoScrollIdleTimer();
+        }
+      }
+      return;
+    }
+    if (autoScrollingToBottomRef.current) {
+      if (curTop < autoScrollLastTopRef.current - 2) {
+        // User scrolled upward manually during smooth auto-scroll: yield immediately
+        cancelAutoScroll();
+        isAtBottomRef.current = false;
+      } else {
+        autoScrollLastTopRef.current = curTop;
+        armAutoScrollIdleTimer();
+        isAtBottomRef.current = true;
+      }
+      return;
+    }
+    // If content grew on the same frame as a non-upward scroll tick (e.g. delayed image
+    // loading before ResizeObserver runs), preserve bottom-sticky intent for ResizeObserver.
+    if (isAtBottomRef.current && curHeight > prevScrollHeight && curTop >= prevScrollTop - 2) {
+      return;
+    }
+    isAtBottomRef.current = false;
+  }, [armAutoScrollIdleTimer, cancelAutoScroll]);
+
+  useEffect(() => () => clearAutoScrollTimer(), [clearAutoScrollTimer]);
+
+  // Keep bottom-sticky intent and unseen badge accurate across layout/content resizes
+  // that do not emit a scroll event (e.g. BoardBar toggle, window resize, delayed images).
+  useEffect(() => {
+    const pane = messagesPaneRef.current;
+    const content = messagesContentRef.current;
+    if (!pane || typeof ResizeObserver === "undefined") return;
+    const handleResize = () => {
+      const curPane = messagesPaneRef.current;
+      if (!curPane) return;
+      const hasActiveJump = Boolean(
+        pendingRoomJumpRef.current || jumpAbortRef.current || highlightSeqRef.current !== null
+      );
+      const reaction = decideResizeReaction({
+        wasAtBottom: isAtBottomRef.current,
+        hasActiveJump,
+        scrollTop: curPane.scrollTop,
+        clientHeight: curPane.clientHeight,
+        scrollHeight: curPane.scrollHeight,
+      });
+      if (reaction.kind === "stick_bottom") {
+        if (autoScrollingToBottomRef.current) {
+          scrollToBottom("smooth");
+        } else {
+          scrollToBottom("auto");
+        }
+        setUnseenNewCount(0);
+      } else if (reaction.kind === "reached_bottom") {
+        const dist = Math.max(0, curPane.scrollHeight - (curPane.scrollTop + curPane.clientHeight));
+        if (dist <= 1) {
+          cancelAutoScroll();
+        }
+        if (!isAtBottomRef.current) {
+          bottomIntentSeqRef.current += 1;
+        }
+        isAtBottomRef.current = true;
+        setUnseenNewCount(0);
+      }
+      lastScrollTopRef.current = curPane.scrollTop;
+      lastScrollHeightRef.current = curPane.scrollHeight;
+    };
+    const observer = new ResizeObserver(handleResize);
+    observer.observe(pane);
+    if (content) observer.observe(content);
+    return () => observer.disconnect();
+  }, [cancelAutoScroll, scrollToBottom]);
+
   const clearJumpTimers = useCallback(() => {
     if (jumpRafRef.current !== null) {
       cancelAnimationFrame(jumpRafRef.current);
@@ -409,13 +593,23 @@ export const App: React.FC = () => {
     setJumpBanner(null);
   }, [clearJumpTimers]);
 
+  const jumpToLatest = useCallback(() => {
+    bottomIntentSeqRef.current += 1;
+    cancelPendingJump();
+    pendingLiveArrivalCountRef.current = 0;
+    setUnseenNewCount(0);
+    scrollToBottom("smooth");
+  }, [cancelPendingJump, scrollToBottom]);
+
   const scheduleFocusMessage = useCallback(
     (seq: number, slug: string, token: number) => {
+      cancelAutoScroll();
       clearJumpTimers();
       setHighlightSeq(seq);
       const scrollIfCurrent = () => {
         if (token !== jumpTokenRef.current || activeSlugRef.current !== slug) return;
         document.getElementById(`msg-${seq}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+        syncIsAtBottom();
       };
       jumpRafRef.current = requestAnimationFrame(() => {
         jumpRafRef.current = null;
@@ -425,10 +619,11 @@ export const App: React.FC = () => {
       const tClear = window.setTimeout(() => {
         if (token !== jumpTokenRef.current || activeSlugRef.current !== slug) return;
         setHighlightSeq((cur) => (cur === seq ? null : cur));
+        syncIsAtBottom();
       }, 3000);
       jumpTimersRef.current = [tScroll, tClear];
     },
-    [clearJumpTimers]
+    [cancelAutoScroll, clearJumpTimers, syncIsAtBottom]
   );
 
   const jumpToMessage = useCallback(
@@ -510,17 +705,43 @@ export const App: React.FC = () => {
     const slug = activeSlugRef.current;
     if (!slug || beforeSeq - afterSeq <= 1) return;
     const key = `${slug}:${afterSeq}-${beforeSeq}`;
+    const startBottomIntent = bottomIntentSeqRef.current;
     setGapLoadingKey(key);
     try {
       const res = await api.listMessages(slug, afterSeq, 100, undefined, beforeSeq);
       if (activeSlugRef.current !== slug) return;
       if (res.messages.length > 0) {
-        setMessages((prev) => {
-          const merged = mergeMessagesBySeq(prev, res.messages);
-          const cached = roomCacheRef.current.get(slug);
-          if (cached) cached.messages = merged;
-          return merged;
-        });
+        const prevMessages = messagesRef.current;
+        const mergedNext = mergeMessagesBySeq(prevMessages, res.messages);
+        const insertedCount = mergedNext.length - prevMessages.length;
+        const userReturnedToBottomSinceRequest =
+          bottomIntentSeqRef.current !== startBottomIntent;
+        if (
+          shouldReleaseBottomOnGapLoad({
+            insertedCount,
+            userReturnedToBottomSinceRequest,
+          })
+        ) {
+          // User expanded a historical gap and did not later return to bottom:
+          // release bottom-sticky intent so ResizeObserver preserves the reading position.
+          cancelAutoScroll();
+          isAtBottomRef.current = false;
+        } else if (insertedCount > 0 && isAtBottomRef.current) {
+          // User returned to bottom while this gap request was in flight: keep tail pinned
+          // synchronously before paint so prepending historical rows does not push them up.
+          pinBottomOnRenderRef.current = true;
+        }
+        messagesRef.current = mergedNext;
+        const cached = roomCacheRef.current.get(slug);
+        if (cached) {
+          cached.messages =
+            cached.messages === prevMessages
+              ? mergedNext
+              : mergeMessagesBySeq(cached.messages, res.messages);
+        }
+        setMessages((prev) =>
+          prev === prevMessages ? mergedNext : mergeMessagesBySeq(prev, res.messages)
+        );
       }
     } catch (ex) {
       if (activeSlugRef.current !== slug) return;
@@ -533,19 +754,36 @@ export const App: React.FC = () => {
     } finally {
       setGapLoadingKey((cur) => (cur === key ? null : cur));
     }
-  }, []);
+  }, [cancelAutoScroll]);
 
   const selectRoom = useCallback(
     (slug: string) => {
+      const cached = roomCacheRef.current.get(slug);
+      const isSameLoadedRoom =
+        slug === activeSlugRef.current &&
+        Boolean(cached) &&
+        lastScrolledRoomRef.current === slug;
       activeSlugRef.current = slug;
       pendingRoomLoadSlugRef.current = slug;
-      cancelPendingJump();
+      inFlightRoomLoadRef.current = null;
       setMobileNavOpen(false);
       setReportsOpen(false);
       setRenameRoomOpen(false);
       setMentionQuery(null);
       setRoomLoadError(null);
-      const cached = roomCacheRef.current.get(slug);
+      if (isSameLoadedRoom) {
+        // Refreshing the already-loaded active room keeps current scroll position & unread state.
+        setRoomReloadTick((t) => t + 1);
+        return;
+      }
+      cancelPendingJump();
+      cancelAutoScroll();
+      lastScrolledRoomRef.current = "";
+      isAtBottomRef.current = true;
+      pendingLiveArrivalCountRef.current = 0;
+      forceScrollToBottomRef.current = false;
+      pinBottomOnRenderRef.current = false;
+      setUnseenNewCount(0);
       if (cached) {
         setRoomDetail(cached.room);
         setMembers(cached.members);
@@ -565,7 +803,7 @@ export const App: React.FC = () => {
       setActiveSlug(slug);
       setRoomReloadTick((t) => t + 1);
     },
-    [cancelPendingJump]
+    [cancelAutoScroll, cancelPendingJump]
   );
 
   const requestRoomJump = useCallback(
@@ -615,7 +853,14 @@ export const App: React.FC = () => {
         if (!nextSlug) {
           activeSlugRef.current = "";
           pendingRoomLoadSlugRef.current = null;
+          inFlightRoomLoadRef.current = null;
           cancelPendingJump();
+          cancelAutoScroll();
+          lastScrolledRoomRef.current = "";
+          isAtBottomRef.current = true;
+          pendingLiveArrivalCountRef.current = 0;
+          forceScrollToBottomRef.current = false;
+          setUnseenNewCount(0);
           setActiveSlug("");
           setRoomDetail(null);
           setMembers([]);
@@ -634,7 +879,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [cancelPendingJump, selectRoom]
+    [cancelAutoScroll, cancelPendingJump, selectRoom]
   );
 
   const getMemberVersion = useCallback((slug: string) => {
@@ -654,7 +899,20 @@ export const App: React.FC = () => {
     pendingRoomLoadSlugRef.current = slug;
     const seq = ++roomLoadSeqRef.current;
 
-    if (!roomCacheRef.current.has(slug)) {
+    const existingCached = roomCacheRef.current.get(slug);
+    const wasCached = Boolean(existingCached);
+    const cachedTailSeqBeforeLoad =
+      existingCached && existingCached.messages.length > 0
+        ? existingCached.messages[existingCached.messages.length - 1].seq
+        : 0;
+    const loadState = {
+      slug,
+      liveMessages: [] as ChatMessage[],
+      acks: [] as PendingRoomAck[],
+    };
+    inFlightRoomLoadRef.current = loadState;
+
+    if (!wasCached) {
       setLoadingRoom(true);
     }
     setRoomLoadError(null);
@@ -670,11 +928,37 @@ export const App: React.FC = () => {
       if (pendingRoomLoadSlugRef.current === slug) {
         pendingRoomLoadSlugRef.current = null;
       }
+      const fetchedMaxSeq =
+        msgs.messages.length > 0 ? msgs.messages[msgs.messages.length - 1].seq : 0;
+      const fetchedSeqs = new Set(msgs.messages.map((m) => m.seq));
+      const cachedPreserve =
+        wasCached && existingCached
+          ? existingCached.messages.filter(
+              (m) =>
+                m.seq > fetchedMaxSeq ||
+                (fetchedSeqs.has(m.seq) && m.acks.some((a) => a.status === "acked"))
+            )
+          : [];
+      const mergedMessages = mergeRoomLoadSnapshot(
+        msgs.messages,
+        [...cachedPreserve, ...loadState.liveMessages],
+        loadState.acks
+      );
+      if (wasCached && lastScrolledRoomRef.current === slug) {
+        const addedFromRefresh = countRefreshNewMessages(
+          messagesRef.current,
+          msgs.messages,
+          cachedTailSeqBeforeLoad
+        );
+        if (addedFromRefresh > 0) {
+          pendingLiveArrivalCountRef.current += addedFromRefresh;
+        }
+      }
       const snapshot: RoomSnapshot = {
         room: detail.room,
         members: detail.members,
         board: detail.board,
-        messages: msgs.messages,
+        messages: mergedMessages,
       };
       roomCacheRef.current.set(slug, snapshot);
       bumpMemberVersion(slug);
@@ -710,6 +994,9 @@ export const App: React.FC = () => {
     } finally {
       if (roomAbortRef.current === ac) {
         roomAbortRef.current = null;
+      }
+      if (inFlightRoomLoadRef.current === loadState) {
+        inFlightRoomLoadRef.current = null;
       }
       if (
         seq === roomLoadSeqRef.current &&
@@ -858,31 +1145,76 @@ export const App: React.FC = () => {
     };
   }, [authStatus, preloadChallenge, refreshBiometry]);
 
-  // Scroll message pane: jump to bottom on room switch (unless a cross-room jump is pending)
-  // and smooth-scroll only when a newer tail message arrives (never fight historical prepends).
-  useEffect(() => {
+  // Scroll message pane synchronously before paint: jump to bottom on room switch
+  // (unless a cross-room jump is pending); when newer tail messages arrive, auto-scroll
+  // only if anchored at bottom, otherwise show the bottom-right jump pill so reading
+  // historical messages is never interrupted.
+  useLayoutEffect(() => {
     const pane = messagesPaneRef.current;
     if (!pane) return;
-    const tailSeq = messages.length > 0 ? messages[messages.length - 1].seq : 0;
     const switched = lastScrolledRoomRef.current !== activeSlug;
     const hasActiveJump = Boolean(
       pendingRoomJumpRef.current || jumpAbortRef.current || highlightSeq !== null
     );
     if (switched) {
+      pendingLiveArrivalCountRef.current = 0;
+      forceScrollToBottomRef.current = false;
+      pinBottomOnRenderRef.current = false;
       if (!hasActiveJump) {
-        pane.scrollTop = pane.scrollHeight;
+        scrollToBottom("auto");
+        setUnseenNewCount(0);
+      } else {
+        cancelAutoScroll();
+        syncIsAtBottom();
       }
       if (!loadingRoom) {
         lastScrolledRoomRef.current = activeSlug;
-        lastTailSeqRef.current = tailSeq;
       }
-    } else if (tailSeq > lastTailSeqRef.current) {
-      lastTailSeqRef.current = tailSeq;
-      if (!hasActiveJump) {
-        pane.scrollTo({ top: pane.scrollHeight, behavior: "smooth" });
+      return;
+    }
+    if (pinBottomOnRenderRef.current) {
+      pinBottomOnRenderRef.current = false;
+      if (!hasActiveJump && isAtBottomRef.current) {
+        pendingLiveArrivalCountRef.current = 0;
+        setUnseenNewCount(0);
+        scrollToBottom(autoScrollingToBottomRef.current ? "smooth" : "auto");
+        return;
       }
     }
-  }, [messages, activeSlug, loadingRoom, highlightSeq]);
+    if (forceScrollToBottomRef.current) {
+      forceScrollToBottomRef.current = false;
+      pendingLiveArrivalCountRef.current = 0;
+      setUnseenNewCount(0);
+      scrollToBottom("smooth");
+      return;
+    }
+    const addedCount = pendingLiveArrivalCountRef.current;
+    if (addedCount > 0) {
+      pendingLiveArrivalCountRef.current = 0;
+      const action = decideTailArrivalAction({
+        addedCount,
+        wasAtBottom: isAtBottomRef.current,
+        hasActiveJump,
+        scrollTop: pane.scrollTop,
+        clientHeight: pane.clientHeight,
+        scrollHeight: pane.scrollHeight,
+      });
+      if (action.kind === "scroll") {
+        setUnseenNewCount(0);
+        scrollToBottom("smooth");
+      } else if (action.kind === "notify") {
+        setUnseenNewCount((prev) => prev + action.added);
+      }
+    }
+  }, [
+    messages,
+    activeSlug,
+    loadingRoom,
+    highlightSeq,
+    cancelAutoScroll,
+    scrollToBottom,
+    syncIsAtBottom,
+  ]);
 
   // Live SSE subscription
   useEffect(() => {
@@ -897,17 +1229,39 @@ export const App: React.FC = () => {
 
     es.addEventListener("message", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { room: string; message: ChatMessage };
-      const cached = roomCacheRef.current.get(data.room);
-      if (cached && !cached.messages.some((m) => m.seq === data.message.seq)) {
-        cached.messages = [...cached.messages, data.message];
+      if (inFlightRoomLoadRef.current?.slug === data.room) {
+        inFlightRoomLoadRef.current.liveMessages.push(data.message);
       }
+      const cached = roomCacheRef.current.get(data.room);
       if (data.room === activeSlugRef.current) {
-        setMessages((prev) =>
-          prev.some((m) => m.seq === data.message.seq) ? prev : [...prev, data.message]
-        );
+        const prevActive = messagesRef.current;
+        const res = insertLiveMessage(prevActive, data.message);
+        if (res.inserted) {
+          messagesRef.current = res.messages;
+          if (cached) {
+            if (cached.messages === prevActive) {
+              cached.messages = res.messages;
+            } else {
+              const cacheRes = insertLiveMessage(cached.messages, data.message);
+              if (cacheRes.inserted) cached.messages = cacheRes.messages;
+            }
+          }
+          if (lastScrolledRoomRef.current === data.room) {
+            pendingLiveArrivalCountRef.current += 1;
+          }
+          setMessages((prev) =>
+            prev === prevActive ? res.messages : insertLiveMessage(prev, data.message).messages
+          );
+        } else if (cached) {
+          const cacheRes = insertLiveMessage(cached.messages, data.message);
+          if (cacheRes.inserted) cached.messages = cacheRes.messages;
+        }
         if (reportsOpenRef.current && data.message.kind === "text") {
           setReportsRefreshTick((t) => t + 1);
         }
+      } else if (cached) {
+        const cacheRes = insertLiveMessage(cached.messages, data.message);
+        if (cacheRes.inserted) cached.messages = cacheRes.messages;
       }
       void loadRooms();
     });
@@ -919,17 +1273,30 @@ export const App: React.FC = () => {
         acked_seqs: number[];
         members?: RoomMember[] | null;
       };
+      if (inFlightRoomLoadRef.current?.slug === data.room && data.acked_seqs.length > 0) {
+        inFlightRoomLoadRef.current.acks.push({
+          conv_id: data.conv_id,
+          acked_seqs: data.acked_seqs,
+        });
+      }
       const hasMembers = Array.isArray(data.members);
       if (hasMembers) {
         bumpMemberVersion(data.room);
       }
-      const ackedSet = new Set(data.acked_seqs);
       const cached = roomCacheRef.current.get(data.room);
-      if (cached) {
-        if (hasMembers && data.members) {
-          cached.members = data.members;
-        }
-        cached.messages = cached.messages.map((m) =>
+      if (cached && hasMembers && data.members) {
+        cached.members = data.members;
+      }
+      const isActive = data.room === activeSlugRef.current;
+      if (isActive && hasMembers && data.members) {
+        setMembers(data.members);
+      }
+      if (data.acked_seqs.length === 0) {
+        return;
+      }
+      const ackedSet = new Set(data.acked_seqs);
+      const applyAcks = (list: ChatMessage[]): ChatMessage[] =>
+        list.map((m) =>
           ackedSet.has(m.seq)
             ? {
                 ...m,
@@ -939,23 +1306,17 @@ export const App: React.FC = () => {
               }
             : m
         );
-      }
-      if (data.room === activeSlugRef.current) {
-        if (hasMembers && data.members) {
-          setMembers(data.members);
+      if (isActive) {
+        const prevActive = messagesRef.current;
+        const nextActive = applyAcks(prevActive);
+        messagesRef.current = nextActive;
+        if (cached) {
+          cached.messages =
+            cached.messages === prevActive ? nextActive : applyAcks(cached.messages);
         }
-        setMessages((prev) =>
-          prev.map((m) =>
-            ackedSet.has(m.seq)
-              ? {
-                  ...m,
-                  acks: m.acks.map((a) =>
-                    a.target_conv_id === data.conv_id ? { ...a, status: "acked" } : a
-                  ),
-                }
-              : m
-          )
-        );
+        setMessages((prev) => (prev === prevActive ? nextActive : applyAcks(prev)));
+      } else if (cached) {
+        cached.messages = applyAcks(cached.messages);
       }
     });
 
@@ -1140,10 +1501,11 @@ export const App: React.FC = () => {
 
   const commitSend = async (authPayload: Record<string, unknown>) => {
     if (!activeSlug) return;
+    const targetRoom = activeSlug;
     setSending(true);
     setSendError(null);
     try {
-      const resp = await api.humanSend(activeSlug, {
+      const resp = await api.humanSend(targetRoom, {
         auth: authPayload,
         media_paths: stagedMedia.map((m) => m.path),
         text_body: text.trim() || null,
@@ -1154,6 +1516,33 @@ export const App: React.FC = () => {
       setStagedFiles([]);
       setSendPassword("");
       setPwPromptOpen(false);
+      let scheduledScrollOnRender = false;
+      if (Array.isArray(resp.messages) && resp.messages.length > 0) {
+        if (inFlightRoomLoadRef.current?.slug === targetRoom) {
+          inFlightRoomLoadRef.current.liveMessages.push(...resp.messages);
+        }
+        const cached = roomCacheRef.current.get(targetRoom);
+        if (cached) {
+          cached.messages = mergeMessagesBySeq(cached.messages, resp.messages);
+        }
+        if (activeSlugRef.current === targetRoom) {
+          const prevLen = messagesRef.current.length;
+          const merged = mergeMessagesBySeq(messagesRef.current, resp.messages);
+          messagesRef.current = merged;
+          if (merged.length !== prevLen) {
+            bottomIntentSeqRef.current += 1;
+            cancelPendingJump();
+            pendingLiveArrivalCountRef.current = 0;
+            setUnseenNewCount(0);
+            forceScrollToBottomRef.current = true;
+            scheduledScrollOnRender = true;
+            setMessages((prev) => mergeMessagesBySeq(prev, resp.messages));
+          }
+        }
+      }
+      if (activeSlugRef.current === targetRoom && !scheduledScrollOnRender) {
+        jumpToLatest();
+      }
       if (resp.touch_id_available !== undefined) {
         setTouchIdHwAvailable(resp.touch_id_available);
       }
@@ -1830,7 +2219,13 @@ export const App: React.FC = () => {
         )}
 
         {/* Messages Stream */}
-        <section className="messages-pane" ref={messagesPaneRef}>
+        <div className="messages-stage">
+          <section
+            className="messages-pane"
+            ref={messagesPaneRef}
+            onScroll={handleMessagesScroll}
+          >
+            <div className="messages-content" ref={messagesContentRef}>
           {!activeSlug ? (
             <div className="empty-stream">
               <div className="empty-title">{noRoomView.title}</div>
@@ -1903,10 +2298,7 @@ export const App: React.FC = () => {
                         <button
                           type="button"
                           className="btn-ghost-xs"
-                          onClick={() => {
-                            const pane = messagesPaneRef.current;
-                            if (pane) pane.scrollTo({ top: pane.scrollHeight, behavior: "smooth" });
-                          }}
+                          onClick={jumpToLatest}
                         >
                           回到最新
                         </button>
@@ -1918,7 +2310,23 @@ export const App: React.FC = () => {
               );
             })
           )}
-        </section>
+            </div>
+          </section>
+          {unseenNewCount > 0 && (
+            <button
+              type="button"
+              className="new-messages-fab"
+              onClick={jumpToLatest}
+              aria-live="polite"
+              aria-label={`${formatNewMessagesBadge(unseenNewCount)}，点击跳转至最新消息`}
+            >
+              <span className="new-messages-fab-arrow" aria-hidden="true">
+                ↓
+              </span>
+              <span>{formatNewMessagesBadge(unseenNewCount)}</span>
+            </button>
+          )}
+        </div>
 
         {/* Composer */}
         <footer className="composer-wrap">
