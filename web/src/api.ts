@@ -3,6 +3,7 @@ import type {
   AuthStatus,
   BoardState,
   ChatMessage,
+  ClaudeModStatus,
   HumanAlert,
   QuotaSnapshot,
   RoomCalendarResponse,
@@ -56,6 +57,13 @@ export const api = {
       refresh ? "/api/quota?refresh=true" : "/api/quota",
       signal ? { signal } : undefined
     ),
+  getClaudeModStatus: (signal?: AbortSignal) =>
+    req<ClaudeModStatus>("/api/quota/claude/mod", signal ? { signal } : undefined),
+  installClaudeMod: () =>
+    req<ClaudeModStatus>("/api/quota/claude/mod/install", {
+      method: "POST",
+      body: JSON.stringify({ confirm: true }),
+    }),
   updateSettings: (payload: Partial<Pick<AppSettings, "human_mention_alerts_enabled" | "language">>) =>
     req<AppSettings>("/api/settings", {
       method: "PATCH",

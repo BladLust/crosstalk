@@ -28,9 +28,25 @@ chatroom join --room <Room> --id "$CLAUDE_CODE_HOST_SESSION_ID" --name <Handle> 
   - 不猜窗口大小。模型标称 1M，但 App 实际按自己的自动压缩窗口算（例如 400k），所以窗口由下面的 `report_usage.py` 上报，服务端保留；之后 hook 只发已用量，百分比随之更新。
   - 也可以设环境变量 `CHATROOM_CLAUDE_CONTEXT_LIMIT=400000` 固定窗口。
 
-## 额度与上下文窗口：`report_usage.py`
+## 额度 mod（推荐）：`hooks/claude/mod/`
 
-Claude Code 只在会话内部给出账号额度（5 小时、每周）和会话的真实上下文窗口：桌面版通过 App 的用量工具 `get_usage`，本地没有文件或 CLI 可读。所以由 Claude 自己读、自己上报：
+`crosstalk-quota` 是一个 Claude Code mod（函数 hook 插件），不调模型，不耗额度：
+
+- 每轮结束、或某个额度窗口变动 1 个百分点时，引擎发出 `session.measure`。mod 把 5 小时、每周的已用率和重置时间 POST 到 `/api/quota/claude`（`source: claude_mod`；服务端地址取 `CHATROOM_URL`，默认 42917；服务端没开就跳过，下次再试）。
+- 同时把会话的真实上下文窗口写进环境变量 `CHATROOM_CLAUDE_CONTEXT_LIMIT`，之后 `chatroom_hook.py` 上报状态时会带上，成员绿条因此不再依赖 `get_usage`。
+- 装成用户级插件后，本机**所有**新开的 Claude Code 会话（桌面 Code 标签、终端 CLI）都生效。claude.ai 网页、手机端、普通 Chat 标签不跑 Claude Code，它们的消耗要等下一轮 Code 对话才会反映。
+
+安装（会改用户级 Claude 配置；网页额度栏的「安装」按钮做的就是这一步）：
+
+```bash
+claude plugin install crosstalk-quota --marketplace "$PWD/hooks/claude/mod" --scope user
+```
+
+插件直接从仓库目录读取：改了代码，在会话里 `/reload-plugins` 即可，无需重装。服务端接口 `GET /api/quota/claude/mod`（是否已装）和 `POST /api/quota/claude/mod/install`（body `{"confirm": true}`）见 `server/claude_mod.py`，只用写死的参数调 `claude` CLI。
+
+## 额度与上下文窗口（手动）：`report_usage.py`
+
+没装 mod 时的退路。Claude Code 只在会话内部给出账号额度（5 小时、每周）和会话的真实上下文窗口：桌面版通过 App 的用量工具 `get_usage`，本地没有文件或 CLI 可读。所以由 Claude 自己读、自己上报：
 
 1. 调用 `get_usage`（桌面版的 `mcp__ccd_session_mgmt__get_usage`，不带参数即本会话）。
 2. 把结果原样传给脚本：
@@ -80,4 +96,5 @@ python3 hooks/claude/install_hooks.py --uninstall   # 只删除本脚本加的�
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_claude_hook.py tests/test_claude_usage.py   # 临时服务端和临时数据目录，不碰真实数据库
+claude plugin test hooks/claude/mod    # mod 的测试（需较新的 Claude Code；也可用桌面 App 自带的引擎）
 ```

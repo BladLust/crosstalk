@@ -1,0 +1,6 @@
+{
+  "name": "crosstalk-quota",
+  "version": "0.1.0",
+  "description": "Feeds Crosstalk's quota bar and member context bar from every Claude Code turn, with no model call.",
+  "author": { "name": "Crosstalk" }
+}

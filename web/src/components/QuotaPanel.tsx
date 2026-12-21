@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { tr, useLanguage } from "../i18n";
-import type { QuotaSnapshot } from "../types";
+import type { ClaudeModStatus, QuotaSnapshot } from "../types";
 import {
   clampPct,
   extractWeeklyRingQuotas,
@@ -20,6 +20,11 @@ interface Props {
   isCompact: boolean;
   nowMs?: number;
   onRefresh: () => void;
+  claudeMod?: ClaudeModStatus | null;
+  claudeModInstalling?: boolean;
+  claudeModNotice?: string | null;
+  onInstallClaudeMod?: () => void;
+  onPrefillClaudeModPrompt?: (installCommand: string) => void;
 }
 
 const RING_CX = 14;
@@ -117,6 +122,11 @@ export const QuotaPanel: React.FC<Props> = ({
   isCompact,
   nowMs,
   onRefresh,
+  claudeMod = null,
+  claudeModInstalling = false,
+  claudeModNotice = null,
+  onInstallClaudeMod,
+  onPrefillClaudeModPrompt,
 }) => {
   const [collapsed, setCollapsed] = useState(isCompact);
   const userToggledRef = useRef(false);
@@ -132,7 +142,61 @@ export const QuotaPanel: React.FC<Props> = ({
   const availableProviders = (snapshot?.providers || []).filter(
     (p) => p.available && p.groups.length > 0
   );
+  const hasClaudeProvider = availableProviders.some(
+    (p) => p.platform.trim().toLowerCase() === "claude"
+  );
+  const showClaudeSetupCard = !hasClaudeProvider && claudeMod !== null;
   const weeklyRings = extractWeeklyRingQuotas(snapshot, effectiveNow, lang);
+
+  const renderClaudeModControl = () => {
+    if (!claudeMod) return null;
+    if (claudeMod.installed && claudeMod.enabled) {
+      return (
+        <span
+          className="quota-mod-badge is-installed"
+          title={tr(
+            lang,
+            `已接入 ${claudeMod.plugin}：新开的 Claude 会话每轮自动同步额度`,
+            `${claudeMod.plugin} installed: new Claude sessions auto-sync quota each turn`
+          )}
+        >
+          ✓ {tr(lang, "已接入", "Installed")}
+        </span>
+      );
+    }
+    const hasCli = Boolean(claudeMod.cli);
+    return (
+      <button
+        type="button"
+        className={`quota-mod-btn ${claudeModInstalling ? "is-busy" : ""}`}
+        disabled={claudeModInstalling}
+        onClick={() => {
+          if (hasCli) {
+            onInstallClaudeMod?.();
+          } else {
+            onPrefillClaudeModPrompt?.(claudeMod.install_command);
+          }
+        }}
+        title={
+          hasCli
+            ? tr(
+                lang,
+                `安装 ${claudeMod.plugin}，让本机 Claude 会话每轮自动更新额度（约 10–15 秒）`,
+                `Install ${claudeMod.plugin} so local Claude sessions auto-update quota each turn (~10–15s)`
+              )
+            : tr(
+                lang,
+                "未检测到 claude CLI，点击往输入框预填安装指令交给 Claude 安装",
+                "claude CLI not found; click to prefill install command in the composer"
+              )
+        }
+      >
+        {claudeModInstalling
+          ? tr(lang, "安装中…", "Installing…")
+          : tr(lang, "安装 mod", "Install mod")}
+      </button>
+    );
+  };
 
   const toggle = () => {
     userToggledRef.current = true;
@@ -233,7 +297,7 @@ export const QuotaPanel: React.FC<Props> = ({
                 {tr(lang, "重试", "Retry")}
               </button>
             </div>
-          ) : availableProviders.length === 0 ? (
+          ) : availableProviders.length === 0 && !showClaudeSetupCard ? (
             <div className="muted-xs">
               {tr(
                 lang,
@@ -248,62 +312,109 @@ export const QuotaPanel: React.FC<Props> = ({
                   {tr(lang, `刷新失败：${error}`, `Refresh failed: ${error}`)}
                 </div>
               )}
-              {availableProviders.map((prov) => (
-                <div key={prov.platform} className="quota-provider">
-                  <div className="quota-provider-head">
-                    <span className="quota-provider-name">{prov.label}</span>
-                    {prov.plan_type && <span className="quota-plan-tag">{prov.plan_type}</span>}
-                  </div>
-                  {prov.groups.map((grp) => (
-                    <div key={grp.id} className="quota-group">
-                      {prov.groups.length > 1 && (
-                        <div className="quota-group-name" title={grp.name}>
-                          {grp.name}
-                        </div>
-                      )}
-                      {grp.buckets.map((b) => {
-                        const expired = isBucketExpired(b, effectiveNow);
-                        const pct = clampPct(b.remaining_pct);
-                        const lvl = expired ? "stale" : quotaLevel(pct);
-                        const reset = formatResetCountdown(b.reset_time, effectiveNow, lang);
-                        return (
-                          <div
-                            key={b.id}
-                            className="quota-bucket"
-                            title={
-                              expired
-                                ? tr(
-                                    lang,
-                                    `${grp.name} · ${b.label}: 已过重置时间（旧采样 ${pct.toFixed(1)}%，待刷新）`,
-                                    `${grp.name} · ${shortWindowLabel(b, lang)}: Expired (last ${pct.toFixed(1)}%, refresh needed)`
-                                  )
-                                : tr(
-                                    lang,
-                                    `${grp.name} · ${b.label}: 剩余 ${pct.toFixed(1)}%${reset ? `（${reset}）` : ""}`,
-                                    `${grp.name} · ${shortWindowLabel(b, lang)}: ${pct.toFixed(1)}% left${reset ? ` (${reset})` : ""}`
-                                  )
-                            }
-                          >
-                            <div className="quota-bucket-top">
-                              <span className="quota-win">{shortWindowLabel(b, lang)}</span>
-                              <span className={`quota-pct lvl-${lvl}`}>
-                                {expired ? tr(lang, "已过期", "Expired") : formatPct(pct)}
-                              </span>
-                              {reset && <span className="quota-reset">{reset}</span>}
-                            </div>
-                            <div className="usage-bar-track" aria-hidden="true">
-                              <div
-                                className={`usage-bar-fill lvl-${lvl}`}
-                                style={{ width: `${expired ? 0 : pct}%` }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
+              {availableProviders.map((prov) => {
+                const isClaude = prov.platform.trim().toLowerCase() === "claude";
+                return (
+                  <div key={prov.platform} className="quota-provider">
+                    <div className="quota-provider-head">
+                      <span className="quota-provider-title">
+                        <span className="quota-provider-name">{prov.label}</span>
+                        {prov.plan_type && <span className="quota-plan-tag">{prov.plan_type}</span>}
+                      </span>
+                      {isClaude && renderClaudeModControl()}
                     </div>
-                  ))}
+                    {isClaude && claudeModNotice && (
+                      <div className="quota-mod-note">{claudeModNotice}</div>
+                    )}
+                    {isClaude && claudeMod?.error && !(claudeMod.installed && claudeMod.enabled) && (
+                      <div className="quota-mod-err">{claudeMod.error}</div>
+                    )}
+                    {prov.groups.map((grp) => (
+                      <div key={grp.id} className="quota-group">
+                        {prov.groups.length > 1 && (
+                          <div className="quota-group-name" title={grp.name}>
+                            {grp.name}
+                          </div>
+                        )}
+                        {grp.buckets.map((b) => {
+                          const expired = isBucketExpired(b, effectiveNow);
+                          const pct = clampPct(b.remaining_pct);
+                          const lvl = expired ? "stale" : quotaLevel(pct);
+                          const reset = formatResetCountdown(b.reset_time, effectiveNow, lang);
+                          const estNote = b.estimated
+                            ? tr(lang, "（窗口已重置，估计值）", " (window rolled over, estimated)")
+                            : "";
+                          return (
+                            <div
+                              key={b.id}
+                              className="quota-bucket"
+                              title={
+                                expired
+                                  ? tr(
+                                      lang,
+                                      `${grp.name} · ${b.label}: 已过重置时间（旧采样 ${pct.toFixed(1)}%，待刷新）`,
+                                      `${grp.name} · ${shortWindowLabel(b, lang)}: Expired (last ${pct.toFixed(1)}%, refresh needed)`
+                                    )
+                                  : tr(
+                                      lang,
+                                      `${grp.name} · ${b.label}: 剩余 ${pct.toFixed(1)}%${reset ? `（${reset}）` : ""}${estNote}`,
+                                      `${grp.name} · ${shortWindowLabel(b, lang)}: ${pct.toFixed(1)}% left${reset ? ` (${reset})` : ""}${estNote}`
+                                    )
+                              }
+                            >
+                              <div className="quota-bucket-top">
+                                <span className="quota-win">{shortWindowLabel(b, lang)}</span>
+                                <span className={`quota-pct lvl-${lvl}`}>
+                                  {expired
+                                    ? tr(lang, "已过期", "Expired")
+                                    : `${b.estimated ? "~" : ""}${formatPct(pct)}`}
+                                </span>
+                                {reset && <span className="quota-reset">{reset}</span>}
+                              </div>
+                              <div className="usage-bar-track" aria-hidden="true">
+                                <div
+                                  className={`usage-bar-fill lvl-${lvl}`}
+                                  style={{ width: `${expired ? 0 : pct}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })}
+              {showClaudeSetupCard && (
+                <div className="quota-provider quota-provider-setup">
+                  <div className="quota-provider-head">
+                    <span className="quota-provider-title">
+                      <span className="quota-provider-name">Claude</span>
+                    </span>
+                    {renderClaudeModControl()}
+                  </div>
+                  {claudeModNotice ? (
+                    <div className="quota-mod-note">{claudeModNotice}</div>
+                  ) : (
+                    <div className="muted-xs">
+                      {claudeMod?.installed && claudeMod?.enabled
+                        ? tr(
+                            lang,
+                            "已接入 mod，新开的 Claude 会话对话后将自动显示额度。",
+                            "Mod installed. Quotas will appear after your next Claude session turn."
+                          )
+                        : tr(
+                            lang,
+                            "安装 mod 后，本机 Claude 会话每轮自动同步 5h 与周额度。",
+                            "Install the mod to auto-sync 5h and weekly Claude quotas each turn."
+                          )}
+                    </div>
+                  )}
+                  {claudeMod?.error && !(claudeMod.installed && claudeMod.enabled) && (
+                    <div className="quota-mod-err">{claudeMod.error}</div>
+                  )}
                 </div>
-              ))}
+              )}
             </div>
           )}
         </div>

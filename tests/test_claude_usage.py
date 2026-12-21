@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from datetime import datetime
 from fastapi.testclient import TestClient
 
 from server import config, quota
@@ -15,6 +16,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "hooks" / "claude"))
 import chatroom_hook  # noqa: E402
 import report_usage  # noqa: E402
+
+def _utc(iso: str) -> datetime:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+
 
 USAGE = {
     "plan": {
@@ -39,6 +44,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("CHATROOM_AGY_BIN", "")
     monkeypatch.setenv("CHATROOM_CODEX_SESSIONS_DIR", "")
     monkeypatch.setattr("server.codex_queue._queue", lambda *_a, **_kw: False)
+    monkeypatch.setattr(quota, "_claude_now", lambda: _utc("2026-12-21T11:00:00Z"))
     quota.clear_caches()
     with TestClient(create_app()) as tc:
         yield tc
@@ -104,7 +110,8 @@ def test_claude_provider_round_trip_and_persistence(client: TestClient):
     assert [(b["window"], b["label"], b["remaining_pct"]) for b in buckets] == [
         ("5h", "5 小时额度", 52.0), ("weekly", "每周额度", 58.0), ("weekly", "每周额度 · Opus", 38.5)]
     assert buckets[0]["reset_time"] == "2026-12-21T12:10:00Z"
-    assert len({b["id"] for b in buckets}) == 3
+    assert [b["id"] for b in buckets] == ["claude-5h", "claude-weekly", "claude-weekly-opus"]
+    assert not any(b.get("estimated") for b in buckets)
 
     # served on the cached snapshot too, without waiting for the probe TTL, and kept across restarts
     snap = client.get("/api/quota").json()
@@ -129,3 +136,102 @@ def test_context_window_report_survives_used_only_updates(client: TestClient):
                                                          "context_model": "claude-opus-5-5"}).json()
     assert s["token_usage"]["limit_tokens"] == 400000
     assert s["token_usage"]["remaining_pct"] == 25.0
+
+
+def test_windows_roll_over_once_their_reset_time_passes(client: TestClient, monkeypatch):
+    client.post("/api/quota/claude", json=report_usage.quota_payload(USAGE))
+
+    # 5h reset (12:10) passed, weekly (24th 12:00) not yet: the 5h window is empty again, next reset unknown
+    monkeypatch.setattr(quota, "_claude_now", lambda: _utc("2026-12-21T13:03:00Z"))
+    b5, weekly, opus = client.get("/api/quota").json()["providers"][-1]["groups"][0]["buckets"]
+    assert (b5["remaining_pct"], b5["reset_time"], b5["estimated"]) == (100.0, None, True)
+    assert (weekly["remaining_pct"], weekly["reset_time"]) == (58.0, "2026-12-24T12:00:00Z")
+    assert "estimated" not in weekly
+
+    # ten days on, the weekly windows move to their next weekly slot
+    monkeypatch.setattr(quota, "_claude_now", lambda: _utc("2027-01-03T09:00:00Z"))
+    _, weekly, opus = client.get("/api/quota").json()["providers"][-1]["groups"][0]["buckets"]
+    assert (weekly["remaining_pct"], weekly["reset_time"], weekly["estimated"]) == (100.0, "2027-01-07T12:00:00Z", True)
+    assert opus["reset_time"] == "2027-01-07T12:00:00Z"
+
+    # the stored report itself is untouched; a fresh report replaces the estimate
+    assert json.loads((config.DATA_DIR / quota.CLAUDE_QUOTA_FILE).read_text())["buckets"][0]["remaining_pct"] == 52.0
+
+
+def test_a_mod_report_keeps_the_plan_name(client: TestClient):
+    client.post("/api/quota/claude", json=report_usage.quota_payload(USAGE))
+    mod = client.post("/api/quota/claude", json={
+        "source": "claude_mod", "buckets": [{"window": "5h", "used_pct": 20, "reset_time": "2026-12-21T12:10:00Z"}]}).json()
+    assert mod["plan_type"] == "Pro" and mod["source"] == "claude_mod"
+    assert mod["groups"][0]["buckets"][0]["remaining_pct"] == 80.0
+
+
+# --- the crosstalk-quota mod: status and install, with the claude CLI faked ---------------------------
+
+class _FakeClaude:
+    def __init__(self, installed: bool = False, enabled: bool = True):
+        self.items = [{"id": "other@x", "enabled": True}]
+        if installed:
+            self.items.append({"id": "crosstalk-quota@crosstalk", "enabled": enabled})
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cli, args, timeout):
+        import subprocess
+        self.calls.append(list(args))
+        if args[:2] == ["plugin", "list"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps(self.items), "")
+        if args[:2] == ["plugin", "install"]:
+            self.items.append({"id": "crosstalk-quota@crosstalk", "enabled": True})
+            return subprocess.CompletedProcess(args, 0, '{"ok":true}', "")
+        if args[:2] == ["plugin", "enable"]:
+            for it in self.items:
+                if it["id"] == "crosstalk-quota@crosstalk":
+                    it["enabled"] = True
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 1, "", "unknown")
+
+
+def _fake_cli(monkeypatch, fake: _FakeClaude):
+    from server import claude_mod
+    monkeypatch.setattr(claude_mod, "find_claude", lambda: "/fake/claude")
+    monkeypatch.setattr(claude_mod, "_run", fake)
+    return claude_mod
+
+
+def test_mod_install_runs_the_fixed_command_once(client: TestClient, monkeypatch):
+    fake = _FakeClaude()
+    claude_mod = _fake_cli(monkeypatch, fake)
+
+    st = client.get("/api/quota/claude/mod").json()
+    assert (st["installed"], st["error"], st["plugin"]) == (False, None, "crosstalk-quota@crosstalk")
+    assert st["install_command"].startswith("claude plugin install crosstalk-quota --marketplace ")
+
+    # a cross-site form (no JSON body) cannot trigger it
+    assert client.post("/api/quota/claude/mod/install").status_code == 422
+    assert client.post("/api/quota/claude/mod/install", data={"confirm": "true"}).status_code == 422
+
+    done = client.post("/api/quota/claude/mod/install", json={"confirm": True}).json()
+    assert (done["installed"], done["enabled"], done["error"]) == (True, True, None)
+    installs = [c for c in fake.calls if c[:2] == ["plugin", "install"]]
+    assert installs == [["plugin", "install", "crosstalk-quota", "--marketplace", str(claude_mod.MOD_DIR),
+                         "--scope", "user", "--json"]]
+
+    # pressing it again changes nothing
+    client.post("/api/quota/claude/mod/install", json={"confirm": True})
+    assert len([c for c in fake.calls if c[:2] == ["plugin", "install"]]) == 1
+
+
+def test_mod_install_re_enables_a_disabled_mod(client: TestClient, monkeypatch):
+    fake = _FakeClaude(installed=True, enabled=False)
+    _fake_cli(monkeypatch, fake)
+    done = client.post("/api/quota/claude/mod/install", json={"confirm": True}).json()
+    assert (done["installed"], done["enabled"]) == (True, True)
+    assert ["plugin", "enable", "crosstalk-quota@crosstalk", "--scope", "user"] in fake.calls
+
+
+def test_mod_status_without_a_cli_offers_the_command(client: TestClient, monkeypatch):
+    from server import claude_mod
+    monkeypatch.setattr(claude_mod, "find_claude", lambda: None)
+    st = client.get("/api/quota/claude/mod").json()
+    assert st["installed"] is False and st["error"] == "找不到 claude CLI"
+    assert "crosstalk-quota" in st["install_command"]

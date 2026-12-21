@@ -322,3 +322,77 @@ test("QuotaPanel renders compact 额度 header with 3 split-ring dual-arc (top 5
   assert.match(errorHtml, /HTTP 503/);
   assert.match(errorHtml, /重试/);
 });
+
+test("QuotaPanel renders Claude mod Install button, Installed badge, and setup card when no Claude quota exists yet", () => {
+  const noop = () => {};
+  const now = Date.parse("2026-12-20T07:40:00Z");
+
+  // Uninstalled state on existing Claude provider
+  const installHtml = renderToStaticMarkup(
+    React.createElement(QuotaPanel, {
+      snapshot: sampleSnapshot,
+      status: "ready",
+      error: null,
+      refreshing: false,
+      isCompact: false,
+      nowMs: now,
+      onRefresh: noop,
+      claudeMod: {
+        plugin: "crosstalk-quota@crosstalk",
+        installed: false,
+        enabled: false,
+        cli: "/usr/local/bin/claude",
+        error: null,
+        install_command: "claude plugin install crosstalk-quota@crosstalk",
+      },
+    })
+  );
+  assert.match(installHtml, /quota-mod-btn/);
+  assert.match(installHtml, />安装 mod</);
+
+  // Installed + enabled state
+  const installedHtml = renderToStaticMarkup(
+    React.createElement(QuotaPanel, {
+      snapshot: sampleSnapshot,
+      status: "ready",
+      error: null,
+      refreshing: false,
+      isCompact: false,
+      nowMs: now,
+      onRefresh: noop,
+      claudeMod: {
+        plugin: "crosstalk-quota@crosstalk",
+        installed: true,
+        enabled: true,
+        cli: "/usr/local/bin/claude",
+        error: null,
+        install_command: "claude plugin install crosstalk-quota@crosstalk",
+      },
+    })
+  );
+  assert.match(installedHtml, /quota-mod-badge is-installed/);
+  assert.match(installedHtml, /已接入/);
+
+  // Brand-new user with empty providers still sees Claude setup card + Install mod button
+  const emptyWithModHtml = renderToStaticMarkup(
+    React.createElement(QuotaPanel, {
+      snapshot: { fetched_at: "2026-12-20T07:40:00Z", cache_ttl_seconds: 60, providers: [] },
+      status: "ready",
+      error: null,
+      refreshing: false,
+      isCompact: false,
+      nowMs: now,
+      onRefresh: noop,
+      claudeMod: {
+        plugin: "crosstalk-quota@crosstalk",
+        installed: false,
+        enabled: false,
+        cli: null,
+        error: null,
+        install_command: "claude plugin install crosstalk-quota@crosstalk",
+      },
+    })
+  );
+  assert.match(emptyWithModHtml, /quota-provider-setup/);
+  assert.match(emptyWithModHtml, />安装 mod</);
+});

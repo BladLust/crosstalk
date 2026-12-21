@@ -23,7 +23,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -678,6 +678,37 @@ def fetch_codex_quota() -> dict[str, Any]:
 
 CLAUDE_QUOTA_FILE = "claude-quota.json"
 _claude_write_lock = threading.Lock()
+# Windows that reset on a fixed schedule; the 5-hour window instead restarts at the first use after a reset.
+_CLAUDE_FIXED_PERIODS = {"weekly": timedelta(days=7)}
+
+
+def _claude_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _roll_claude_bucket(bucket: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Claude limits are pushed, not polled: once a stored reset time passes, that window has emptied.
+
+    Show it as fully available (an estimate until the next report, since a session that does not report
+    may have used it since). A weekly reset moves to its next weekly slot; a 5-hour window's next reset is
+    unknown until something uses it, so it is cleared.
+    """
+    reset_iso = bucket.get("reset_time")
+    reset = db.parse_iso(reset_iso) if isinstance(reset_iso, str) else None
+    if reset is None:
+        return bucket
+    if reset.tzinfo is None:
+        reset = reset.replace(tzinfo=timezone.utc)
+    if reset > now:
+        return bucket
+    out = dict(bucket, remaining_pct=100.0, estimated=True)
+    period = _CLAUDE_FIXED_PERIODS.get(str(bucket.get("window") or ""))
+    if period:
+        steps = int((now - reset) / period) + 1
+        out["reset_time"] = _normalize_iso((reset + steps * period).isoformat())
+    else:
+        out["reset_time"] = None
+    return out
 
 
 def _claude_quota_path() -> Path:
@@ -698,7 +729,7 @@ def store_claude_quota(plan: str | None, source: str, buckets: list[dict[str, An
             continue
         win, default_label, rank = _window_meta(str(b.get("window") or ""))
         label = str(b.get("label") or "").strip()[:80] or default_label
-        bid = f"claude-{_slugify(label)}"
+        bid = f"claude-{win}" if label == default_label else f"claude-{win}-{_slugify(label)}"
         while bid in seen_ids:
             bid += "-x"
         seen_ids.add(bid)
@@ -716,13 +747,21 @@ def store_claude_quota(plan: str | None, source: str, buckets: list[dict[str, An
             )
         )
     ranked.sort(key=lambda item: (item[0], item[1]))
+    plan_name = (plan or "").strip()[:40] or None
+    path = _claude_quota_path()
+    if plan_name is None:
+        # The mod sees the windows but not the plan's name: keep the one an earlier report gave.
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8"))
+            plan_name = previous.get("plan") if isinstance(previous, dict) else None
+        except (OSError, ValueError):
+            plan_name = None
     record = {
-        "plan": (plan or "").strip()[:40] or None,
+        "plan": plan_name,
         "source": (source or "").strip()[:40] or "reported",
         "updated_at": db.utc_now_iso(),
         "buckets": [b for _, _, b in ranked],
     }
-    path = _claude_quota_path()
     with _claude_write_lock:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
@@ -761,7 +800,9 @@ def fetch_claude_quota() -> dict[str, Any]:
     base["source"] = str(record.get("source") or "reported")
     base["updated_at"] = _normalize_iso(record.get("updated_at")) or base["updated_at"]
     base["plan_type"] = record.get("plan") or None
-    base["groups"] = [{"id": "claude", "name": "Claude", "buckets": buckets}]
+    now = _claude_now()
+    rolled = [_roll_claude_bucket(b, now) if isinstance(b, dict) else b for b in buckets]
+    base["groups"] = [{"id": "claude", "name": "Claude", "buckets": rolled}]
     return base
 
 

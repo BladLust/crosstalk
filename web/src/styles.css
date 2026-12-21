@@ -567,6 +567,13 @@ code {
   gap: 6px;
 }
 
+.quota-provider-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
 .quota-provider-name {
   font-size: 12px;
   font-weight: 600;
@@ -580,6 +587,61 @@ code {
   background: var(--surface);
   border: 1px solid var(--border);
   color: var(--text-muted);
+}
+
+.quota-mod-btn {
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 99px;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.14s ease;
+}
+.quota-mod-btn:hover:not(:disabled) {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+  transform: translateY(-0.5px);
+}
+.quota-mod-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.quota-mod-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1.5px 7px;
+  border-radius: 99px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.quota-mod-badge.is-installed {
+  color: #10b981;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.32);
+}
+
+.quota-mod-note {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: #10b981;
+}
+
+.quota-mod-err {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--danger);
+  word-break: break-word;
 }
 
 .quota-group {

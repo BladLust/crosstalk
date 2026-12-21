@@ -49,6 +49,7 @@ import type {
   AuthStatus,
   BoardState,
   ChatMessage,
+  ClaudeModStatus,
   HumanAlert,
   QuotaSnapshot,
   RoomMember,
@@ -98,6 +99,9 @@ export const App: React.FC = () => {
   const [quotaStatus, setQuotaStatus] = useState<"loading" | "ready" | "error">("loading");
   const [quotaError, setQuotaError] = useState<string | null>(null);
   const [quotaRefreshing, setQuotaRefreshing] = useState(false);
+  const [claudeMod, setClaudeMod] = useState<ClaudeModStatus | null>(null);
+  const [claudeModInstalling, setClaudeModInstalling] = useState(false);
+  const [claudeModNotice, setClaudeModNotice] = useState<string | null>(null);
   const [isMobile, setIsMobile] = useState(false);
   const [isShortViewport, setIsShortViewport] = useState(false);
   const [isTouchLike, setIsTouchLike] = useState(false);
@@ -1121,6 +1125,77 @@ export const App: React.FC = () => {
     [getMemberVersion]
   );
 
+  const loadClaudeMod = useCallback(async () => {
+    try {
+      const res = await api.getClaudeModStatus();
+      setClaudeMod(res);
+    } catch {
+      // Ignore if backend does not expose claude mod endpoint
+    }
+  }, []);
+
+  const handleInstallClaudeMod = useCallback(async () => {
+    if (claudeModInstalling) return;
+    setClaudeModInstalling(true);
+    setClaudeModNotice(null);
+    try {
+      const res = await api.installClaudeMod();
+      setClaudeMod(res);
+      if (res.installed && res.enabled) {
+        setClaudeModNotice(
+          tr(
+            lang,
+            "已安装，新开的 Claude 会话将自动同步额度。",
+            "Installed — new Claude sessions will auto-sync quotas."
+          )
+        );
+        void loadQuota({ refresh: true, syncMembers: true });
+      }
+    } catch (ex) {
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      setClaudeMod((prev) =>
+        prev ? { ...prev, error: msg } : { plugin: "crosstalk-quota@crosstalk", installed: false, enabled: false, cli: null, error: msg, install_command: "" }
+      );
+    } finally {
+      setClaudeModInstalling(false);
+    }
+  }, [claudeModInstalling, lang, loadQuota]);
+
+  const handlePrefillClaudeModPrompt = useCallback(
+    (installCommand: string) => {
+      const claudeMember = membersRef.current.find(
+        (m) => m.platform.trim().toLowerCase() === "claude"
+      );
+      const handle = claudeMember?.handle || "ClaudeMod";
+      const promptLine = tr(
+        lang,
+        `@${handle} 请帮我安装额度 mod：${installCommand}`,
+        `@${handle} Please help me install the quota mod: ${installCommand}`
+      );
+      setText((prev) => {
+        const trimmed = prev.trim();
+        return trimmed ? `${trimmed}\n${promptLine}` : promptLine;
+      });
+      setClaudeModNotice(
+        tr(
+          lang,
+          "未检测到 claude CLI，已将安装指令填入输入框。",
+          "claude CLI not found; install prompt filled in the composer."
+        )
+      );
+      setMobileNavOpen(false);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        }
+      });
+    },
+    [lang]
+  );
+
   // Initial load
   useEffect(() => {
     void loadAuth().catch(() => {});
@@ -1128,6 +1203,7 @@ export const App: React.FC = () => {
     void loadRooms();
     void loadAlerts().catch(() => {});
     void loadQuota({ refresh: false, syncMembers: false });
+    void loadClaudeMod();
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible" && !quotaRefreshingRef.current) {
         void loadQuota({ refresh: false, syncMembers: true });
@@ -1137,7 +1213,7 @@ export const App: React.FC = () => {
       window.clearInterval(timer);
       quotaAbortRef.current?.abort();
     };
-  }, [loadAuth, loadSettings, loadRooms, loadAlerts, loadQuota]);
+  }, [loadAuth, loadSettings, loadRooms, loadAlerts, loadQuota, loadClaudeMod]);
 
   useEffect(() => {
     if (activeSlug) {
@@ -2009,7 +2085,15 @@ export const App: React.FC = () => {
           error={quotaError}
           refreshing={quotaRefreshing}
           isCompact={isMobile || isShortViewport}
-          onRefresh={() => void loadQuota({ refresh: true, syncMembers: true })}
+          onRefresh={() => {
+            void loadQuota({ refresh: true, syncMembers: true });
+            void loadClaudeMod();
+          }}
+          claudeMod={claudeMod}
+          claudeModInstalling={claudeModInstalling}
+          claudeModNotice={claudeModNotice}
+          onInstallClaudeMod={() => void handleInstallClaudeMod()}
+          onPrefillClaudeModPrompt={handlePrefillClaudeModPrompt}
         />
 
         <div className="sidebar-footer">

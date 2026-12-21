@@ -215,6 +215,7 @@ export interface QuotaBucket {
   label: string;
   remaining_pct: number;
   reset_time: string | null;
+  estimated?: boolean;
 }
 
 export interface QuotaGroup {
@@ -238,4 +239,13 @@ export interface QuotaSnapshot {
   fetched_at: string;
   cache_ttl_seconds: number;
   providers: QuotaProvider[];
+}
+
+export interface ClaudeModStatus {
+  plugin: string;
+  installed: boolean;
+  enabled: boolean;
+  cli: string | null;
+  error: string | null;
+  install_command: string;
 }

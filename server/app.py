@@ -14,7 +14,7 @@ import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Iterable
+from typing import Any, AsyncIterator, Iterable, Literal
 
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import alarms, auth, codex_queue, config, db, macos, mentions, quota
+from . import alarms, auth, claude_mod, codex_queue, config, db, macos, mentions, quota
 from .events import broker
 
 ROOM_SLUG_RE = config.ROOM_SLUG_RE
@@ -481,6 +481,10 @@ class AgentStatusReq(BaseModel):
     )
     context_model: str | None = Field(default=None, max_length=80)
     clear_context: bool = False
+
+
+class ClaudeModInstallReq(BaseModel):
+    confirm: Literal[True]
 
 
 class ClaudeQuotaBucketReq(BaseModel):
@@ -1421,6 +1425,16 @@ def create_app() -> FastAPI:
     def report_claude_quota(req: ClaudeQuotaReq) -> dict[str, Any]:
         """Claude Code shows plan limits only inside the session, so the Claude side pushes them here."""
         return quota.store_claude_quota(req.plan, req.source, [b.model_dump() for b in req.buckets])
+
+    @app.get("/api/quota/claude/mod")
+    def claude_mod_status() -> dict[str, Any]:
+        """Whether the crosstalk-quota mod is installed, which feeds the Claude quota with no model call."""
+        return claude_mod.status()
+
+    @app.post("/api/quota/claude/mod/install")
+    def claude_mod_install(req: ClaudeModInstallReq) -> dict[str, Any]:
+        """Runs `claude plugin install` with fixed arguments. The JSON body keeps a cross-site form out."""
+        return claude_mod.install()
 
     @app.post("/api/agents/{conv_id}/status")
     def update_agent_status(conv_id: str, req: AgentStatusReq) -> dict[str, Any]:

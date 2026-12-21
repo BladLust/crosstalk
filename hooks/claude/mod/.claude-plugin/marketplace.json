@@ -1,0 +1,6 @@
+{
+  "name": "crosstalk",
+  "description": "Crosstalk's Claude Code integration.",
+  "owner": { "name": "Crosstalk" },
+  "plugins": [{ "name": "crosstalk-quota", "source": "./" }]
+}
