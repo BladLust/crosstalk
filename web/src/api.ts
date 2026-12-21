@@ -195,6 +195,12 @@ export const api = {
     );
   },
 
+  listHumanMessageSeqs: (slug: string, signal?: AbortSignal) =>
+    req<{ room: string; seqs: number[] }>(
+      `/api/rooms/${encodeURIComponent(slug)}/human-messages`,
+      signal ? { signal } : undefined
+    ),
+
   humanSend: (
     slug: string,
     payload: {

@@ -38,6 +38,7 @@ import {
   mergeMessagesBySeq,
   mergeRoomLoadSnapshot,
   pickActiveRoomSlug,
+  pickNextHumanJumpTarget,
   shouldReleaseBottomOnGapLoad,
   shouldSyncRoomsOnSseOpen,
   type PendingRoomAck,
@@ -102,6 +103,13 @@ export const App: React.FC = () => {
   const [claudeMod, setClaudeMod] = useState<ClaudeModStatus | null>(null);
   const [claudeModInstalling, setClaudeModInstalling] = useState(false);
   const [claudeModNotice, setClaudeModNotice] = useState<string | null>(null);
+  const [humanMsgSeqs, setHumanMsgSeqs] = useState<number[]>([]);
+  const [humanJumpStatus, setHumanJumpStatus] = useState<{
+    seq: number;
+    index: number;
+    total: number;
+  } | null>(null);
+  const [humanJumping, setHumanJumping] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
   const [isShortViewport, setIsShortViewport] = useState(false);
   const [isTouchLike, setIsTouchLike] = useState(false);
@@ -222,6 +230,9 @@ export const App: React.FC = () => {
   const quotaSnapshotRef = useRef<QuotaSnapshot | null>(null);
   quotaSnapshotRef.current = quotaSnapshot;
   const dueQuotaRefreshedRef = useRef<Set<string>>(new Set());
+  const humanJumpStepRef = useRef<number | null>(null);
+  const lastHumanJumpAtRef = useRef<number>(0);
+  const humanSeqsAbortRef = useRef<AbortController | null>(null);
   const dragDepthRef = useRef(0);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -522,6 +533,14 @@ export const App: React.FC = () => {
       if (!isAtBottomRef.current) {
         bottomIntentSeqRef.current += 1;
       }
+      if (
+        humanJumpStepRef.current !== null &&
+        curTop > prevScrollTop + 8 &&
+        Date.now() - lastHumanJumpAtRef.current > 600
+      ) {
+        humanJumpStepRef.current = null;
+        setHumanJumpStatus(null);
+      }
       isAtBottomRef.current = true;
       setUnseenNewCount(0);
       if (autoScrollingToBottomRef.current) {
@@ -625,6 +644,8 @@ export const App: React.FC = () => {
 
   const jumpToLatest = useCallback(() => {
     bottomIntentSeqRef.current += 1;
+    humanJumpStepRef.current = null;
+    setHumanJumpStatus(null);
     cancelPendingJump();
     pendingLiveArrivalCountRef.current = 0;
     setUnseenNewCount(0);
@@ -801,6 +822,8 @@ export const App: React.FC = () => {
       setRenameRoomOpen(false);
       setMentionQuery(null);
       setRoomLoadError(null);
+      humanJumpStepRef.current = null;
+      setHumanJumpStatus(null);
       if (isSameLoadedRoom) {
         // Refreshing the already-loaded active room keeps current scroll position & unread state.
         setRoomReloadTick((t) => t + 1);
@@ -1269,7 +1292,6 @@ export const App: React.FC = () => {
     };
   }, [quotaSnapshot, loadQuota]);
 
-
   useEffect(() => {
     if (activeSlug) {
       void loadActiveRoom(activeSlug);
@@ -1278,6 +1300,31 @@ export const App: React.FC = () => {
       roomAbortRef.current?.abort();
     };
   }, [activeSlug, roomReloadTick, loadActiveRoom]);
+
+  // Keep the full descending list of human message seqs for the active room
+  useEffect(() => {
+    humanSeqsAbortRef.current?.abort();
+    if (!activeSlug) {
+      setHumanMsgSeqs([]);
+      humanJumpStepRef.current = null;
+      setHumanJumpStatus(null);
+      return;
+    }
+    const ac = new AbortController();
+    humanSeqsAbortRef.current = ac;
+    void api
+      .listHumanMessageSeqs(activeSlug, ac.signal)
+      .then((res) => {
+        if (ac.signal.aborted || activeSlugRef.current !== activeSlug) return;
+        setHumanMsgSeqs(res.seqs);
+      })
+      .catch(() => {
+        // Fallback smoothly to loaded messages in room
+      });
+    return () => {
+      ac.abort();
+    };
+  }, [activeSlug, roomReloadTick]);
 
   // Keep Touch ID hardware availability fresh across lid open/close, display change, and focus
   useEffect(() => {
@@ -1413,6 +1460,14 @@ export const App: React.FC = () => {
         } else if (cached) {
           const cacheRes = insertLiveMessage(cached.messages, data.message);
           if (cacheRes.inserted) cached.messages = cacheRes.messages;
+        }
+        if (data.message.sender_role === "human") {
+          const newSeq = data.message.seq;
+          setHumanMsgSeqs((prev) =>
+            prev.includes(newSeq) ? prev : [newSeq, ...prev].sort((a, b) => b - a)
+          );
+          humanJumpStepRef.current = null;
+          setHumanJumpStatus(null);
         }
         if (searchOpenRef.current) {
           setSearchRefreshTick((t) => t + 1);
@@ -1920,6 +1975,36 @@ export const App: React.FC = () => {
   const jumpToAlert = (a: HumanAlert) => {
     requestRoomJump(a.message_seq, a.room);
   };
+
+  const handleJumpToLastHuman = useCallback(async () => {
+    const slug = activeSlugRef.current;
+    if (!slug || humanJumping) return;
+    setHumanJumping(true);
+    try {
+      let seqs = humanMsgSeqs;
+      try {
+        const res = await api.listHumanMessageSeqs(slug);
+        if (activeSlugRef.current !== slug) return;
+        seqs = res.seqs;
+        setHumanMsgSeqs(seqs);
+      } catch {
+        // Fall back to cached / loaded seqs
+      }
+      const combined = new Set<number>(seqs);
+      for (const m of messagesRef.current) {
+        if (m.sender_role === "human") combined.add(m.seq);
+      }
+      const desc = Array.from(combined).sort((a, b) => b - a);
+      const pick = pickNextHumanJumpTarget(desc, humanJumpStepRef.current);
+      if (!pick) return;
+      humanJumpStepRef.current = pick.targetSeq;
+      lastHumanJumpAtRef.current = Date.now();
+      setHumanJumpStatus({ seq: pick.targetSeq, index: pick.index, total: pick.total });
+      requestRoomJump(pick.targetSeq, slug);
+    } finally {
+      setHumanJumping(false);
+    }
+  }, [humanJumping, humanMsgSeqs, requestRoomJump]);
 
   const copyCollabDir = async () => {
     if (!roomDetail) return;
@@ -2517,23 +2602,59 @@ export const App: React.FC = () => {
           )}
             </div>
           </section>
-          {unseenNewCount > 0 && (
-            <button
-              type="button"
-              className="new-messages-fab"
-              onClick={jumpToLatest}
-              aria-live="polite"
-              aria-label={tr(
-                lang,
-                `${formatNewMessagesBadge(unseenNewCount, "zh")}，点击跳转至最新消息`,
-                `${formatNewMessagesBadge(unseenNewCount, "en")}, click to jump to latest`
+          {(humanMsgSeqs.length > 0 || messages.some((m) => m.sender_role === "human") || unseenNewCount > 0) && (
+            <div className="messages-fab-stack">
+              {(humanMsgSeqs.length > 0 || messages.some((m) => m.sender_role === "human")) && (
+                <button
+                  type="button"
+                  className={`human-jump-fab ${humanJumpStatus ? "is-stepping" : ""}`}
+                  disabled={humanJumping}
+                  onClick={() => void handleJumpToLastHuman()}
+                  title={
+                    humanJumpStatus
+                      ? tr(
+                          lang,
+                          `当前位于我的第 ${humanJumpStatus.index + 1}/${humanJumpStatus.total} 条发言（#${humanJumpStatus.seq}），再次点击跳至更早一条`,
+                          `At my message ${humanJumpStatus.index + 1}/${humanJumpStatus.total} (#${humanJumpStatus.seq}) — click again for previous`
+                        )
+                      : tr(
+                          lang,
+                          `跳至我的上一条发言（连续点击向前翻找）`,
+                          `Jump to my last message (click again for previous)`
+                        )
+                  }
+                  aria-label={tr(lang, "跳至我的上一条消息", "Jump to my last message")}
+                >
+                  <span className="human-jump-fab-arrow" aria-hidden="true">
+                    ↑
+                  </span>
+                  <span>{tr(lang, "我的发言", "My last")}</span>
+                  {humanJumpStatus && (
+                    <span className="human-jump-fab-seq">
+                      #{humanJumpStatus.seq}
+                    </span>
+                  )}
+                </button>
               )}
-            >
-              <span className="new-messages-fab-arrow" aria-hidden="true">
-                ↓
-              </span>
-              <span>{formatNewMessagesBadge(unseenNewCount, lang)}</span>
-            </button>
+              {unseenNewCount > 0 && (
+                <button
+                  type="button"
+                  className="new-messages-fab"
+                  onClick={jumpToLatest}
+                  aria-live="polite"
+                  aria-label={tr(
+                    lang,
+                    `${formatNewMessagesBadge(unseenNewCount, "zh")}，点击跳转至最新消息`,
+                    `${formatNewMessagesBadge(unseenNewCount, "en")}, click to jump to latest`
+                  )}
+                >
+                  <span className="new-messages-fab-arrow" aria-hidden="true">
+                    ↓
+                  </span>
+                  <span>{formatNewMessagesBadge(unseenNewCount, lang)}</span>
+                </button>
+              )}
+            </div>
           )}
         </div>
 

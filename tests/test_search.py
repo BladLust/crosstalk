@@ -116,3 +116,23 @@ def test_room_calendar_groups_by_local_timezone_and_returns_first_seq(client: Te
     ]
 
     assert client.get("/api/rooms/NoSuchRoom/calendar").status_code == 404
+
+
+def test_room_human_message_seqs_endpoint(client: TestClient):
+    _join(client, "conv-a", "Alpha")
+    _send(client, "conv-a", "agent 1")
+    seq_h1 = _send(client, "conv-a", "will convert to human 1")
+    _send(client, "conv-a", "agent 2")
+    seq_h2 = _send(client, "conv-a", "will convert to human 2")
+    _send(client, "conv-a", "agent 3")
+
+    with db.db_session(write=True) as conn:
+        conn.execute(
+            "UPDATE messages SET sender_role = 'human', sender_conv_id = NULL, sender_handle = 'Alice' WHERE seq IN (?, ?)",
+            (seq_h1, seq_h2),
+        )
+
+    res = client.get("/api/rooms/General/human-messages")
+    assert res.status_code == 200
+    assert res.json() == {"room": "General", "seqs": [seq_h2, seq_h1]}
+    assert client.get("/api/rooms/NoSuchRoom/human-messages").status_code == 404

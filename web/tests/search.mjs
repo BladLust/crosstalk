@@ -18,6 +18,7 @@ const {
 } = await server.ssrLoadModule("/src/searchHelpers.ts");
 const { SearchDrawer } = await server.ssrLoadModule("/src/components/SearchDrawer.tsx");
 const { I18nProvider } = await server.ssrLoadModule("/src/i18n.ts");
+const { pickNextHumanJumpTarget } = await server.ssrLoadModule("/src/roomState.ts");
 await server.close();
 
 test("calendar grid builds exact Sun..Sat rows across year and leap-year boundaries", () => {
@@ -122,4 +123,13 @@ test("SearchDrawer renders Chat, Files, and Date tabs in both Chinese and Englis
   assert.match(dateEnHtml, />Date</);
   assert.match(dateEnHtml, /role="grid"/);
   assert.match(dateEnHtml, /calendar-day/);
+});
+
+test("pickNextHumanJumpTarget steps backward through user messages on each press and wraps cleanly", () => {
+  assert.equal(pickNextHumanJumpTarget([], null), null);
+  const seqs = [141, 140, 128];
+  assert.deepEqual(pickNextHumanJumpTarget(seqs, null), { targetSeq: 141, index: 0, total: 3, wrapped: false });
+  assert.deepEqual(pickNextHumanJumpTarget(seqs, 141), { targetSeq: 140, index: 1, total: 3, wrapped: false });
+  assert.deepEqual(pickNextHumanJumpTarget(seqs, 140), { targetSeq: 128, index: 2, total: 3, wrapped: false });
+  assert.deepEqual(pickNextHumanJumpTarget(seqs, 128), { targetSeq: 141, index: 0, total: 3, wrapped: true });
 });

@@ -347,3 +347,31 @@ export function deriveNoRoomView(
     action: null,
   };
 }
+
+export interface HumanJumpPick {
+  targetSeq: number;
+  index: number;
+  total: number;
+  wrapped: boolean;
+}
+
+/**
+ * Pick the next user (human) message to jump to from a descending seq list.
+ * - First click (currentSteppedSeq == null) jumps to the latest human message.
+ * - Repeated clicks step backward to earlier human messages, wrapping back to latest at the end.
+ */
+export function pickNextHumanJumpTarget(
+  humanSeqsDesc: number[],
+  currentSteppedSeq: number | null
+): HumanJumpPick | null {
+  if (humanSeqsDesc.length === 0) return null;
+  const total = humanSeqsDesc.length;
+  if (currentSteppedSeq == null) {
+    return { targetSeq: humanSeqsDesc[0], index: 0, total, wrapped: false };
+  }
+  const nextIdx = humanSeqsDesc.findIndex((seq) => seq < currentSteppedSeq);
+  if (nextIdx >= 0) {
+    return { targetSeq: humanSeqsDesc[nextIdx], index: nextIdx, total, wrapped: false };
+  }
+  return { targetSeq: humanSeqsDesc[0], index: 0, total, wrapped: true };
+}

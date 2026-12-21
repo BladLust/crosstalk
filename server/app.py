@@ -2122,6 +2122,28 @@ def create_app() -> FastAPI:
             "days": days,
         }
 
+
+    @app.get("/api/rooms/{slug}/human-messages")
+    def list_room_human_message_seqs(slug: str) -> dict[str, Any]:
+        with db.db_session() as conn:
+            room_row = db.get_room_by_slug(conn, slug)
+            if room_row is None:
+                raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
+            rows = conn.execute(
+                """
+                SELECT seq
+                FROM messages
+                WHERE room_id = ? AND sender_role = 'human'
+                ORDER BY seq DESC
+                """,
+                (room_row["id"],),
+            ).fetchall()
+        return {
+            "room": room_row["slug"],
+            "seqs": [int(r["seq"]) for r in rows],
+        }
+
+
     @app.post("/api/rooms/{slug}/messages")
     def agent_send_message(
         slug: str, req: AgentSendMessageReq, background_tasks: BackgroundTasks
