@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import math
 import mimetypes
 import os
 import re
@@ -13,19 +14,34 @@ import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterable
 
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import alarms, auth, codex_queue, config, db, macos, mentions
+from . import alarms, auth, codex_queue, config, db, macos, mentions, quota
 from .events import broker
 
 ROOM_SLUG_RE = config.ROOM_SLUG_RE
 HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 BOARD_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
+MAX_CONTEXT_TOKENS = (1 << 63) - 1  # SQLite signed INT64 max
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    if isinstance(val, float) and not math.isfinite(val):
+        return str(val)
+    if isinstance(val, dict):
+        return {k: _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_json_value(v) for v in val]
+    if isinstance(val, tuple):
+        return [_sanitize_json_value(v) for v in val]
+    return val
 
 
 def _validate_handle(handle: str) -> str:
@@ -60,7 +76,79 @@ def _is_busy_stale(status: str, status_updated_at: str | None) -> bool:
     return age >= config.STALE_BUSY_SECONDS
 
 
+def _db_token_usage(row: Any) -> dict[str, Any] | None:
+    keys = row.keys() if hasattr(row, "keys") else ()
+    if "context_remaining_pct" not in keys:
+        return None
+    used = row["context_used_tokens"]
+    limit = row["context_limit_tokens"]
+    rem_pct = row["context_remaining_pct"]
+    model = row["context_model"]
+    updated_at = row["context_updated_at"]
+    has_numeric = used is not None or limit is not None or rem_pct is not None
+    if not has_numeric and not model:
+        return None
+    remaining_tokens = (
+        max(0, int(limit) - int(used))
+        if used is not None and limit is not None and int(limit) > 0
+        else None
+    )
+    if rem_pct is None and remaining_tokens is not None and limit is not None and int(limit) > 0:
+        rem_pct = round(max(0.0, min(100.0, (remaining_tokens / int(limit)) * 100.0)), 1)
+    return {
+        "used_tokens": int(used) if used is not None else None,
+        "limit_tokens": int(limit) if limit is not None else None,
+        "remaining_tokens": remaining_tokens,
+        "remaining_pct": round(float(rem_pct), 1) if rem_pct is not None else None,
+        "model": str(model) if model else None,
+        "updated_at": updated_at,
+        "source": "reported",
+    }
+
+
+def _enrich_agent_dict(item: dict[str, Any]) -> dict[str, Any]:
+    """Attach live local Codex session context outside DB_LOCK / SQLite transactions.
+
+    Only overrides auto-sampled Codex context when the DB has a complete reported
+    percentage (remaining_pct != None) whose timestamp is strictly newer.
+    """
+    if item.get("platform") != "codex" or item.get("host_id") != "local":
+        return item
+    try:
+        auto_usage = quota.lookup_codex_session_context(str(item.get("conv_id") or ""))
+    except Exception:
+        auto_usage = None
+    if auto_usage is None:
+        return item
+
+    db_usage = item.get("token_usage")
+    has_complete_reported_pct = isinstance(db_usage, dict) and db_usage.get("remaining_pct") is not None
+    reported_model = db_usage.get("model") if isinstance(db_usage, dict) else None
+    if not has_complete_reported_pct:
+        merged = dict(auto_usage)
+        if reported_model:
+            merged["model"] = reported_model
+        item["token_usage"] = merged
+        return item
+
+    auto_dt = db.parse_iso(auto_usage.get("updated_at"))
+    db_dt = db.parse_iso(db_usage.get("updated_at"))
+    if auto_dt is not None and (db_dt is None or auto_dt >= db_dt):
+        merged = dict(auto_usage)
+        if reported_model:
+            merged["model"] = reported_model
+        item["token_usage"] = merged
+    return item
+
+
+def _enrich_members(members: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for m in members:
+        _enrich_agent_dict(m)
+    return members
+
+
 def _agent_row_to_dict(row: Any) -> dict[str, Any]:
+    """Serialize an agent DB row purely in memory (never performs disk I/O)."""
     status = row["status"]
     updated = row["status_updated_at"]
     return {
@@ -74,6 +162,7 @@ def _agent_row_to_dict(row: Any) -> dict[str, Any]:
         "status_stale": _is_busy_stale(status, updated),
         "heartbeat_at": row["heartbeat_at"],
         "watch_online": broker.is_agent_watch_online(row["conv_id"]),
+        "token_usage": _db_token_usage(row),
         "created_at": row["created_at"],
     }
 
@@ -83,7 +172,9 @@ def _room_members_payload(conn: Any, room_id: int) -> list[dict[str, Any]]:
         """
         SELECT rm.handle, rm.last_read_seq, rm.joined_at,
                a.conv_id, a.platform, a.platform_session_ref, a.host_id,
-               a.default_handle, a.status, a.status_updated_at, a.heartbeat_at, a.created_at
+               a.default_handle, a.status, a.status_updated_at, a.heartbeat_at,
+               a.context_used_tokens, a.context_limit_tokens, a.context_remaining_pct,
+               a.context_model, a.context_updated_at, a.created_at
         FROM room_members rm
         JOIN agents a ON a.conv_id = rm.conv_id
         WHERE rm.room_id = ?
@@ -132,7 +223,12 @@ def _insert_message_tx(
                     f"请将长内容写入 {room_row['collab_dir']} 下的 .md 或 .html 文件后在聊天中贴链接"
                 ),
             )
-        members = _room_members_payload(conn, room_id)
+        # Mention parsing only needs room member conv_id/handle; avoid touching local session files in write tx
+        member_rows = conn.execute(
+            "SELECT conv_id, handle FROM room_members WHERE room_id = ? ORDER BY handle COLLATE NOCASE ASC",
+            (room_id,),
+        ).fetchall()
+        members = [{"conv_id": r["conv_id"], "handle": r["handle"]} for r in member_rows]
         parsed_mentions = mentions.parse_mentions(body, members, sender_conv_id, sender_role)
         media_payload: list[dict[str, Any]] = []
     elif kind == "media":
@@ -378,6 +474,13 @@ class AgentStatusReq(BaseModel):
     status: str
     heartbeat: bool = True
     host_id: str | None = None
+    context_used_tokens: int | None = Field(default=None, ge=0, le=MAX_CONTEXT_TOKENS)
+    context_limit_tokens: int | None = Field(default=None, gt=0, le=MAX_CONTEXT_TOKENS)
+    context_remaining_pct: float | None = Field(
+        default=None, ge=0.0, le=100.0, allow_inf_nan=False
+    )
+    context_model: str | None = Field(default=None, max_length=80)
+    clear_context: bool = False
 
 
 class AgentSendMessageReq(BaseModel):
@@ -497,11 +600,98 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Agent Chatroom", version="0.1.0", lifespan=lifespan)
     app.include_router(alarms.router)
 
+    member_sse_lock = threading.Lock()
+    room_member_sse_seq: dict[int, int] = {}
+    room_member_sse_published: dict[int, int] = {}
+
+    def _record_room_commits(room_ids: Iterable[int], out: dict[int, int]) -> None:
+        """Advance per-room member snapshot sequence strictly after SQLite commit."""
+        with member_sse_lock:
+            for rid in room_ids:
+                nxt = room_member_sse_seq.get(rid, 0) + 1
+                room_member_sse_seq[rid] = nxt
+                out[rid] = nxt
+
+    def _refresh_watch_online(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for item in items:
+            cid = item.get("conv_id")
+            if cid is not None:
+                item["watch_online"] = broker.is_agent_watch_online(str(cid))
+        return items
+
+    def _publish_room_members_sse(
+        room_id: int,
+        room_slug: str,
+        members: list[dict[str, Any]],
+        commit_seq: int,
+    ) -> None:
+        with member_sse_lock:
+            if commit_seq < room_member_sse_seq.get(room_id, 0):
+                return
+            if commit_seq <= room_member_sse_published.get(room_id, 0):
+                return
+            room_member_sse_published[room_id] = commit_seq
+            with broker.state_lock:
+                _refresh_watch_online(members)
+                broker.publish_sse("members_updated", {"room": room_slug, "members": members})
+
+    def _publish_room_ack_sse(
+        room_id: int,
+        room_slug: str,
+        conv_id: str,
+        handle: str,
+        last_read_seq: int,
+        acked_seqs: list[int],
+        members: list[dict[str, Any]],
+        commit_seq: int,
+    ) -> None:
+        with member_sse_lock:
+            is_fresh = (
+                commit_seq >= room_member_sse_seq.get(room_id, 0)
+                and commit_seq > room_member_sse_published.get(room_id, 0)
+            )
+            if is_fresh:
+                room_member_sse_published[room_id] = commit_seq
+            with broker.state_lock:
+                payload_members: list[dict[str, Any]] | None = None
+                if is_fresh:
+                    _refresh_watch_online(members)
+                    payload_members = members
+                broker.publish_sse(
+                    "ack",
+                    {
+                        "room": room_slug,
+                        "conv_id": conv_id,
+                        "handle": handle,
+                        "last_read_seq": last_read_seq,
+                        "acked_seqs": acked_seqs,
+                        "members": payload_members,
+                    },
+                )
+
     @app.exception_handler(HTTPException)
     async def utf8_http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": exc.detail},
+            media_type="application/json; charset=utf-8",
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def safe_validation_exception_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        encoded = jsonable_encoder(
+            exc.errors(),
+            custom_encoder={
+                bytes: lambda b: b.decode("utf-8", errors="replace"),
+                bytearray: lambda b: bytes(b).decode("utf-8", errors="replace"),
+                memoryview: lambda b: b.tobytes().decode("utf-8", errors="replace"),
+            },
+        )
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _sanitize_json_value(encoded)},
             media_type="application/json; charset=utf-8",
         )
 
@@ -841,11 +1031,16 @@ def create_app() -> FastAPI:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
                 raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
-            return {
-                "room": dict(room_row),
-                "members": _room_members_payload(conn, room_row["id"]),
-                "board": db.serialize_board(conn, room_row),
-            }
+            room_dict = dict(room_row)
+            members = _room_members_payload(conn, room_row["id"])
+            board = db.serialize_board(conn, room_row)
+        _enrich_members(members)
+        _refresh_watch_online(members)
+        return {
+            "room": room_dict,
+            "members": members,
+            "board": board,
+        }
 
     @app.get("/api/rooms/{slug}/members")
     def list_room_members(slug: str) -> dict[str, Any]:
@@ -853,10 +1048,14 @@ def create_app() -> FastAPI:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
                 raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
-            return {
-                "room": room_row["slug"],
-                "members": _room_members_payload(conn, room_row["id"]),
-            }
+            room_slug = room_row["slug"]
+            members = _room_members_payload(conn, room_row["id"])
+        _enrich_members(members)
+        _refresh_watch_online(members)
+        return {
+            "room": room_slug,
+            "members": members,
+        }
 
     @app.post("/api/rooms/{slug}/join")
     def join_room(slug: str, req: JoinRoomReq) -> dict[str, Any]:
@@ -874,7 +1073,13 @@ def create_app() -> FastAPI:
             )
         host_id = (req.host_id or "local").strip() or "local"
 
-        with db.db_session(write=True) as conn:
+        committed_seqs: dict[int, int] = {}
+        room_info: dict[str, Any] = {}
+        members: list[dict[str, Any]] = []
+        with db.db_session(
+            write=True,
+            on_commit=lambda: _record_room_commits([int(room_info["id"])], committed_seqs),
+        ) as conn:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
                 raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
@@ -963,7 +1168,13 @@ def create_app() -> FastAPI:
             members = _room_members_payload(conn, room_row["id"])
             room_info = dict(room_row)
 
-        broker.publish_sse("members_updated", {"room": room_info["slug"], "members": members})
+        _enrich_members(members)
+        _publish_room_members_sse(
+            int(room_info["id"]),
+            str(room_info["slug"]),
+            members,
+            committed_seqs[int(room_info["id"])],
+        )
         return {
             "ok": True,
             "room": room_info["slug"],
@@ -976,7 +1187,14 @@ def create_app() -> FastAPI:
 
     @app.post("/api/rooms/{slug}/leave")
     def leave_room(slug: str, req: LeaveRoomReq) -> dict[str, Any]:
-        with db.db_session(write=True) as conn:
+        committed_seqs: dict[int, int] = {}
+        room_id = 0
+        room_slug = ""
+        members: list[dict[str, Any]] = []
+        with db.db_session(
+            write=True,
+            on_commit=lambda: _record_room_commits([room_id], committed_seqs),
+        ) as conn:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
                 raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
@@ -987,8 +1205,10 @@ def create_app() -> FastAPI:
             if cur.rowcount == 0:
                 raise HTTPException(status_code=404, detail="该会话不在此房间中")
             members = _room_members_payload(conn, room_row["id"])
-            room_slug = room_row["slug"]
-        broker.publish_sse("members_updated", {"room": room_slug, "members": members})
+            room_id = int(room_row["id"])
+            room_slug = str(room_row["slug"])
+        _enrich_members(members)
+        _publish_room_members_sse(room_id, room_slug, members, committed_seqs[room_id])
         return {"ok": True, "room": room_slug}
 
     # ---- Agents ----
@@ -1012,13 +1232,22 @@ def create_app() -> FastAPI:
                 ).fetchall()
                 item["rooms"] = [dict(x) for x in rooms]
                 agents.append(item)
-            return {"agents": agents}
+        for item in agents:
+            _enrich_agent_dict(item)
+        _refresh_watch_online(agents)
+        return {"agents": agents}
 
     @app.patch("/api/agents/{conv_id}")
     def rename_agent(conv_id: str, req: RenameAgentReq) -> dict[str, Any]:
         new_handle = _validate_handle(req.handle)
-        updated_rooms: list[tuple[str, list[dict[str, Any]]]] = []
-        with db.db_session(write=True) as conn:
+        committed_seqs: dict[int, int] = {}
+        updated_rooms: list[tuple[int, str, list[dict[str, Any]]]] = []
+        with db.db_session(
+            write=True,
+            on_commit=lambda: _record_room_commits(
+                [rid for rid, _, _ in updated_rooms], committed_seqs
+            ),
+        ) as conn:
             agent_row = conn.execute("SELECT * FROM agents WHERE conv_id = ?", (conv_id,)).fetchone()
             if agent_row is None:
                 raise HTTPException(status_code=404, detail=f"未注册的 conv_id: {conv_id}")
@@ -1058,10 +1287,13 @@ def create_app() -> FastAPI:
                     "UPDATE room_members SET handle = ? WHERE room_id = ? AND conv_id = ?",
                     (new_handle, r["id"], conv_id),
                 )
-                updated_rooms.append((r["slug"], _room_members_payload(conn, r["id"])))
+                updated_rooms.append(
+                    (int(r["id"]), str(r["slug"]), _room_members_payload(conn, r["id"]))
+                )
 
-        for room_slug, members in updated_rooms:
-            broker.publish_sse("members_updated", {"room": room_slug, "members": members})
+        for room_id, room_slug, members in updated_rooms:
+            _enrich_members(members)
+            _publish_room_members_sse(room_id, room_slug, members, committed_seqs[room_id])
         return {"ok": True, "conv_id": conv_id, "handle": new_handle}
 
     @app.post("/api/agents/rebind")
@@ -1070,8 +1302,14 @@ def create_app() -> FastAPI:
         if not new_id:
             raise HTTPException(status_code=400, detail="new_conv_id 不能为空")
 
-        updated_rooms: list[tuple[str, list[dict[str, Any]]]] = []
-        with db.db_session(write=True) as conn:
+        committed_seqs: dict[int, int] = {}
+        updated_rooms: list[tuple[int, str, list[dict[str, Any]]]] = []
+        with db.db_session(
+            write=True,
+            on_commit=lambda: _record_room_commits(
+                [rid for rid, _, _ in updated_rooms], committed_seqs
+            ),
+        ) as conn:
             old_id = (req.old_conv_id or "").strip()
             if not old_id:
                 if not (req.room and req.handle):
@@ -1100,8 +1338,18 @@ def create_app() -> FastAPI:
                 dup = conn.execute("SELECT 1 FROM agents WHERE conv_id = ?", (new_id,)).fetchone()
                 if dup is not None:
                     raise HTTPException(status_code=409, detail=f"目标 new_conv_id 已存在: {new_id}")
+                # Switching to a new conv_id resets old session-scoped context usage and model metadata
                 conn.execute(
-                    "UPDATE agents SET conv_id = ? WHERE conv_id = ?",
+                    """
+                    UPDATE agents
+                    SET conv_id = ?,
+                        context_used_tokens = NULL,
+                        context_limit_tokens = NULL,
+                        context_remaining_pct = NULL,
+                        context_model = NULL,
+                        context_updated_at = NULL
+                    WHERE conv_id = ?
+                    """,
                     (new_id, old_id),
                 )
                 conn.execute(
@@ -1129,11 +1377,18 @@ def create_app() -> FastAPI:
                 (new_id,),
             ).fetchall()
             for r in room_rows:
-                updated_rooms.append((r["slug"], _room_members_payload(conn, r["id"])))
+                updated_rooms.append(
+                    (int(r["id"]), str(r["slug"]), _room_members_payload(conn, r["id"]))
+                )
 
-        for room_slug, members in updated_rooms:
-            broker.publish_sse("members_updated", {"room": room_slug, "members": members})
+        for room_id, room_slug, members in updated_rooms:
+            _enrich_members(members)
+            _publish_room_members_sse(room_id, room_slug, members, committed_seqs[room_id])
         return {"ok": True, "old_conv_id": old_id, "new_conv_id": new_id}
+
+    @app.get("/api/quota")
+    async def get_quota(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        return await asyncio.to_thread(quota.get_quota_snapshot, refresh)
 
     @app.post("/api/agents/{conv_id}/status")
     def update_agent_status(conv_id: str, req: AgentStatusReq) -> dict[str, Any]:
@@ -1143,23 +1398,121 @@ def create_app() -> FastAPI:
                 status_code=400,
                 detail=f"status 必须是 {sorted(config.VALID_STATUSES)} 之一",
             )
+        if req.context_remaining_pct is not None and not math.isfinite(req.context_remaining_pct):
+            raise HTTPException(status_code=400, detail="context_remaining_pct 必须是有限数值")
         now = db.utc_now_iso()
-        updated_rooms: list[tuple[str, list[dict[str, Any]]]] = []
-        with db.db_session(write=True) as conn:
+        committed_seqs: dict[int, int] = {}
+        updated_rooms: list[tuple[int, str, list[dict[str, Any]]]] = []
+        has_usage_update = (
+            req.context_used_tokens is not None
+            or req.context_limit_tokens is not None
+            or req.context_remaining_pct is not None
+        )
+        has_context_update = req.clear_context or has_usage_update or req.context_model is not None
+        with db.db_session(
+            write=True,
+            on_commit=lambda: _record_room_commits(
+                [rid for rid, _, _ in updated_rooms], committed_seqs
+            ),
+        ) as conn:
             row = conn.execute("SELECT * FROM agents WHERE conv_id = ?", (conv_id,)).fetchone()
             if row is None:
                 raise HTTPException(status_code=404, detail=f"未注册的 conv_id: {conv_id}")
-            conn.execute(
-                """
-                UPDATE agents
-                SET status = ?,
-                    status_updated_at = ?,
-                    heartbeat_at = CASE WHEN ? THEN ? ELSE heartbeat_at END,
-                    host_id = COALESCE(?, host_id)
-                WHERE conv_id = ?
-                """,
-                (status, now, 1 if req.heartbeat else 0, now, req.host_id, conv_id),
-            )
+
+            if has_context_update:
+                if req.clear_context:
+                    ctx_used = None
+                    ctx_limit = None
+                    ctx_pct = None
+                    ctx_model = None
+                    ctx_updated = None
+                else:
+                    ctx_used = row["context_used_tokens"]
+                    ctx_limit = row["context_limit_tokens"]
+                    ctx_pct = row["context_remaining_pct"]
+                    ctx_model = row["context_model"]
+                    ctx_updated = row["context_updated_at"]
+                    if req.context_model is not None:
+                        ctx_model = req.context_model.strip() or None
+                    if req.context_used_tokens is not None or req.context_limit_tokens is not None:
+                        if req.context_used_tokens is not None:
+                            ctx_used = int(req.context_used_tokens)
+                        if req.context_limit_tokens is not None:
+                            ctx_limit = int(req.context_limit_tokens)
+                        if ctx_used is not None and ctx_limit is not None and ctx_limit > 0:
+                            derived_pct = round(
+                                max(0.0, min(100.0, ((ctx_limit - ctx_used) / ctx_limit) * 100.0)),
+                                1,
+                            )
+                            if (
+                                req.context_remaining_pct is not None
+                                and abs(float(req.context_remaining_pct) - derived_pct) > 0.5
+                            ):
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=(
+                                        f"context_remaining_pct ({req.context_remaining_pct}%) "
+                                        f"与 context_used_tokens/context_limit_tokens 推导值 ({derived_pct}%) 冲突"
+                                    ),
+                                )
+                            ctx_pct = derived_pct
+                        else:
+                            if req.context_remaining_pct is not None:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail="同时上报 context_remaining_pct 时需要提供完整的 context_used_tokens 与 context_limit_tokens",
+                                )
+                            ctx_pct = None
+                    elif req.context_remaining_pct is not None:
+                        ctx_pct = round(max(0.0, min(100.0, float(req.context_remaining_pct))), 1)
+                        ctx_used = None
+                        ctx_limit = None
+                    if has_usage_update:
+                        ctx_updated = now
+                conn.execute(
+                    """
+                    UPDATE agents
+                    SET status = ?,
+                        status_updated_at = ?,
+                        heartbeat_at = CASE WHEN ? THEN ? ELSE heartbeat_at END,
+                        host_id = COALESCE(?, host_id),
+                        context_used_tokens = ?,
+                        context_limit_tokens = ?,
+                        context_remaining_pct = ?,
+                        context_model = ?,
+                        context_updated_at = ?
+                    WHERE conv_id = ?
+                    """,
+                    (
+                        status,
+                        now,
+                        1 if req.heartbeat else 0,
+                        now,
+                        req.host_id,
+                        ctx_used,
+                        ctx_limit,
+                        ctx_pct,
+                        ctx_model,
+                        ctx_updated,
+                        conv_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE agents
+                    SET status = ?,
+                        status_updated_at = ?,
+                        heartbeat_at = CASE WHEN ? THEN ? ELSE heartbeat_at END,
+                        host_id = COALESCE(?, host_id)
+                    WHERE conv_id = ?
+                    """,
+                    (status, now, 1 if req.heartbeat else 0, now, req.host_id, conv_id),
+                )
+
+            updated_agent = conn.execute("SELECT * FROM agents WHERE conv_id = ?", (conv_id,)).fetchone()
+            agent_dict = _agent_row_to_dict(updated_agent)
+
             room_rows = conn.execute(
                 """
                 SELECT r.* FROM rooms r
@@ -1169,13 +1522,24 @@ def create_app() -> FastAPI:
                 (conv_id,),
             ).fetchall()
             for r in room_rows:
-                updated_rooms.append((r["slug"], _room_members_payload(conn, r["id"])))
+                updated_rooms.append(
+                    (int(r["id"]), str(r["slug"]), _room_members_payload(conn, r["id"]))
+                )
 
-        for room_slug, members in updated_rooms:
-            broker.publish_sse("members_updated", {"room": room_slug, "members": members})
+        # Enrich local Codex session context strictly outside DB_LOCK
+        token_usage = _enrich_agent_dict(agent_dict)["token_usage"]
+        for room_id, room_slug, members in updated_rooms:
+            _enrich_members(members)
+            _publish_room_members_sse(room_id, room_slug, members, committed_seqs[room_id])
         if status == "idle":
             broker.notify_agent(conv_id)
-        return {"ok": True, "conv_id": conv_id, "status": status, "status_updated_at": now}
+        return {
+            "ok": True,
+            "conv_id": conv_id,
+            "status": status,
+            "status_updated_at": now,
+            "token_usage": token_usage,
+        }
 
     @app.get("/api/agents/{conv_id}/unread")
     async def get_agent_unread(conv_id: str, request: Request, room: str | None = None) -> dict[str, Any]:
@@ -1265,11 +1629,15 @@ def create_app() -> FastAPI:
                     }
                 )
 
-            return {
-                "conv_id": conv_id,
-                "agent": _agent_row_to_dict(agent_row),
-                "rooms": room_entries,
-            }
+            agent_dict = _agent_row_to_dict(agent_row)
+
+        _enrich_agent_dict(agent_dict)
+        _refresh_watch_online([agent_dict])
+        return {
+            "conv_id": conv_id,
+            "agent": agent_dict,
+            "rooms": room_entries,
+        }
 
     # ---- Messages & Ack ----
 
@@ -1706,7 +2074,17 @@ def create_app() -> FastAPI:
     def ack_room(slug: str, req: AckReq, background_tasks: BackgroundTasks) -> dict[str, Any]:
         conv_id = req.conv_id.strip()
         now = db.utc_now_iso()
-        with db.db_session(write=True) as conn:
+        committed_seqs: dict[int, int] = {}
+        room_id = 0
+        room_slug = ""
+        handle = ""
+        new_cursor = 0
+        acked_seqs: list[int] = []
+        members: list[dict[str, Any]] = []
+        with db.db_session(
+            write=True,
+            on_commit=lambda: _record_room_commits([room_id], committed_seqs),
+        ) as conn:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
                 raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
@@ -1747,19 +2125,20 @@ def create_app() -> FastAPI:
                 (now, room_row["id"], conv_id, target_seq),
             )
             members = _room_members_payload(conn, room_row["id"])
-            room_slug = room_row["slug"]
-            handle = member["handle"]
+            room_id = int(room_row["id"])
+            room_slug = str(room_row["slug"])
+            handle = str(member["handle"])
 
-        broker.publish_sse(
-            "ack",
-            {
-                "room": room_slug,
-                "conv_id": conv_id,
-                "handle": handle,
-                "last_read_seq": new_cursor,
-                "acked_seqs": acked_seqs,
-                "members": members,
-            },
+        _enrich_members(members)
+        _publish_room_ack_sse(
+            room_id,
+            room_slug,
+            conv_id,
+            handle,
+            new_cursor,
+            acked_seqs,
+            members,
+            committed_seqs[room_id],
         )
         background_tasks.add_task(codex_queue.dispatch_codex, [conv_id])
         return {

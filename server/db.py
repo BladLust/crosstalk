@@ -6,7 +6,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from . import config
 
@@ -42,7 +42,11 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection:
 
 
 @contextmanager
-def db_session(write: bool = False, db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
+def db_session(
+    write: bool = False,
+    db_path: Path | None = None,
+    on_commit: Callable[[], None] | None = None,
+) -> Iterator[sqlite3.Connection]:
     if write:
         with DB_LOCK:
             conn = _connect(db_path)
@@ -54,6 +58,8 @@ def db_session(write: bool = False, db_path: Path | None = None) -> Iterator[sql
                 raise
             finally:
                 conn.close()
+            if on_commit is not None:
+                on_commit()
     else:
         conn = _connect(db_path)
         try:
@@ -100,6 +106,11 @@ CREATE TABLE IF NOT EXISTS agents (
     status TEXT NOT NULL DEFAULT 'idle',
     status_updated_at TEXT NOT NULL,
     heartbeat_at TEXT,
+    context_used_tokens INTEGER,
+    context_limit_tokens INTEGER,
+    context_remaining_pct REAL,
+    context_model TEXT,
+    context_updated_at TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -202,11 +213,28 @@ CREATE TABLE IF NOT EXISTS board_items (
 """
 
 
+_AGENT_CONTEXT_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("context_used_tokens", "INTEGER"),
+    ("context_limit_tokens", "INTEGER"),
+    ("context_remaining_pct", "REAL"),
+    ("context_model", "TEXT"),
+    ("context_updated_at", "TEXT"),
+)
+
+
+def _ensure_agent_context_columns(conn: sqlite3.Connection) -> None:
+    existing = {str(r["name"]) for r in conn.execute("PRAGMA table_info(agents)").fetchall()}
+    for col_name, col_type in _AGENT_CONTEXT_MIGRATIONS:
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE agents ADD COLUMN {col_name} {col_type}")
+
+
 def init_db(db_path: Path | None = None) -> None:
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.ROOMS_DIR.mkdir(parents=True, exist_ok=True)
     with db_session(write=True, db_path=db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        _ensure_agent_context_columns(conn)
         # Seed default room only on a brand-new empty database
         count_row = conn.execute("SELECT COUNT(*) AS c FROM rooms").fetchone()
         if int(count_row["c"]) == 0:

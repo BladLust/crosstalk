@@ -4,6 +4,7 @@ import type {
   BoardState,
   ChatMessage,
   HumanAlert,
+  QuotaSnapshot,
   RoomMember,
   RoomReportsResponse,
   RoomSummary,
@@ -48,6 +49,11 @@ export const api = {
   authStatus: () => req<AuthStatus>("/api/auth/status"),
   authBiometry: () => req<{ touch_id_available: boolean | null }>("/api/auth/biometry"),
   getSettings: () => req<AppSettings>("/api/settings"),
+  getQuota: (refresh = false, signal?: AbortSignal) =>
+    req<QuotaSnapshot>(
+      refresh ? "/api/quota?refresh=true" : "/api/quota",
+      signal ? { signal } : undefined
+    ),
   updateSettings: (payload: Partial<Pick<AppSettings, "human_mention_alerts_enabled">>) =>
     req<AppSettings>("/api/settings", {
       method: "PATCH",

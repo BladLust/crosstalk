@@ -3,6 +3,7 @@ import { api } from "./api";
 import { AuthModal } from "./components/AuthModal";
 import { BoardBar } from "./components/BoardBar";
 import { handleColor, MessageItem, setHumanHandle } from "./components/MessageItem";
+import { QuotaPanel } from "./components/QuotaPanel";
 import { ReportsDrawer } from "./components/ReportsDrawer";
 import { SettingsModal } from "./components/SettingsModal";
 import {
@@ -11,6 +12,7 @@ import {
   SHORT_VIEWPORT_HEIGHT_PX,
   shouldSendOnEnter,
 } from "./mobile";
+import { deriveMemberQuotaSummary } from "./quotaFormat";
 import {
   computeJumpWindow,
   deriveNoRoomView,
@@ -26,6 +28,7 @@ import type {
   BoardState,
   ChatMessage,
   HumanAlert,
+  QuotaSnapshot,
   RoomMember,
   RoomSummary,
   UploadedItem,
@@ -66,6 +69,10 @@ export const App: React.FC = () => {
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [reportsOpen, setReportsOpen] = useState(false);
   const [reportsRefreshTick, setReportsRefreshTick] = useState(0);
+  const [quotaSnapshot, setQuotaSnapshot] = useState<QuotaSnapshot | null>(null);
+  const [quotaStatus, setQuotaStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [quotaError, setQuotaError] = useState<string | null>(null);
+  const [quotaRefreshing, setQuotaRefreshing] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
   const [isShortViewport, setIsShortViewport] = useState(false);
   const [isTouchLike, setIsTouchLike] = useState(false);
@@ -140,6 +147,7 @@ export const App: React.FC = () => {
   const roomLoadSeqRef = useRef(0);
   const roomAbortRef = useRef<AbortController | null>(null);
   const pendingRoomLoadSlugRef = useRef<string | null>(null);
+  const memberVersionByRoomRef = useRef<Map<string, number>>(new Map());
   const jumpTokenRef = useRef(0);
   const jumpAbortRef = useRef<AbortController | null>(null);
   const jumpTimersRef = useRef<number[]>([]);
@@ -147,9 +155,16 @@ export const App: React.FC = () => {
   const pendingRoomJumpRef = useRef<{ token: number; room: string; seq: number } | null>(null);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const membersRef = useRef(members);
+  membersRef.current = members;
   const reportsOpenRef = useRef(reportsOpen);
   reportsOpenRef.current = reportsOpen;
   const reportsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const quotaAbortRef = useRef<AbortController | null>(null);
+  const quotaReqSeqRef = useRef(0);
+  const quotaRefreshingRef = useRef(false);
+  const quotaSnapshotRef = useRef<QuotaSnapshot | null>(null);
+  quotaSnapshotRef.current = quotaSnapshot;
   const dragDepthRef = useRef(0);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const mobileMenuBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -622,6 +637,16 @@ export const App: React.FC = () => {
     [cancelPendingJump, selectRoom]
   );
 
+  const getMemberVersion = useCallback((slug: string) => {
+    return memberVersionByRoomRef.current.get(slug) || 0;
+  }, []);
+
+  const bumpMemberVersion = useCallback((slug: string) => {
+    const next = (memberVersionByRoomRef.current.get(slug) || 0) + 1;
+    memberVersionByRoomRef.current.set(slug, next);
+    return next;
+  }, []);
+
   const loadActiveRoom = useCallback(async (slug: string) => {
     roomAbortRef.current?.abort();
     const ac = new AbortController();
@@ -652,6 +677,7 @@ export const App: React.FC = () => {
         messages: msgs.messages,
       };
       roomCacheRef.current.set(slug, snapshot);
+      bumpMemberVersion(slug);
       setRoomDetail(snapshot.room);
       setMembers(snapshot.members);
       setBoard(snapshot.board);
@@ -693,7 +719,7 @@ export const App: React.FC = () => {
         pendingRoomLoadSlugRef.current = null;
       }
     }
-  }, [jumpToMessage]);
+  }, [bumpMemberVersion, jumpToMessage]);
 
   const loadAlerts = useCallback(async () => {
     const res = await api.listAlerts();
@@ -705,13 +731,99 @@ export const App: React.FC = () => {
     setSettings(res);
   }, []);
 
+  const loadQuota = useCallback(
+    async (opts?: { refresh?: boolean; syncMembers?: boolean }) => {
+      const refresh = Boolean(opts?.refresh);
+      const syncMembers = Boolean(opts?.syncMembers);
+      quotaAbortRef.current?.abort();
+      const ac = new AbortController();
+      quotaAbortRef.current = ac;
+      const seq = ++quotaReqSeqRef.current;
+
+      quotaRefreshingRef.current = true;
+      setQuotaRefreshing(true);
+      if (!quotaSnapshotRef.current) {
+        setQuotaStatus("loading");
+      }
+      setQuotaError(null);
+
+      // Sync active room members (for live local Codex context remaining) concurrently
+      // without touching messages/board, and guard against overwriting fresher SSE updates.
+      const slugToRefresh = syncMembers ? activeSlugRef.current : "";
+      const memberRefreshPromise =
+        slugToRefresh && pendingRoomLoadSlugRef.current !== slugToRefresh
+          ? (async () => {
+              const versionBefore = getMemberVersion(slugToRefresh);
+              try {
+                const detail = await api.getRoom(slugToRefresh, ac.signal);
+                if (
+                  seq !== quotaReqSeqRef.current ||
+                  ac.signal.aborted ||
+                  getMemberVersion(slugToRefresh) !== versionBefore
+                ) {
+                  return;
+                }
+                const cached = roomCacheRef.current.get(slugToRefresh);
+                if (cached) cached.members = detail.members;
+                if (activeSlugRef.current === slugToRefresh) {
+                  setMembers(detail.members);
+                }
+              } catch {
+                // Keep quota result even if secondary member refresh fails
+              }
+            })()
+          : Promise.resolve();
+
+      const quotaPromise = (async () => {
+        try {
+          const snap = await api.getQuota(refresh, ac.signal);
+          if (seq !== quotaReqSeqRef.current || ac.signal.aborted) return;
+          setQuotaSnapshot(snap);
+          setQuotaStatus("ready");
+          setQuotaError(null);
+        } catch (ex) {
+          if (seq !== quotaReqSeqRef.current || ac.signal.aborted) return;
+          if (ex instanceof DOMException && ex.name === "AbortError") return;
+          const msg = ex instanceof Error ? ex.message : String(ex);
+          setQuotaError(msg);
+          if (!quotaSnapshotRef.current) {
+            setQuotaStatus("error");
+          }
+        }
+      })();
+
+      try {
+        await Promise.all([quotaPromise, memberRefreshPromise]);
+      } finally {
+        if (seq === quotaReqSeqRef.current) {
+          quotaRefreshingRef.current = false;
+          setQuotaRefreshing(false);
+          if (quotaAbortRef.current === ac) {
+            quotaAbortRef.current = null;
+          }
+        }
+      }
+    },
+    [getMemberVersion]
+  );
+
   // Initial load
   useEffect(() => {
     void loadAuth().catch(() => {});
     void loadSettings().catch(() => {});
     void loadRooms();
     void loadAlerts().catch(() => {});
-  }, [loadAuth, loadSettings, loadRooms, loadAlerts]);
+    void loadQuota({ refresh: false, syncMembers: false });
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible" && !quotaRefreshingRef.current) {
+        void loadQuota({ refresh: false, syncMembers: true });
+      }
+    }, 90_000);
+    return () => {
+      window.clearInterval(timer);
+      quotaAbortRef.current?.abort();
+    };
+  }, [loadAuth, loadSettings, loadRooms, loadAlerts, loadQuota]);
 
   useEffect(() => {
     if (activeSlug) {
@@ -805,12 +917,18 @@ export const App: React.FC = () => {
         room: string;
         conv_id: string;
         acked_seqs: number[];
-        members: RoomMember[];
+        members?: RoomMember[] | null;
       };
+      const hasMembers = Array.isArray(data.members);
+      if (hasMembers) {
+        bumpMemberVersion(data.room);
+      }
       const ackedSet = new Set(data.acked_seqs);
       const cached = roomCacheRef.current.get(data.room);
       if (cached) {
-        cached.members = data.members;
+        if (hasMembers && data.members) {
+          cached.members = data.members;
+        }
         cached.messages = cached.messages.map((m) =>
           ackedSet.has(m.seq)
             ? {
@@ -823,7 +941,9 @@ export const App: React.FC = () => {
         );
       }
       if (data.room === activeSlugRef.current) {
-        setMembers(data.members);
+        if (hasMembers && data.members) {
+          setMembers(data.members);
+        }
         setMessages((prev) =>
           prev.map((m) =>
             ackedSet.has(m.seq)
@@ -841,6 +961,7 @@ export const App: React.FC = () => {
 
     es.addEventListener("members_updated", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { room: string; members: RoomMember[] };
+      bumpMemberVersion(data.room);
       const cached = roomCacheRef.current.get(data.room);
       if (cached) cached.members = data.members;
       if (data.room === activeSlugRef.current) {
@@ -854,10 +975,30 @@ export const App: React.FC = () => {
         conv_id: string;
         watch_online: boolean;
       };
+      const bumped = new Set<string>();
+      for (const [roomSlug, cached] of roomCacheRef.current.entries()) {
+        if (cached.members.some((m) => m.conv_id === data.conv_id)) {
+          cached.members = cached.members.map((m) =>
+            m.conv_id === data.conv_id ? { ...m, watch_online: data.watch_online } : m
+          );
+          bumpMemberVersion(roomSlug);
+          bumped.add(roomSlug);
+        }
+      }
+      const curSlug = activeSlugRef.current;
+      if (
+        curSlug &&
+        !bumped.has(curSlug) &&
+        membersRef.current.some((m) => m.conv_id === data.conv_id)
+      ) {
+        bumpMemberVersion(curSlug);
+      }
       setMembers((prev) =>
-        prev.map((m) =>
-          m.conv_id === data.conv_id ? { ...m, watch_online: data.watch_online } : m
-        )
+        prev.some((m) => m.conv_id === data.conv_id)
+          ? prev.map((m) =>
+              m.conv_id === data.conv_id ? { ...m, watch_online: data.watch_online } : m
+            )
+          : prev
       );
     });
 
@@ -880,6 +1021,8 @@ export const App: React.FC = () => {
         room: RoomSummary;
       };
       roomCacheRef.current.delete(data.old_slug);
+      bumpMemberVersion(data.old_slug);
+      bumpMemberVersion(data.room.slug);
       void loadRooms();
       if (data.old_slug.toLowerCase() === activeSlugRef.current.toLowerCase()) {
         selectRoom(data.room.slug);
@@ -919,7 +1062,7 @@ export const App: React.FC = () => {
     });
 
     return () => es.close();
-  }, [loadAuth, loadRooms, loadAlerts, selectRoom]);
+  }, [bumpMemberVersion, loadAuth, loadRooms, loadAlerts, selectRoom]);
 
   // Mention autocomplete candidates
   const mentionCandidates = useMemo(() => {
@@ -1398,34 +1541,73 @@ export const App: React.FC = () => {
             <div className="muted-xs">暂无 Agent 入群</div>
           ) : (
             <div className="member-list">
-              {members.map((m) => (
-                <div key={m.conv_id} className="member-row" title={`conv_id: ${m.conv_id}\nhost: ${m.host_id}`}>
-                  <div className="member-top">
-                    <span className={`status-dot st-${m.status}`} />
-                    <span
-                      className="member-handle"
-                      style={{ color: handleColor(m.handle) }}
-                    >
-                      @{m.handle}
-                    </span>
-                    <span className="platform-tag">{m.platform === "antigravity" ? "agy" : m.platform}</span>
-                    {m.host_id && m.host_id !== "local" && (
-                      <span className="host-tag">{m.host_id}</span>
+              {members.map((m) => {
+                const usage = deriveMemberQuotaSummary(
+                  m.platform,
+                  m.host_id,
+                  m.token_usage,
+                  quotaSnapshot
+                );
+                return (
+                  <div
+                    key={m.conv_id}
+                    className="member-row"
+                    title={`conv_id: ${m.conv_id}\nhost: ${m.host_id}${usage ? `\n${usage.title}` : ""}`}
+                  >
+                    <div className="member-top">
+                      <span className={`status-dot st-${m.status}`} />
+                      <span
+                        className="member-handle"
+                        style={{ color: handleColor(m.handle) }}
+                      >
+                        @{m.handle}
+                      </span>
+                      <span className="platform-tag">{m.platform === "antigravity" ? "agy" : m.platform}</span>
+                      {m.host_id && m.host_id !== "local" && (
+                        <span className="host-tag">{m.host_id}</span>
+                      )}
+                    </div>
+                    <div className="member-sub">
+                      <span>
+                        {m.status}
+                        {m.status_stale ? " (超时)" : ""}
+                      </span>
+                      <span>已读 #{m.last_read_seq}</span>
+                      {m.watch_online && <span className="watch-on">⚡在线</span>}
+                    </div>
+                    {usage && (
+                      <div className="member-usage" title={usage.title}>
+                        <div className="member-usage-top">
+                          <span className="member-usage-label">{usage.label}</span>
+                          {usage.detail && (
+                            <span className={`member-usage-detail lvl-${usage.level}`}>
+                              {usage.detail}
+                            </span>
+                          )}
+                        </div>
+                        <div className="usage-bar-track" aria-hidden="true">
+                          <div
+                            className={`usage-bar-fill lvl-${usage.level}`}
+                            style={{ width: `${usage.pct}%` }}
+                          />
+                        </div>
+                      </div>
                     )}
                   </div>
-                  <div className="member-sub">
-                    <span>
-                      {m.status}
-                      {m.status_stale ? " (超时)" : ""}
-                    </span>
-                    <span>已读 #{m.last_read_seq}</span>
-                    {m.watch_online && <span className="watch-on">⚡在线</span>}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
+
+        <QuotaPanel
+          snapshot={quotaSnapshot}
+          status={quotaStatus}
+          error={quotaError}
+          refreshing={quotaRefreshing}
+          isCompact={isMobile || isShortViewport}
+          onRefresh={() => void loadQuota({ refresh: true, syncMembers: true })}
+        />
 
         <div className="sidebar-footer">
           <button

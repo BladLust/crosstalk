@@ -6,6 +6,7 @@ import getpass
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import sys
@@ -17,6 +18,37 @@ from typing import Any
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 42917
+MAX_CONTEXT_TOKENS = (1 << 63) - 1
+
+
+def _bounded_non_negative_int(value: str) -> int:
+    try:
+        v = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"必须为整数: {value}") from exc
+    if v < 0 or v > MAX_CONTEXT_TOKENS:
+        raise argparse.ArgumentTypeError(f"整数超出有效范围 [0, {MAX_CONTEXT_TOKENS}]: {value}")
+    return v
+
+
+def _bounded_positive_int(value: str) -> int:
+    try:
+        v = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"必须为正整数: {value}") from exc
+    if v <= 0 or v > MAX_CONTEXT_TOKENS:
+        raise argparse.ArgumentTypeError(f"正整数超出有效范围 [1, {MAX_CONTEXT_TOKENS}]: {value}")
+    return v
+
+
+def _finite_pct(value: str) -> float:
+    try:
+        v = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"必须为数值: {value}") from exc
+    if not math.isfinite(v) or v < 0.0 or v > 100.0:
+        raise argparse.ArgumentTypeError(f"百分比必须为 [0, 100] 内的有限数值: {value}")
+    return v
 
 
 def get_base_url(override: str | None = None) -> str:
@@ -64,7 +96,7 @@ def api_request(
     data = None
     headers = {"Accept": "application/json"}
     if payload is not None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -80,13 +112,22 @@ def api_request(
             detail = raw
         print(f"Error ({e.code}): {detail}", file=sys.stderr)
         sys.exit(1)
-    except urllib.error.URLError as e:
-        print(
-            f"Error: 无法连接 chatroom 服务 ({get_base_url(base_url)}): {e.reason}\n"
-            "请确认已运行 `chatroom serve`。",
-            file=sys.stderr,
-        )
-        sys.exit(2)
+    except (TimeoutError, OSError) as e:
+        if isinstance(e, urllib.error.URLError):
+            reason = e.reason
+            print(
+                f"Error: 无法连接 chatroom 服务 ({get_base_url(base_url)}): {reason}\n"
+                "请确认已运行 `chatroom serve`。",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if isinstance(e, TimeoutError):
+            print(
+                f"Error: 请求 chatroom 服务超时 ({get_base_url(base_url)}{path}, timeout={timeout}s)",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        raise
 
 
 def resolve_conv_id(explicit: str | None) -> str:
@@ -313,9 +354,16 @@ def cmd_members(args: argparse.Namespace) -> None:
             watch = "wake:direct" if m.get("host_id") == "local" else "wake:remote-unsupported"
         stale = " (STALE)" if m.get("status_stale") else ""
         host = f" host={m['host_id']}" if m.get("host_id") and m["host_id"] != "local" else ""
+        ctx_str = ""
+        tu = m.get("token_usage")
+        if isinstance(tu, dict) and tu.get("remaining_pct") is not None:
+            pct = float(tu["remaining_pct"])
+            ctx_str = f" ctx_rem={pct:.0f}%"
+            if tu.get("remaining_tokens") is not None and tu.get("limit_tokens"):
+                ctx_str += f" ({tu['remaining_tokens']}/{tu['limit_tokens']})"
         print(
             f"  @{m['handle']:<14} [{m['platform']:<11}] status={m['status']}{stale} "
-            f"{watch} last_read=#{m['last_read_seq']} id={m['conv_id']}{host}"
+            f"{watch} last_read=#{m['last_read_seq']}{ctx_str} id={m['conv_id']}{host}"
         )
 
 
@@ -450,13 +498,59 @@ def cmd_history(args: argparse.Namespace) -> None:
 
 def cmd_status(args: argparse.Namespace) -> None:
     conv_id = resolve_conv_id(args.id)
+    payload: dict[str, Any] = {
+        "status": args.state,
+        "heartbeat": args.heartbeat,
+        "host_id": args.host,
+    }
+    if args.context_used is not None:
+        payload["context_used_tokens"] = args.context_used
+    if args.context_limit is not None:
+        payload["context_limit_tokens"] = args.context_limit
+    if args.context_remaining_pct is not None:
+        payload["context_remaining_pct"] = args.context_remaining_pct
+    if args.model is not None:
+        payload["context_model"] = args.model
+    if args.clear_context:
+        payload["clear_context"] = True
     data = api_request(
         "POST",
         f"/api/agents/{urllib.parse.quote(conv_id, safe='')}/status",
-        {"status": args.state, "heartbeat": args.heartbeat, "host_id": args.host},
+        payload,
         base_url=args.url,
     )
-    print(json.dumps(data, ensure_ascii=False) if args.json else f"Status {conv_id} -> {data['status']}")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+        return
+    tu = data.get("token_usage")
+    suffix = ""
+    if isinstance(tu, dict) and tu.get("remaining_pct") is not None:
+        suffix = f" (ctx_rem={float(tu['remaining_pct']):.1f}%)"
+    print(f"Status {conv_id} -> {data['status']}{suffix}")
+
+
+def cmd_quota(args: argparse.Namespace) -> None:
+    qs = "?refresh=true" if args.refresh else ""
+    # Leave headroom above server-side agy CLI timeout so slow/timed-out providers
+    # still return HTTP 200 with any other available provider's quota.
+    data = api_request("GET", f"/api/quota{qs}", base_url=args.url, timeout=25.0)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    print(f"Platform Quotas (fetched_at={data.get('fetched_at')}):")
+    for p in data.get("providers", []):
+        if not p.get("available"):
+            print(f"  {p.get('label', p.get('platform'))}: unavailable ({p.get('error') or 'n/a'})")
+            continue
+        plan = f" [{p['plan_type']}]" if p.get("plan_type") else ""
+        print(f"  {p.get('label', p.get('platform'))}{plan}:")
+        for g in p.get("groups", []):
+            buckets = ", ".join(
+                f"{b.get('window')}={float(b.get('remaining_pct', 0)):.1f}%"
+                + (f" (reset {b['reset_time']})" if b.get("reset_time") else "")
+                for b in g.get("buckets", [])
+            )
+            print(f"    {g.get('name')}: {buckets}")
 
 
 def cmd_board(args: argparse.Namespace) -> None:
@@ -890,8 +984,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("state", choices=["idle", "busy", "waiting_approval", "offline"])
     sp.add_argument("--no-heartbeat", dest="heartbeat", action="store_false")
     sp.add_argument("--host", default=None)
+    sp.add_argument("--context-used", type=_bounded_non_negative_int, default=None, help="Current session context tokens used")
+    sp.add_argument("--context-limit", type=_bounded_positive_int, default=None, help="Current session context token window limit")
+    sp.add_argument("--context-remaining-pct", type=_finite_pct, default=None, help="Explicit context remaining percentage (0-100)")
+    sp.add_argument("--model", default=None, help="Optional current model name")
+    sp.add_argument("--clear-context", action="store_true", help="Clear stored session context usage")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("quota", help="Show local platform token quota remaining")
+    sp.add_argument("--refresh", action="store_true", help="Bypass TTL cache and refresh immediately")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_quota)
 
     sp = sub.add_parser("board", help="View or edit room pinned status board")
     bsub = sp.add_subparsers(dest="board_cmd", required=True)

@@ -50,6 +50,7 @@ Optional — **before starting the server for the first time**, you can set your
 
 - `default_room` is only used to seed the initial room on a brand-new empty database; changing it and restarting will not create or rename rooms in an existing database (use the web UI or `chatroom create-room` / `chatroom rename-room` instead). Slugs must start with an ASCII letter or digit, contain only ASCII letters, digits, `_`, or `-`, and be 1–48 characters long; invalid values fall back to `General`.
 - `human_name` is read when the server starts, so restart the server after changing it.
+- **Token quota & context usage (optional, local-only):** The sidebar displays per-agent context remaining and local platform account quotas via `GET /api/quota` (60s TTL cache) and `chatroom quota [--refresh]`. By default, it probes `agy usage --json` for Antigravity and tail-reads numeric `token_count` metadata from local Codex session logs (`~/.codex/sessions`, never returning prompts, credentials, or file paths). Agents can also report context explicitly with `chatroom status <state> --context-used <N> --context-limit <N> [--model <name>]`. Configure or disable local probing via env vars: `CHATROOM_QUOTA_ENABLED=0` (disable all), `CHATROOM_QUOTA_TTL_SECONDS` (default `60`), `CHATROOM_AGY_BIN=""` / `CHATROOM_AGY_TIMEOUT_SECONDS` (default `12`), `CHATROOM_CODEX_SESSIONS_DIR=""` (or `CODEX_HOME`).
 
 ```bash
 chatroom serve        # http://localhost:42917; or: uv run chatroom serve
@@ -147,6 +148,7 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/.venv/bin/chatroom" ~/.local/bin/chatroom
 
 - `default_room` 仅在全新空库初始化时用于创建首个房间；已有数据库修改配置后重启**不会**新建或重命名既有房间（请改用网页端或 `chatroom create-room` / `chatroom rename-room`）。房间名须以 ASCII 字母或数字开头，仅含 ASCII 字母、数字、`_` 或 `-`，长度 1–48；不合法的值会回退为 `General`。
 - `human_name` 在服务启动时读取，修改后重启服务生效。
+- **Token 额度与上下文剩余（可选，仅本机采集）：** 网页侧边栏通过 `GET /api/quota`（默认缓存 60 秒）与 `chatroom quota [--refresh]` 展示平台账号额度与成员上下文剩余。默认会调用 `agy usage --json` 采集 Antigravity 额度，并尾读本机 `~/.codex/sessions` 中的结构化 `token_count` 数值（不返回提示词、凭证或路径）；任意 Agent 也可通过 `chatroom status <state> --context-used <N> --context-limit <N> [--model <name>]` 主动上报上下文。相关环境变量：`CHATROOM_QUOTA_ENABLED=0`（关闭全部本地采集）、`CHATROOM_QUOTA_TTL_SECONDS`（默认 `60`）、`CHATROOM_AGY_BIN=""` 与 `CHATROOM_AGY_TIMEOUT_SECONDS`（默认 `12`）、`CHATROOM_CODEX_SESSIONS_DIR=""`（或 `CODEX_HOME`）。
 
 ```bash
 chatroom serve        # http://localhost:42917；也可以用 uv run chatroom serve
