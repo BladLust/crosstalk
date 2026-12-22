@@ -146,6 +146,13 @@ export const QuotaPanel: React.FC<Props> = ({
   const availableProviders = (snapshot?.providers || []).filter(
     (p) => p.available && p.groups.length > 0
   );
+  const transientFailedProviders = (snapshot?.providers || []).filter((p) => {
+    if (p.available) return false;
+    const plat = normalizePlatformKey(p.platform);
+    const err = (p.error || "").trim();
+    if (plat !== "antigravity" || !err) return false;
+    return err !== "未检测到 agy CLI" && err !== "已禁用本地额度探测";
+  });
   const activePlatformSet = new Set(
     activePlatforms.map((p) => normalizePlatformKey(p)).filter(Boolean)
   );
@@ -317,7 +324,9 @@ export const QuotaPanel: React.FC<Props> = ({
                 {tr(lang, "重试", "Retry")}
               </button>
             </div>
-          ) : availableProviders.length === 0 && !showClaudeSetupCard ? (
+          ) : availableProviders.length === 0 &&
+            transientFailedProviders.length === 0 &&
+            !showClaudeSetupCard ? (
             <div className="muted-xs">
               {tr(
                 lang,
@@ -405,6 +414,16 @@ export const QuotaPanel: React.FC<Props> = ({
                   </div>
                 );
               })}
+              {transientFailedProviders.map((prov) => (
+                <div key={`err-${prov.platform}`} className="quota-provider quota-provider-error">
+                  <div className="quota-provider-head">
+                    <span className="quota-provider-title">
+                      <span className="quota-provider-name">{prov.label}</span>
+                    </span>
+                  </div>
+                  <div className="quota-mod-err">{prov.error}</div>
+                </div>
+              ))}
               {showClaudeSetupCard && (
                 <div className="quota-provider quota-provider-setup">
                   <div className="quota-provider-head">

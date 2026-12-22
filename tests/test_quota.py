@@ -1451,3 +1451,55 @@ def test_antigravity_transcript_auto_context_and_symlink_safety(
     assert tp_usage["remaining_pct"] is None
 
     assert by_id[symlink_uuid]["token_usage"] is None
+
+
+def test_quota_transient_agy_error_uses_short_retry_ttl(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    calls = {"agy": 0}
+    now = [1000.0]
+
+    def fake_agy() -> dict[str, Any]:
+        calls["agy"] += 1
+        return {
+            "platform": "antigravity",
+            "label": "Antigravity",
+            "available": False,
+            "source": "agy_cli",
+            "updated_at": "2026-12-22T05:00:00Z",
+            "error": "查询 agy usage 超时",
+            "groups": [],
+        }
+
+    def fake_codex() -> dict[str, Any]:
+        return {
+            "platform": "codex",
+            "label": "Codex",
+            "available": False,
+            "source": "codex_sessions",
+            "updated_at": "2026-12-22T05:00:00Z",
+            "error": "未检测到本地 Codex 会话记录",
+            "plan_type": None,
+            "groups": [],
+        }
+
+    monkeypatch.setattr(quota, "fetch_antigravity_quota", fake_agy)
+    monkeypatch.setattr(quota, "fetch_codex_quota", fake_codex)
+    monkeypatch.setattr(quota.time, "monotonic", lambda: now[0])
+    monkeypatch.setenv("CHATROOM_QUOTA_TTL_SECONDS", "60")
+    quota.clear_caches()
+
+    r1 = client.get("/api/quota").json()
+    assert r1["cache_ttl_seconds"] == 10
+    assert calls["agy"] == 1
+
+    # Within 10s stays cached
+    now[0] += 5.0
+    client.get("/api/quota")
+    assert calls["agy"] == 1
+
+    # After 10s retries (instead of waiting 60s)
+    now[0] += 6.0
+    client.get("/api/quota")
+    assert calls["agy"] == 2

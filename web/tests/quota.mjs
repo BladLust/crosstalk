@@ -545,4 +545,66 @@ test("QuotaPanel renders Claude mod Install button, Installed badge, and setup c
   );
   assert.doesNotMatch(emptyNoneHtml, /quota-rings/);
   assert.match(emptyNoneHtml, /暂未检测到平台额度/);
+
+  // Transient Antigravity probe failure surfaces inline error instead of vanishing silently
+  const agyTimeoutHtml = renderToStaticMarkup(
+    React.createElement(QuotaPanel, {
+      snapshot: {
+        fetched_at: "2026-12-22T05:22:00Z",
+        cache_ttl_seconds: 10,
+        providers: [
+          {
+            platform: "antigravity",
+            label: "Antigravity",
+            available: false,
+            source: "agy_cli",
+            updated_at: "2026-12-22T05:22:00Z",
+            error: "查询 agy usage 超时",
+            groups: [],
+          },
+          sampleSnapshot.providers[1],
+        ],
+      },
+      status: "ready",
+      error: null,
+      refreshing: false,
+      isCompact: false,
+      nowMs: now,
+      onRefresh: noop,
+      activePlatforms: ["antigravity", "codex"],
+    })
+  );
+  assert.match(agyTimeoutHtml, /quota-provider-error/);
+  assert.match(agyTimeoutHtml, /查询 agy usage 超时/);
+
+  // Missing agy CLI remains completely hidden (no false error for non-Antigravity users)
+  const noAgyCliHtml = renderToStaticMarkup(
+    React.createElement(QuotaPanel, {
+      snapshot: {
+        fetched_at: "2026-12-22T05:22:00Z",
+        cache_ttl_seconds: 60,
+        providers: [
+          {
+            platform: "antigravity",
+            label: "Antigravity",
+            available: false,
+            source: "agy_cli",
+            updated_at: "2026-12-22T05:22:00Z",
+            error: "未检测到 agy CLI",
+            groups: [],
+          },
+          sampleSnapshot.providers[1],
+        ],
+      },
+      status: "ready",
+      error: null,
+      refreshing: false,
+      isCompact: false,
+      nowMs: now,
+      onRefresh: noop,
+      activePlatforms: ["codex"],
+    })
+  );
+  assert.doesNotMatch(noAgyCliHtml, /quota-provider-error/);
+  assert.doesNotMatch(noAgyCliHtml, /未检测到 agy CLI/);
 });

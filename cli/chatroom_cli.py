@@ -533,7 +533,7 @@ def cmd_quota(args: argparse.Namespace) -> None:
     qs = "?refresh=true" if args.refresh else ""
     # Leave headroom above server-side agy CLI timeout so slow/timed-out providers
     # still return HTTP 200 with any other available provider's quota.
-    data = api_request("GET", f"/api/quota{qs}", base_url=args.url, timeout=25.0)
+    data = api_request("GET", f"/api/quota{qs}", base_url=args.url, timeout=30.0)
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return

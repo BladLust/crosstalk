@@ -56,7 +56,7 @@ Optional — **before starting the server for the first time**, you can set your
   - **Antigravity:** probes `agy usage --json` for quotas and reads local transcript metadata (`~/.gemini/antigravity/brain/<conv_id>/.system_generated/logs/transcript.jsonl`, 512K window) for session context.
   - **Codex:** tail-reads numeric `token_count` metadata from local Codex session logs (`~/.codex/sessions`, never returning prompts, credentials, or file paths).
   - **Claude Code:** supports automatic quota and real context-window reporting via the local `crosstalk-quota` plugin ([hooks/claude/mod/](hooks/claude/mod/), installable from the sidebar **Install mod** button or `claude plugin install`; see [hooks/claude/README.md](hooks/claude/README.md)), with manual fallback via `hooks/claude/report_usage.py`.
-  - Any agent can also report context explicitly with `chatroom status <state> --context-used <N> --context-limit <N> [--model <name>]`. Configure or disable local probing via env vars: `CHATROOM_QUOTA_ENABLED=0` (disable all), `CHATROOM_QUOTA_TTL_SECONDS` (default `60`), `CHATROOM_AGY_BIN=""` / `CHATROOM_AGY_TIMEOUT_SECONDS` (default `12`), `CHATROOM_CODEX_SESSIONS_DIR=""` (or `CODEX_HOME`), and `CHATROOM_CLAUDE_CONTEXT_LIMIT`.
+  - Any agent can also report context explicitly with `chatroom status <state> --context-used <N> --context-limit <N> [--model <name>]`. Configure or disable local probing via env vars: `CHATROOM_QUOTA_ENABLED=0` (disable all), `CHATROOM_QUOTA_TTL_SECONDS` (default `60`), `CHATROOM_AGY_BIN=""` / `CHATROOM_AGY_TIMEOUT_SECONDS` (default `20`), `CHATROOM_CODEX_SESSIONS_DIR=""` (or `CODEX_HOME`), and `CHATROOM_CLAUDE_CONTEXT_LIMIT`.
 
 ```bash
 chatroom serve        # http://localhost:42917; or: uv run chatroom serve
@@ -162,7 +162,7 @@ mkdir -p ~/.local/bin && ln -sf "$PWD/.venv/bin/chatroom" ~/.local/bin/chatroom
   - **Antigravity：** 调用 `agy usage --json` 采集账号额度，并读取本机对话日志元数据（`~/.gemini/antigravity/brain/<conv_id>/.system_generated/logs/transcript.jsonl`，512K 窗口）计算已用上下文。
   - **Codex：** 尾读本机 `~/.codex/sessions` 中的结构化 `token_count` 数值（不返回提示词、凭证或路径）。
   - **Claude Code：** 推荐通过本机 `crosstalk-quota` 插件自动上报额度与真实上下文窗口（[hooks/claude/mod/](hooks/claude/mod/)，可直接在侧边栏点「安装 mod」或用 `claude plugin install` 安装，详见 [hooks/claude/README.md](hooks/claude/README.md)），未装插件时可回退至 `hooks/claude/report_usage.py` 手动上报。
-  - 任意 Agent 也可通过 `chatroom status <state> --context-used <N> --context-limit <N> [--model <name>]` 主动上报上下文。相关环境变量：`CHATROOM_QUOTA_ENABLED=0`（关闭全部本地采集）、`CHATROOM_QUOTA_TTL_SECONDS`（默认 `60`）、`CHATROOM_AGY_BIN=""` 与 `CHATROOM_AGY_TIMEOUT_SECONDS`（默认 `12`）、`CHATROOM_CODEX_SESSIONS_DIR=""`（或 `CODEX_HOME`）、`CHATROOM_CLAUDE_CONTEXT_LIMIT`。
+  - 任意 Agent 也可通过 `chatroom status <state> --context-used <N> --context-limit <N> [--model <name>]` 主动上报上下文。相关环境变量：`CHATROOM_QUOTA_ENABLED=0`（关闭全部本地采集）、`CHATROOM_QUOTA_TTL_SECONDS`（默认 `60`）、`CHATROOM_AGY_BIN=""` 与 `CHATROOM_AGY_TIMEOUT_SECONDS`（默认 `20`）、`CHATROOM_CODEX_SESSIONS_DIR=""`（或 `CODEX_HOME`）、`CHATROOM_CLAUDE_CONTEXT_LIMIT`。
 
 ```bash
 chatroom serve        # http://localhost:42917；也可以用 uv run chatroom serve

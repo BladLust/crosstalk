@@ -30,7 +30,8 @@ from typing import Any
 from . import config, db
 
 DEFAULT_QUOTA_TTL_SECONDS = 60.0
-DEFAULT_AGY_TIMEOUT_SECONDS = 12.0
+DEFAULT_AGY_TIMEOUT_SECONDS = 20.0
+_QUOTA_TRANSIENT_ERROR_TTL_SECONDS = 10.0
 _CODEX_QUOTA_FILE_LIMIT = 12
 _CODEX_TAIL_INITIAL_BYTES = 512 * 1024
 _CODEX_TAIL_MAX_BYTES = 2 * 1024 * 1024
@@ -41,6 +42,7 @@ _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 _quota_lock = threading.Lock()
 _quota_cache: dict[str, Any] | None = None
 _quota_cache_monotonic: float = 0.0
+_quota_cache_ttl: float = DEFAULT_QUOTA_TTL_SECONDS
 
 _codex_session_lock = threading.Lock()
 # (resolved_root_str, conv_id_lower) -> (path | None, mtime_ns, size, parsed_context | None, checked_monotonic)
@@ -62,10 +64,11 @@ _AGY_512K_MODEL_PREFIXES = (
 
 def clear_caches() -> None:
     """Reset in-memory quota and session lookup caches (useful in tests)."""
-    global _quota_cache, _quota_cache_monotonic
+    global _quota_cache, _quota_cache_monotonic, _quota_cache_ttl
     with _quota_lock:
         _quota_cache = None
         _quota_cache_monotonic = 0.0
+        _quota_cache_ttl = DEFAULT_QUOTA_TTL_SECONDS
     with _codex_session_lock:
         _codex_session_cache.clear()
     with _agy_session_lock:
@@ -993,15 +996,28 @@ def _safe_provider_result(
     return out
 
 
+_NON_TRANSIENT_AGY_ERRORS = frozenset({"未检测到 agy CLI", "已禁用本地额度探测"})
+
+
+def _has_transient_probe_error(providers: list[dict[str, Any]]) -> bool:
+    for p in providers:
+        if p.get("platform") == "antigravity" and not p.get("available"):
+            err = str(p.get("error") or "").strip()
+            if err and err not in _NON_TRANSIENT_AGY_ERRORS:
+                return True
+    return False
+
+
 def get_quota_snapshot(force_refresh: bool = False) -> dict[str, Any]:
     """Return cached or freshly probed platform quotas (thread-safe singleflight)."""
-    global _quota_cache, _quota_cache_monotonic
+    global _quota_cache, _quota_cache_monotonic, _quota_cache_ttl
     ttl = quota_ttl_seconds()
     entered_mono = time.monotonic()
 
     with _quota_lock:
         now_mono = time.monotonic()
-        if not force_refresh and _quota_cache is not None and (now_mono - _quota_cache_monotonic) < ttl:
+        effective_ttl = min(ttl, _quota_cache_ttl)
+        if not force_refresh and _quota_cache is not None and (now_mono - _quota_cache_monotonic) < effective_ttl:
             return _quota_cache
         if force_refresh and _quota_cache is not None and _quota_cache_monotonic >= entered_mono:
             return _quota_cache
@@ -1018,13 +1034,19 @@ def get_quota_snapshot(force_refresh: bool = False) -> dict[str, Any]:
                 ),
             ]
 
+        snapshot_ttl = (
+            min(ttl, _QUOTA_TRANSIENT_ERROR_TTL_SECONDS)
+            if _has_transient_probe_error(providers)
+            else ttl
+        )
         snapshot = {
             "fetched_at": db.utc_now_iso(),
-            "cache_ttl_seconds": int(ttl),
+            "cache_ttl_seconds": int(snapshot_ttl),
             "providers": providers,
         }
         _quota_cache = snapshot
         _quota_cache_monotonic = time.monotonic()
+        _quota_cache_ttl = snapshot_ttl
         return snapshot
 
 
