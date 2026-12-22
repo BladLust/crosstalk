@@ -225,7 +225,6 @@ export const App: React.FC = () => {
   const searchOpenRef = useRef(searchOpen);
   searchOpenRef.current = searchOpen;
   const searchTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const reportsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const updatesTriggerRef = useRef<HTMLButtonElement | null>(null);
   const activeSearchTriggerRef = useRef<HTMLButtonElement | null>(null);
   const quotaAbortRef = useRef<AbortController | null>(null);
@@ -1956,8 +1955,7 @@ export const App: React.FC = () => {
   };
 
   const openSearch = useCallback((tab: SearchTab, trigger?: HTMLButtonElement | null) => {
-    activeSearchTriggerRef.current =
-      trigger || (tab === "file" ? reportsTriggerRef.current : searchTriggerRef.current);
+    activeSearchTriggerRef.current = trigger || searchTriggerRef.current;
     setSearchInitialTab(tab);
     setSearchOpen(true);
   }, []);
@@ -2434,17 +2432,6 @@ export const App: React.FC = () => {
                     <line x1="21" y1="21" x2="16.65" y2="16.65" />
                   </svg>
                   <span>{tr(lang, "搜索", "Search")}</span>
-                </button>
-              )}
-              {roomDetail && (
-                <button
-                  ref={reportsTriggerRef}
-                  type="button"
-                  className="btn-ghost-xs"
-                  onClick={() => openSearch("file", reportsTriggerRef.current)}
-                  title={tr(lang, "查看 Agent 在本房间发过的全部报告汇总", "View all reports shared by agents in this room")}
-                >
-                  {tr(lang, "报告汇总", "Reports")}
                 </button>
               )}
               {roomDetail && (

@@ -11,6 +11,7 @@ const server = await createServer({
 });
 const {
   BOTTOM_STICKY_THRESHOLD_PX,
+  computeJumpWindow,
   countRefreshNewMessages,
   decideResizeReaction,
   decideTailArrivalAction,
@@ -361,4 +362,37 @@ test("shouldReleaseBottomOnGapLoad only releases follow mode when new history is
     }),
     false
   );
+});
+
+test("mergeMessagesBySeq prepends older history without overwriting live SSE messages", () => {
+  const makeMsg = (seq, text) => ({
+    id: seq,
+    room_id: 1,
+    seq,
+    kind: "text",
+    sender_role: "agent",
+    verified_human: false,
+    sender_conv_id: "conv-1",
+    sender_handle: "Opus",
+    text_body: text,
+    file_refs: [],
+    media_items: [],
+    mentions: {},
+    acks: [],
+    created_at: "2026-12-20T00:00:00Z",
+  });
+  const existing = [makeMsg(201, "live 201"), makeMsg(202, "live 202 updated")];
+  const incoming = [makeMsg(1, "old 1"), makeMsg(200, "old 200"), makeMsg(202, "stale 202")];
+  const merged = mergeMessagesBySeq(existing, incoming);
+  assert.deepEqual(
+    merged.map((m) => m.seq),
+    [1, 200, 201, 202]
+  );
+  assert.equal(merged[3].text_body, "live 202 updated");
+});
+
+test("computeJumpWindow centers around arbitrary historical seq in a single request", () => {
+  assert.deepEqual(computeJumpWindow(1), { since: 0, before: 32, limit: 32 });
+  assert.deepEqual(computeJumpWindow(500), { since: 469, before: 531, limit: 62 });
+  assert.deepEqual(computeJumpWindow(2201, 20), { since: 2180, before: 2222, limit: 42 });
 });
