@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { tr, useLanguage, type Language } from "../i18n";
 import type { AppSettings, AuthStatus } from "../types";
+import { isEscapeDismissKey } from "./PasswordPromptModal";
 
 interface Props {
   open: boolean;
@@ -30,6 +31,21 @@ export const SettingsModal: React.FC<Props> = ({
   const lang = useLanguage();
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isEscapeDismissKey(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open]);
 
   if (!open) return null;
 
@@ -75,7 +91,13 @@ export const SettingsModal: React.FC<Props> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label={tr(lang, "聊天室设置", "Settings")}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <div>
             <h2>{tr(lang, "聊天室设置", "Settings")}</h2>

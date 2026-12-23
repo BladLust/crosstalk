@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { AuthModal } from "./components/AuthModal";
+import { PasswordPromptModal } from "./components/PasswordPromptModal";
 import { BoardBar } from "./components/BoardBar";
 import { handleColor, MessageItem, setHumanHandle } from "./components/MessageItem";
 import { QuotaPanel } from "./components/QuotaPanel";
@@ -1786,10 +1787,22 @@ export const App: React.FC = () => {
    * macOS passcode auth NEVER falsely opens the password fallback modal.
    */
   const openPasswordFallback = (note: string | null = null) => {
+    textareaRef.current?.blur();
+    setMentionQuery(null);
+    setSendError(null);
     setSendPassword("");
     setPwPromptNote(note);
     setPwPromptOpen(true);
   };
+
+  const closePasswordPrompt = useCallback(() => {
+    setPwPromptOpen(false);
+    setSendPassword("");
+    setPwPromptNote(null);
+    setSendError(null);
+    ignoreEnterUntilRef.current = Date.now() + 200;
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, []);
 
   const handleTouchIdSend = async () => {
     if (!hasContent || overHardLimit || sending || authInFlightRef.current) return;
@@ -2930,50 +2943,20 @@ export const App: React.FC = () => {
       />
 
       {/* Per-message Password Fallback Modal (Zero Cookie) */}
-      {pwPromptOpen && (
-        <div className="modal-backdrop" onClick={() => setPwPromptOpen(false)}>
-          <form
-            className="modal-panel modal-sm"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handlePasswordSendSubmit}
-          >
-            <div className="modal-header">
-              <h2>{tr(lang, `验证 ${humanName} 密码发送`, `Verify ${humanName} Password`)}</h2>
-              <button type="button" className="btn-ghost-xs" onClick={() => setPwPromptOpen(false)}>
-                {tr(lang, "取消", "Cancel")}
-              </button>
-            </div>
-            <p className="muted-sm">
-              {pwPromptNote ||
-                tr(lang, "本次验证仅用于发送当前消息，不保存任何 Cookie。", "Used only for this message; no cookies are saved.")}
-            </p>
-            <input
-              type="text"
-              name="username"
-              autoComplete="username"
-              value={humanName}
-              readOnly
-              hidden
-            />
-            <input
-              type="password"
-              name="password"
-              autoComplete="current-password"
-              placeholder={tr(lang, `输入 ${humanName} 密码（支持钥匙串指纹填充）`, `Enter ${humanName} password (Keychain supported)`)}
-              value={sendPassword}
-              onChange={(e) => setSendPassword(e.target.value)}
-              className="input-md"
-              autoFocus
-              required
-            />
-            <div className="row-gap end">
-              <button type="submit" className="btn-primary" disabled={sending || !sendPassword}>
-                {sending ? tr(lang, "验证中…", "Verifying…") : tr(lang, "确认发送", "Send")}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      <PasswordPromptModal
+        open={pwPromptOpen}
+        humanName={humanName}
+        note={pwPromptNote}
+        password={sendPassword}
+        sending={sending}
+        error={sendError}
+        onPasswordChange={(val) => {
+          setSendPassword(val);
+          if (sendError) setSendError(null);
+        }}
+        onSubmit={handlePasswordSendSubmit}
+        onClose={closePasswordPrompt}
+      />
 
       <AuthModal
         open={authModalOpen}

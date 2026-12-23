@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { tr, useLanguage } from "../i18n";
 import type { AuthStatus } from "../types";
@@ -7,6 +7,7 @@ import {
   prepareCreationOptions,
   serializeRegistrationCredential,
 } from "../webauthn";
+import { isEscapeDismissKey } from "./PasswordPromptModal";
 
 interface Props {
   open: boolean;
@@ -32,8 +33,25 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
-  if (!open || !authStatus) return null;
+  const isVisible = open && Boolean(authStatus);
+
+  useEffect(() => {
+    if (!isVisible) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isEscapeDismissKey(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [isVisible]);
+
+  if (!isVisible || !authStatus) return null;
   const humanName = authStatus.human_handle || "Human";
 
   const isLocalhost = window.location.hostname === "localhost";
@@ -174,7 +192,13 @@ export const AuthModal: React.FC<Props> = ({ open, authStatus, onClose, onUpdate
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label={tr(lang, `${humanName} 身份安全设置`, `${humanName} Security`)}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <div>
             <h2>{tr(lang, `${humanName} 身份安全设置`, `${humanName} Security`)}</h2>
