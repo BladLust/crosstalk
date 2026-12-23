@@ -1,7 +1,15 @@
 .document { max-width: 1000px; margin: 0 auto; min-height: 100%; background: var(--surface); padding: env(safe-area-inset-top, 0px) clamp(14px, 4.5vw, 64px) calc(56px + env(safe-area-inset-bottom, 0px)); }
 .document header { display: flex; align-items: center; gap: 12px; padding: 14px 0; justify-content: space-between; color: var(--text-muted); border-bottom: 1px solid var(--border); }
 .document header strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.document header .document-header-meta { display: flex; align-items: center; gap: 12px; flex: none; }
+.document header .document-word-count { font-size: 13px; font-variant-numeric: tabular-nums; padding: 2px 9px; border-radius: 999px; background: var(--surface-2); color: var(--text-muted); border: 1px solid var(--border); white-space: nowrap; transition: color 0.15s ease, border-color 0.15s ease; }
+.document header .document-word-count:hover { color: var(--text); border-color: var(--text-muted); }
 .document header a { flex: none; }
+@media (max-width: 520px) {
+  .document header { flex-wrap: wrap; row-gap: 6px; }
+  .document header strong { flex: 1 1 100%; }
+  .document header .document-header-meta { width: 100%; justify-content: space-between; }
+}
 .document a { color: var(--accent); text-underline-offset: 3px; }
 .document article { font-size: 16px; overflow-wrap: anywhere; line-height: 1.75; }
 .document :is(h1,h2,h3,h4) { line-height: 1.35; margin: 1.6em 0 .6em; }
