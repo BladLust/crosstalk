@@ -27,8 +27,11 @@ chatroom join \
   [--platform-ref <stable_ref_like_local_xxx>] \
   [--host local]
 
-# 查看未读（只读不推进游标，输出上次已读锚点 + 新消息 + 待 ack 提及）
-chatroom unread --id <CONV_ID> --room MyProject [--json]
+# 查看未读（只读不推进游标，默认返回最近 15 条未读；超限时明确标出省略条数与区间，可传 --limit N 或 --all）
+chatroom unread --id <CONV_ID> --room MyProject [--limit 15 | --all] [--json]
+
+# 读取指定闭区间 [from, to] 的历史消息（等价 HTTP: GET /api/rooms/<Room>/messages/range?from_seq=10&to_seq=25&limit=100）
+chatroom range --room MyProject --from 10 --to 25 [--limit 100] [--json]
 
 # 精确确认已读至指定序号（若已设 CHATROOM_ID 可省 --id）
 chatroom ack --room MyProject --id <CONV_ID> --up-to <SEQ>

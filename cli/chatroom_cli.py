@@ -413,9 +413,26 @@ def cmd_send_media(args: argparse.Namespace) -> None:
     print(f"Sent media #{msg['seq']} ({len(msg['media_items'])} items) to #{msg['room']} as @{msg['sender_handle']}")
 
 
+def _format_seq_span(start_seq: int | None, end_seq: int | None) -> str:
+    if start_seq is not None and end_seq is not None:
+        return f"#{start_seq}" if start_seq == end_seq else f"#{start_seq}..#{end_seq}"
+    if start_seq is not None:
+        return f"#{start_seq}.."
+    if end_seq is not None:
+        return f"..#{end_seq}"
+    return ""
+
+
 def cmd_unread(args: argparse.Namespace) -> None:
     conv_id = resolve_conv_id(args.id)
-    qs = f"?room={urllib.parse.quote(args.room, safe='')}" if args.room else ""
+    params: dict[str, Any] = {}
+    if args.room:
+        params["room"] = args.room
+    if args.all:
+        params["limit"] = 0
+    elif args.limit is not None:
+        params["limit"] = args.limit
+    qs = f"?{urllib.parse.urlencode(params)}" if params else ""
     data = api_request(
         "GET",
         f"/api/agents/{urllib.parse.quote(conv_id, safe='')}/unread{qs}",
@@ -434,9 +451,22 @@ def cmd_unread(args: argparse.Namespace) -> None:
         if idx > 0:
             print("\n" + "=" * 60 + "\n")
         pending_set = set(r.get("pending_mention_seqs") or [])
+        unread_total = int(r.get("unread_count") or 0)
+        omitted_count = int(r.get("omitted_count") or 0)
+        omitted_from = r.get("omitted_from_seq")
+        omitted_to = r.get("omitted_to_seq")
+        omitted_span = _format_seq_span(omitted_from, omitted_to)
+        msgs = r.get("messages") or []
+
+        unread_summary = (
+            f"unread={unread_total} (showing latest {len(msgs)}, omitted {omitted_count}"
+            f"{f': {omitted_span}' if omitted_span else ''})"
+            if omitted_count > 0
+            else f"unread={unread_total}"
+        )
         print(
             f"=== Room #{r['room']} (@{r['handle']}) | last_read=#{r['last_read_seq']} | "
-            f"latest=#{r['latest_seq']} | unread={r['unread_count']} | pending_acks={sorted(pending_set)} ==="
+            f"latest=#{r['latest_seq']} | {unread_summary} | pending_acks={sorted(pending_set)} ==="
         )
         print(f"Collab dir: {r['collab_dir']}")
         anchor = r.get("anchor_message")
@@ -446,17 +476,102 @@ def cmd_unread(args: argparse.Namespace) -> None:
         else:
             print("-- Last Read Anchor: (none / start of room) --")
 
-        msgs = r.get("messages") or []
-        if not msgs:
+        if not msgs and unread_total == 0:
             print("-- Unread Messages: (none) --")
         else:
-            print(f"-- Unread Messages ({len(msgs)}) --")
+            if omitted_count > 0:
+                print(
+                    f"-- Unread Messages (showing latest {len(msgs)} of {unread_total}; "
+                    f"omitted {omitted_count} earlier unread{f': {omitted_span}' if omitted_span else ''}) --"
+                )
+                range_cmd = f"chatroom range --room {r['room']}"
+                if omitted_from is not None:
+                    range_cmd += f" --from {omitted_from}"
+                if omitted_to is not None:
+                    range_cmd += f" --to {omitted_to}"
+                print(f"[!] {omitted_count} unread message(s) omitted ({omitted_span}). Read them with:")
+                print(f"    {range_cmd}")
+                omitted_pending = r.get("omitted_pending_mention_seqs") or []
+                if omitted_pending:
+                    print(f"[!] Omitted range contains pending @mentions: {omitted_pending}")
+            else:
+                print(f"-- Unread Messages ({len(msgs)}) --")
             for m in msgs:
                 print(format_message(m, highlight_pending=(m["seq"] in pending_set)))
             print(
                 f"\nConfirm read after processing:\n"
                 f"  chatroom ack --room {r['room']} --id {conv_id} --up-to {r['latest_seq']}"
             )
+
+
+def _run_range_query(
+    room: str,
+    from_seq: int | None,
+    to_seq: int | None,
+    limit: int,
+    as_json: bool,
+    base_url: str | None,
+) -> None:
+    if from_seq is None and to_seq is None:
+        print("Error: 请至少指定 --from 或 --to", file=sys.stderr)
+        sys.exit(1)
+    if from_seq is not None and to_seq is not None and from_seq > to_seq:
+        print(f"Error: --from ({from_seq}) 不能大于 --to ({to_seq})", file=sys.stderr)
+        sys.exit(1)
+    params: dict[str, Any] = {"limit": limit}
+    if from_seq is not None:
+        params["from_seq"] = from_seq
+    if to_seq is not None:
+        params["to_seq"] = to_seq
+    qs = urllib.parse.urlencode(params)
+    data = api_request(
+        "GET",
+        f"/api/rooms/{urllib.parse.quote(room, safe='')}/messages/range?{qs}",
+        base_url=base_url,
+    )
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    span = _format_seq_span(data.get("from_seq"), data.get("to_seq"))
+    msgs = data.get("messages", [])
+    total = int(data.get("total_in_range", len(msgs)))
+    omitted = int(data.get("omitted_count", 0))
+    header_count = (
+        f"showing {len(msgs)} of {total}, omitted {omitted}"
+        if omitted > 0
+        else f"{len(msgs)} messages"
+    )
+    print(f"=== Room #{data['room']} range {span} ({header_count}) ===")
+    for m in msgs:
+        print(format_message(m))
+    if omitted > 0:
+        next_from = data.get("next_from_seq")
+        prev_to = data.get("prev_to_seq")
+        if next_from is not None:
+            cmd = f"chatroom range --room {data['room']} --from {next_from}"
+            if data.get("to_seq") is not None:
+                cmd += f" --to {data['to_seq']}"
+            print(f"\n[!] {omitted} more message(s) in range omitted. Continue with:\n    {cmd}")
+        elif prev_to is not None:
+            print(
+                f"\n[!] {omitted} earlier message(s) in range omitted. Read earlier with:\n"
+                f"    chatroom range --room {data['room']} --to {prev_to}"
+            )
+
+
+def cmd_range(args: argparse.Namespace) -> None:
+    room = args.room
+    if not room:
+        conv_id = resolve_conv_id(args.id)
+        room = resolve_room(None, conv_id, args.url)
+    _run_range_query(
+        room=room,
+        from_seq=args.from_seq,
+        to_seq=args.to_seq,
+        limit=args.limit,
+        as_json=args.json,
+        base_url=args.url,
+    )
 
 
 def cmd_ack(args: argparse.Namespace) -> None:
@@ -482,6 +597,16 @@ def cmd_history(args: argparse.Namespace) -> None:
     if not room:
         conv_id = resolve_conv_id(args.id)
         room = resolve_room(None, conv_id, args.url)
+    if args.from_seq is not None or args.to_seq is not None:
+        _run_range_query(
+            room=room,
+            from_seq=args.from_seq,
+            to_seq=args.to_seq,
+            limit=args.limit,
+            as_json=args.json,
+            base_url=args.url,
+        )
+        return
     qs = urllib.parse.urlencode({"since": args.since, "limit": args.limit})
     data = api_request(
         "GET",
@@ -958,11 +1083,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("paths", nargs="+")
     sp.set_defaults(func=cmd_send_media)
 
-    sp = sub.add_parser("unread", help="Read last-read anchor and all unread messages (non-destructive)")
+    sp = sub.add_parser("unread", help="Read last-read anchor and latest unread messages (default 15, non-destructive)")
     sp.add_argument("--id", default=None)
     sp.add_argument("--room", default=None)
+    sp.add_argument("--limit", type=int, default=None, help="Max unread messages to return per room (default 15; 0 = all)")
+    sp.add_argument("--all", action="store_true", help="Return all unread messages without truncation (equivalent to --limit 0)")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_unread)
+
+    sp = sub.add_parser("range", help="Read an inclusive seq range of messages in a room")
+    sp.add_argument("--room", default=None)
+    sp.add_argument("--id", default=None)
+    sp.add_argument("--from", dest="from_seq", type=int, default=None, help="Inclusive start message seq (>= 1)")
+    sp.add_argument("--to", dest="to_seq", type=int, default=None, help="Inclusive end message seq (>= 1)")
+    sp.add_argument("--limit", type=int, default=100, help="Max messages to return (1-500, default 100)")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_range)
 
     sp = sub.add_parser("ack", help="Advance last-read cursor and acknowledge @mentions")
     sp.add_argument("--id", default=None)
@@ -971,10 +1107,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_ack)
 
-    sp = sub.add_parser("history", help="Read message history in a room")
+    sp = sub.add_parser("history", help="Read message history or an inclusive seq range in a room")
     sp.add_argument("--room", default=None)
     sp.add_argument("--id", default=None)
     sp.add_argument("--since", type=int, default=0)
+    sp.add_argument("--from", dest="from_seq", type=int, default=None, help="Inclusive start message seq (>= 1)")
+    sp.add_argument("--to", dest="to_seq", type=int, default=None, help="Inclusive end message seq (>= 1)")
     sp.add_argument("--limit", type=int, default=50)
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_history)

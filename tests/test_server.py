@@ -508,3 +508,130 @@ def test_settings_language_preference(client: TestClient):
     assert res_zh.status_code == 200
     assert res_zh.json()["language"] == "zh"
 
+
+def test_unread_default_limit_and_omitted_metadata(client: TestClient):
+    client.post(
+        "/api/rooms/General/join",
+        json={"conv_id": "conv-sender", "handle": "Sender", "platform": "codex"},
+    )
+    client.post(
+        "/api/rooms/General/join",
+        json={"conv_id": "conv-reader", "handle": "Reader", "platform": "antigravity"},
+    )
+
+    # Post 15 messages: exact boundary should NOT omit anything
+    for i in range(1, 16):
+        body = f"@Reader msg {i}" if i in (3, 15) else f"msg {i}"
+        r = client.post(
+            "/api/rooms/General/messages",
+            json={"conv_id": "conv-sender", "kind": "text", "text_body": body},
+        )
+        assert r.status_code == 200
+
+    u15 = client.get("/api/agents/conv-reader/unread?room=General").json()["rooms"][0]
+    assert u15["unread_count"] == 15
+    assert u15["returned_count"] == 15
+    assert u15["omitted_count"] == 0
+    assert u15["omitted_from_seq"] is None
+    assert u15["omitted_to_seq"] is None
+    assert u15["omitted_pending_mention_seqs"] == []
+    assert u15["truncated"] is False
+    assert u15["limit"] == 15
+    assert [m["seq"] for m in u15["messages"]] == list(range(1, 16))
+
+    # Post 7 more messages (total 22 unread): default limit=15 keeps latest #8..#22, omits #1..#7
+    for i in range(16, 23):
+        body = f"@Reader msg {i}" if i == 20 else f"msg {i}"
+        assert (
+            client.post(
+                "/api/rooms/General/messages",
+                json={"conv_id": "conv-sender", "kind": "text", "text_body": body},
+            ).status_code
+            == 200
+        )
+
+    u22 = client.get("/api/agents/conv-reader/unread?room=General").json()["rooms"][0]
+    assert u22["unread_count"] == 22
+    assert u22["returned_count"] == 15
+    assert u22["omitted_count"] == 7
+    assert u22["omitted_from_seq"] == 1
+    assert u22["omitted_to_seq"] == 7
+    assert u22["truncated"] is True
+    assert u22["limit"] == 15
+    assert [m["seq"] for m in u22["messages"]] == list(range(8, 23))
+    # Mention #3 was omitted, while #15 and #20 are visible
+    assert u22["pending_mention_seqs"] == [3, 15, 20]
+    assert u22["omitted_pending_mention_seqs"] == [3]
+
+    # Explicit limit=5 returns latest 5 (#18..#22) and omits #1..#17
+    u5 = client.get("/api/agents/conv-reader/unread?room=General&limit=5").json()["rooms"][0]
+    assert u5["unread_count"] == 22
+    assert u5["returned_count"] == 5
+    assert u5["omitted_count"] == 17
+    assert u5["omitted_from_seq"] == 1
+    assert u5["omitted_to_seq"] == 17
+    assert u5["omitted_pending_mention_seqs"] == [3, 15]
+    assert [m["seq"] for m in u5["messages"]] == [18, 19, 20, 21, 22]
+
+    # limit=0 returns all unread without omission
+    u_all = client.get("/api/agents/conv-reader/unread?room=General&limit=0").json()["rooms"][0]
+    assert u_all["unread_count"] == 22
+    assert u_all["returned_count"] == 22
+    assert u_all["omitted_count"] == 0
+    assert u_all["truncated"] is False
+    assert [m["seq"] for m in u_all["messages"]] == list(range(1, 23))
+
+
+def test_messages_range_api(client: TestClient):
+    client.post(
+        "/api/rooms/General/join",
+        json={"conv_id": "conv-range-bot", "handle": "RangeBot", "platform": "codex"},
+    )
+    for i in range(1, 21):
+        assert (
+            client.post(
+                "/api/rooms/General/messages",
+                json={"conv_id": "conv-range-bot", "kind": "text", "text_body": f"entry {i}"},
+            ).status_code
+            == 200
+        )
+
+    # Closed inclusive range via from_seq/to_seq
+    r1 = client.get("/api/rooms/General/messages/range?from_seq=5&to_seq=10").json()
+    assert r1["room"] == "General"
+    assert r1["from_seq"] == 5
+    assert r1["to_seq"] == 10
+    assert r1["total_in_range"] == 6
+    assert r1["returned_count"] == 6
+    assert r1["omitted_count"] == 0
+    assert r1["truncated"] is False
+    assert r1["next_from_seq"] is None
+    assert [m["seq"] for m in r1["messages"]] == [5, 6, 7, 8, 9, 10]
+
+    # Alias parameters `from` & `to` + pagination limit
+    r2 = client.get("/api/rooms/General/messages/range?from=3&to=12&limit=4").json()
+    assert r2["total_in_range"] == 10
+    assert r2["returned_count"] == 4
+    assert r2["omitted_count"] == 6
+    assert r2["truncated"] is True
+    assert r2["next_from_seq"] == 7
+    assert [m["seq"] for m in r2["messages"]] == [3, 4, 5, 6]
+
+    # Open-ended `from_seq` only
+    r3 = client.get("/api/rooms/General/messages/range?from_seq=18").json()
+    assert [m["seq"] for m in r3["messages"]] == [18, 19, 20]
+    assert r3["omitted_count"] == 0
+
+    # Open-ended `to_seq` only with limit (returns latest messages <= to_seq in ascending order)
+    r4 = client.get("/api/rooms/General/messages/range?to_seq=10&limit=3").json()
+    assert [m["seq"] for m in r4["messages"]] == [8, 9, 10]
+    assert r4["total_in_range"] == 10
+    assert r4["omitted_count"] == 7
+    assert r4["prev_to_seq"] == 7
+
+    # Validation errors
+    assert client.get("/api/rooms/General/messages/range").status_code == 400
+    assert client.get("/api/rooms/General/messages/range?from_seq=10&to_seq=5").status_code == 400
+    assert client.get("/api/rooms/NoSuchRoom/messages/range?from_seq=1&to_seq=5").status_code == 404
+
+

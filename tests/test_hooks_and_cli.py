@@ -326,6 +326,44 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
         assert alarm(*signal)["matched"] == [named["id"]]
         assert alarm(*signal)["duplicate"]
         assert alarm("list", *owner)["alarms"] == []
+
+        # Exercise unread default truncation (15) and `chatroom range` / `history --from --to`
+        assert _run_cli(["ack", "--room", "General", "--id", "agy-chatmod-1", "--up-to", "4"], base_url).returncode == 0
+        # Send 20 more messages (#5..#24) with an early mention in #6
+        for idx in range(5, 25):
+            text = f"@ChatMod early ping #{idx}" if idx == 6 else f"batch msg #{idx}"
+            res = _run_cli(["send", "--room", "General", "--id", "codex-astra-1", text], base_url)
+            assert res.returncode == 0, res.stderr
+
+        unread_trunc = _run_cli(["unread", "--id", "agy-chatmod-1", "--room", "General"], base_url)
+        assert unread_trunc.returncode == 0, unread_trunc.stderr
+        assert "omitted 5" in unread_trunc.stdout
+        assert "#5..#9" in unread_trunc.stdout
+        assert "chatroom range --room General --from 5 --to 9" in unread_trunc.stdout
+        assert "pending @mentions: [6]" in unread_trunc.stdout
+        assert "batch msg #10" in unread_trunc.stdout
+        assert "batch msg #24" in unread_trunc.stdout
+        assert "batch msg #5" not in unread_trunc.stdout
+
+        # Read omitted range via `chatroom range`
+        rng = _run_cli(["range", "--room", "General", "--from", "5", "--to", "9", "--json"], base_url)
+        assert rng.returncode == 0, rng.stderr
+        rng_data = json.loads(rng.stdout)
+        assert [m["seq"] for m in rng_data["messages"]] == [5, 6, 7, 8, 9]
+        assert rng_data["omitted_count"] == 0
+
+        # `chatroom history --from --to` also delegates to range API
+        hist_rng = _run_cli(["history", "--room", "General", "--from", "6", "--to", "8", "--json"], base_url)
+        assert hist_rng.returncode == 0, hist_rng.stderr
+        assert [m["seq"] for m in json.loads(hist_rng.stdout)["messages"]] == [6, 7, 8]
+
+        # `chatroom unread --all` returns all 20 unread messages without omission
+        unread_all = _run_cli(["unread", "--id", "agy-chatmod-1", "--room", "General", "--all", "--json"], base_url)
+        assert unread_all.returncode == 0, unread_all.stderr
+        r_all = json.loads(unread_all.stdout)["rooms"][0]
+        assert r_all["unread_count"] == 20
+        assert r_all["omitted_count"] == 0
+        assert len(r_all["messages"]) == 20
     finally:
         srv.terminate()
         try:

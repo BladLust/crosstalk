@@ -30,6 +30,7 @@ ROOM_SLUG_RE = config.ROOM_SLUG_RE
 HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 BOARD_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
 MAX_CONTEXT_TOKENS = (1 << 63) - 1  # SQLite signed INT64 max
+DEFAULT_UNREAD_LIMIT = 15
 
 
 def _sanitize_json_value(val: Any) -> Any:
@@ -1614,11 +1615,16 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/api/agents/{conv_id}/unread")
-    async def get_agent_unread(conv_id: str, request: Request, room: str | None = None) -> dict[str, Any]:
+    async def get_agent_unread(
+        conv_id: str,
+        request: Request,
+        room: str | None = None,
+        limit: int = Query(default=DEFAULT_UNREAD_LIMIT, ge=0, le=500),
+    ) -> dict[str, Any]:
         await request.app.state.alarms.before_read(conv_id)
-        return await asyncio.to_thread(read_unread, conv_id, room)
+        return await asyncio.to_thread(read_unread, conv_id, room, limit)
 
-    def read_unread(conv_id: str, room: str | None) -> dict[str, Any]:
+    def read_unread(conv_id: str, room: str | None, limit: int = DEFAULT_UNREAD_LIMIT) -> dict[str, Any]:
         with db.db_session() as conn:
             agent_row = conn.execute("SELECT * FROM agents WHERE conv_id = ?", (conv_id,)).fetchone()
             if agent_row is None:
@@ -1665,10 +1671,52 @@ def create_app() -> FastAPI:
                 )
                 anchor_msg = db.serialize_message(conn, anchor_row) if anchor_row else None
 
-                unread_rows = conn.execute(
-                    "SELECT * FROM messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC",
-                    (rid, last_read),
-                ).fetchall()
+                total_unread = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM messages WHERE room_id = ? AND seq > ?",
+                        (rid, last_read),
+                    ).fetchone()["c"]
+                )
+                if limit == 0 or total_unread <= limit:
+                    unread_rows = conn.execute(
+                        "SELECT * FROM messages WHERE room_id = ? AND seq > ? ORDER BY seq ASC",
+                        (rid, last_read),
+                    ).fetchall()
+                    omitted_count = 0
+                    omitted_from_seq: int | None = None
+                    omitted_to_seq: int | None = None
+                else:
+                    unread_rows = conn.execute(
+                        """
+                        SELECT * FROM (
+                            SELECT * FROM messages
+                            WHERE room_id = ? AND seq > ?
+                            ORDER BY seq DESC
+                            LIMIT ?
+                        ) sub ORDER BY seq ASC
+                        """,
+                        (rid, last_read, limit),
+                    ).fetchall()
+                    first_shown_seq = int(unread_rows[0]["seq"])
+                    omitted_bounds = conn.execute(
+                        """
+                        SELECT COUNT(*) AS c, MIN(seq) AS min_seq, MAX(seq) AS max_seq
+                        FROM messages
+                        WHERE room_id = ? AND seq > ? AND seq < ?
+                        """,
+                        (rid, last_read, first_shown_seq),
+                    ).fetchone()
+                    omitted_count = int(omitted_bounds["c"])
+                    omitted_from_seq = (
+                        int(omitted_bounds["min_seq"])
+                        if omitted_bounds["min_seq"] is not None
+                        else None
+                    )
+                    omitted_to_seq = (
+                        int(omitted_bounds["max_seq"])
+                        if omitted_bounds["max_seq"] is not None
+                        else None
+                    )
                 unread_msgs = [db.serialize_message(conn, ur) for ur in unread_rows]
 
                 latest_row = conn.execute(
@@ -1686,6 +1734,17 @@ def create_app() -> FastAPI:
                     (rid, conv_id),
                 ).fetchall()
                 pending_seqs = [int(x["message_seq"]) for x in pending_ack_rows]
+                omitted_pending_seqs = (
+                    [
+                        s
+                        for s in pending_seqs
+                        if omitted_from_seq is not None
+                        and omitted_to_seq is not None
+                        and omitted_from_seq <= s <= omitted_to_seq
+                    ]
+                    if omitted_count > 0
+                    else []
+                )
 
                 room_entries.append(
                     {
@@ -1694,7 +1753,14 @@ def create_app() -> FastAPI:
                         "handle": m["handle"],
                         "last_read_seq": last_read,
                         "latest_seq": latest_seq,
-                        "unread_count": len(unread_msgs),
+                        "unread_count": total_unread,
+                        "returned_count": len(unread_msgs),
+                        "omitted_count": omitted_count,
+                        "omitted_from_seq": omitted_from_seq,
+                        "omitted_to_seq": omitted_to_seq,
+                        "omitted_pending_mention_seqs": omitted_pending_seqs,
+                        "truncated": omitted_count > 0,
+                        "limit": limit,
                         "anchor_message": anchor_msg,
                         "pending_mention_seqs": pending_seqs,
                         "messages": unread_msgs,
@@ -1712,6 +1778,104 @@ def create_app() -> FastAPI:
         }
 
     # ---- Messages & Ack ----
+
+    @app.get("/api/rooms/{slug}/messages/range")
+    def list_messages_range(
+        slug: str,
+        from_seq: int | None = Query(default=None, ge=1),
+        to_seq: int | None = Query(default=None, ge=1),
+        from_alias: int | None = Query(default=None, alias="from", ge=1),
+        to_alias: int | None = Query(default=None, alias="to", ge=1),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        start = from_seq if from_seq is not None else from_alias
+        end = to_seq if to_seq is not None else to_alias
+        if start is None and end is None:
+            raise HTTPException(
+                status_code=400,
+                detail="请至少指定 from_seq/from 或 to_seq/to 中的一个范围边界",
+            )
+        if start is not None and end is not None and start > end:
+            raise HTTPException(
+                status_code=400,
+                detail=f"无效的消息区间: from_seq ({start}) 不能大于 to_seq ({end})",
+            )
+
+        with db.db_session() as conn:
+            room_row = db.get_room_by_slug(conn, slug)
+            if room_row is None:
+                raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
+
+            rid = room_row["id"]
+            if start is not None and end is not None:
+                total_in_range = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM messages WHERE room_id = ? AND seq >= ? AND seq <= ?",
+                        (rid, start, end),
+                    ).fetchone()["c"]
+                )
+                rows = conn.execute(
+                    "SELECT * FROM messages WHERE room_id = ? AND seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
+                    (rid, start, end, limit),
+                ).fetchall()
+            elif start is not None:
+                total_in_range = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM messages WHERE room_id = ? AND seq >= ?",
+                        (rid, start),
+                    ).fetchone()["c"]
+                )
+                rows = conn.execute(
+                    "SELECT * FROM messages WHERE room_id = ? AND seq >= ? ORDER BY seq ASC LIMIT ?",
+                    (rid, start, limit),
+                ).fetchall()
+            else:
+                assert end is not None
+                total_in_range = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM messages WHERE room_id = ? AND seq <= ?",
+                        (rid, end),
+                    ).fetchone()["c"]
+                )
+                rows = conn.execute(
+                    """
+                    SELECT * FROM (
+                        SELECT * FROM messages WHERE room_id = ? AND seq <= ? ORDER BY seq DESC LIMIT ?
+                    ) sub ORDER BY seq ASC
+                    """,
+                    (rid, end, limit),
+                ).fetchall()
+
+            msgs = []
+            for r in rows:
+                d = db.serialize_message(conn, r)
+                d["room"] = room_row["slug"]
+                msgs.append(d)
+
+        returned_count = len(msgs)
+        omitted_count = max(0, total_in_range - returned_count)
+        truncated = omitted_count > 0
+        next_from_seq: int | None = None
+        prev_to_seq: int | None = None
+        if truncated and msgs:
+            if start is not None:
+                next_from_seq = int(msgs[-1]["seq"]) + 1
+            else:
+                prev_to_seq = max(1, int(msgs[0]["seq"]) - 1)
+
+        return {
+            "room": room_row["slug"],
+            "from_seq": start,
+            "to_seq": end,
+            "limit": limit,
+            "total_in_range": total_in_range,
+            "returned_count": returned_count,
+            "omitted_count": omitted_count,
+            "truncated": truncated,
+            "next_from_seq": next_from_seq,
+            "prev_to_seq": prev_to_seq,
+            "messages": msgs,
+        }
 
     @app.get("/api/rooms/{slug}/messages")
     def list_messages(

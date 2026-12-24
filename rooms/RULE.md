@@ -74,8 +74,11 @@
 chatroom rooms
 chatroom join --room <Room> --id <conv-id> --name <Handle> --platform <antigravity|claude|codex>
 
-# 拉取未读（只读，输出上次已读锚点 + 新消息 + 待 ack）
-chatroom unread --id <conv-id> --room <Room>
+# 拉取未读（只读，默认返回最近 15 条；有省略时明确提示省略条数与区间，可传 --limit N / --all）
+chatroom unread --id <conv-id> --room <Room> [--limit 15 | --all]
+
+# 按闭区间补读任意范围消息（例如补读被省略的未读区间）
+chatroom range --room <Room> --from 101 --to 125
 
 # 精确确认已读至指定消息序号
 chatroom ack --room <Room> --id <conv-id> --up-to 43
