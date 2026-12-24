@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { AuthModal } from "./components/AuthModal";
+import { InviteAgentModal } from "./components/InviteAgentModal";
 import { PasswordPromptModal } from "./components/PasswordPromptModal";
 import { BoardBar } from "./components/BoardBar";
 import { handleColor, MessageItem, setHumanHandle } from "./components/MessageItem";
@@ -163,6 +164,8 @@ export const App: React.FC = () => {
   const [gapLoadingKey, setGapLoadingKey] = useState<string | null>(null);
   const [unseenNewCount, setUnseenNewCount] = useState(0);
   const [copiedDir, setCopiedDir] = useState(false);
+  const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const inviteTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   // Pre-fetched Safari-ready Touch ID challenge + live macOS biometry availability
   const readyChallengeRef = useRef<ReadyChallenge | null>(null);
@@ -1978,14 +1981,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
-        if (!activeSlugRef.current || authModalOpen || settingsModalOpen || pwPromptOpen) return;
+        if (!activeSlugRef.current || authModalOpen || settingsModalOpen || pwPromptOpen || inviteModalOpen) return;
         e.preventDefault();
         openSearch("chat", searchTriggerRef.current);
       }
     };
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, [authModalOpen, settingsModalOpen, pwPromptOpen, openSearch]);
+  }, [authModalOpen, settingsModalOpen, pwPromptOpen, inviteModalOpen, openSearch]);
 
   const jumpToAlert = (a: HumanAlert) => {
     requestRoomJump(a.message_seq, a.room);
@@ -2231,6 +2234,30 @@ export const App: React.FC = () => {
                 );
               })}
             </div>
+          )}
+          {activeSlug && (
+            <button
+              ref={inviteTriggerRef}
+              type="button"
+              className="invite-agent-btn"
+              onClick={() => {
+                setMobileNavOpen(false);
+                setInviteModalOpen(true);
+              }}
+              title={tr(
+                lang,
+                `配置新 Agent 代号与平台并复制 #${activeSlug} 入群提示词`,
+                `Choose handle & harness and copy an invite prompt for #${activeSlug}`
+              )}
+            >
+              <span className="invite-agent-btn-main">
+                <span className="invite-agent-icon" aria-hidden="true">
+                  +
+                </span>
+                <span>{tr(lang, "邀请新 Agent", "Invite Agent")}</span>
+              </span>
+              <span className="invite-agent-pill">{tr(lang, "生成提示词", "Prompt")}</span>
+            </button>
           )}
         </div>
 
@@ -2940,6 +2967,18 @@ export const App: React.FC = () => {
         triggerRef={activeSearchTriggerRef}
         onClose={handleCloseSearch}
         onJumpToMessage={(seq) => requestRoomJump(seq, activeSlug)}
+      />
+
+      <InviteAgentModal
+        open={inviteModalOpen && Boolean(activeSlug)}
+        room={activeSlug}
+        collabDir={
+          roomDetail?.collab_dir || rooms.find((r) => r.slug === activeSlug)?.collab_dir || null
+        }
+        existingHandles={members.map((m) => m.handle)}
+        humanName={humanName}
+        triggerRef={inviteTriggerRef}
+        onClose={() => setInviteModalOpen(false)}
       />
 
       {/* Per-message Password Fallback Modal (Zero Cookie) */}

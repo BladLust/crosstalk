@@ -254,6 +254,182 @@ code {
   gap: 8px;
 }
 
+.invite-agent-btn {
+  width: 100%;
+  margin-top: 8px;
+  border: 1px dashed var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 8px;
+  padding: 7px 9px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
+}
+.invite-agent-btn:hover {
+  border-style: solid;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.invite-agent-btn:active {
+  transform: scale(0.99);
+}
+.invite-agent-btn.copied {
+  border-style: solid;
+  border-color: var(--human-border);
+  background: var(--human-bg);
+  color: var(--human-text);
+}
+.invite-agent-btn-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.invite-agent-icon {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+}
+.invite-agent-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--surface);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.invite-agent-btn:hover .invite-agent-pill {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.invite-agent-btn.copied .invite-agent-pill {
+  border-color: var(--human-border);
+  background: var(--surface);
+  color: var(--human-text);
+}
+
+/* Invite Agent Modal */
+.invite-modal {
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.invite-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.invite-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.invite-handle-input-wrap {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  padding-left: 10px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.invite-handle-input-wrap:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.invite-handle-prefix {
+  color: var(--text-muted);
+  font-weight: 600;
+  font-size: 13.5px;
+  user-select: none;
+}
+.invite-handle-input {
+  border: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  flex: 1;
+  min-width: 0;
+  padding-left: 4px !important;
+}
+.invite-feedback {
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.invite-feedback.is-error {
+  color: var(--danger);
+}
+.invite-feedback.is-warn {
+  color: var(--warn);
+}
+.invite-harness-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.invite-harness-btn {
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 8px 6px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: center;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.invite-harness-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.invite-harness-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.invite-prompt-preview {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 185px;
+  overflow-y: auto;
+}
+.invite-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.invite-copy-ok {
+  background: #10b981 !important;
+  border-color: #10b981 !important;
+}
+@media (max-width: 520px) {
+  .invite-harness-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .member-row {
   padding: 7px 8px;
   border-radius: 8px;
@@ -3166,6 +3342,11 @@ a.report-title-link:hover {
 
   .security-btn {
     padding: 10px 11px;
+    font-size: 13px;
+  }
+
+  .invite-agent-btn {
+    padding: 9px 10px;
     font-size: 13px;
   }
 
