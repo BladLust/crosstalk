@@ -61,6 +61,12 @@ import type {
   UploadedItem,
 } from "./types";
 import {
+  getLocalDayKey,
+  readDailyUpdateCache,
+  shouldRunDailyUpdateCheck,
+  writeDailyUpdateCache,
+} from "./updatesHelpers";
+import {
   isWebAuthnSupported,
   prepareRequestOptions,
   serializeAuthenticationCredential,
@@ -100,7 +106,10 @@ export const App: React.FC = () => {
   const [searchInitialTab, setSearchInitialTab] = useState<SearchTab>("chat");
   const [searchRefreshTick, setSearchRefreshTick] = useState(0);
   const [updatesOpen, setUpdatesOpen] = useState(false);
-  const [updatesAheadCount, setUpdatesAheadCount] = useState(0);
+  const [updatesAheadCount, setUpdatesAheadCount] = useState(() => {
+    const cached = readDailyUpdateCache();
+    return cached && cached.dayKey === getLocalDayKey() ? cached.aheadCount : 0;
+  });
   const [quotaSnapshot, setQuotaSnapshot] = useState<QuotaSnapshot | null>(null);
   const [quotaStatus, setQuotaStatus] = useState<"loading" | "ready" | "error">("loading");
   const [quotaError, setQuotaError] = useState<string | null>(null);
@@ -462,6 +471,90 @@ export const App: React.FC = () => {
       setPreparedChallenge(null);
     }
   }, [preloadChallenge, setPreparedChallenge]);
+
+  // Check remote updates once per local calendar day on first visit (non-destructive fetch only).
+  useEffect(() => {
+    const todayKey = getLocalDayKey();
+    const cached = readDailyUpdateCache();
+    if (!shouldRunDailyUpdateCheck(cached, todayKey)) {
+      if (cached) setUpdatesAheadCount(cached.aheadCount);
+      return;
+    }
+    const ac = new AbortController();
+    api
+      .checkRemoteUpdates(30, ac.signal)
+      .then((res) => {
+        if (ac.signal.aborted || res.error) return;
+        setUpdatesAheadCount(res.ahead_count);
+        writeDailyUpdateCache({
+          dayKey: todayKey,
+          aheadCount: res.ahead_count,
+          checkedAt: res.checked_at,
+        });
+      })
+      .catch(() => {
+        // Silent background check; user can still check manually inside UpdatesModal.
+      });
+    return () => ac.abort();
+  }, []);
+
+  const handleApplyUpdateWithTouchId = useCallback(async () => {
+    const ch = readyChallengeRef.current;
+    if (!ch || ch.expiresAt <= Date.now()) {
+      void preloadChallenge();
+      return "fallback_password" as const;
+    }
+    readyChallengeRef.current = null;
+    setTouchIdReady(false);
+
+    let serialized: Record<string, unknown>;
+    try {
+      // Zero prior await so Safari preserves user activation for Touch ID
+      const cred = (await navigator.credentials.get({
+        publicKey: ch.publicKey,
+      })) as PublicKeyCredential | null;
+      if (!cred) {
+        void preloadChallenge();
+        return "fallback_password" as const;
+      }
+      serialized = serializeAuthenticationCredential(cred);
+    } catch {
+      void preloadChallenge();
+      void refreshBiometry();
+      return "fallback_password" as const;
+    }
+
+    const res = await api.applyRemoteUpdates({
+      method: "webauthn",
+      challenge_id: ch.challengeId,
+      credential: serialized,
+    });
+    if (res.touch_id_available !== undefined) {
+      setTouchIdHwAvailable(res.touch_id_available);
+    }
+    if (res.next_challenge) {
+      setPreparedChallenge(res.next_challenge);
+    } else if (authStatus && authStatus.credentials.length > 0) {
+      void preloadChallenge();
+    }
+    return res;
+  }, [authStatus, preloadChallenge, refreshBiometry, setPreparedChallenge]);
+
+  const handleApplyUpdateWithPassword = useCallback(
+    async (password: string) => {
+      const res = await api.applyRemoteUpdates({ method: "password", password });
+      if (res.touch_id_available !== undefined) {
+        setTouchIdHwAvailable(res.touch_id_available);
+      }
+      if (res.next_challenge) {
+        setPreparedChallenge(res.next_challenge);
+      } else if (authStatus && authStatus.credentials.length > 0) {
+        void preloadChallenge();
+      }
+      return res;
+    },
+    [authStatus, preloadChallenge, setPreparedChallenge]
+  );
 
   const clearAutoScrollTimer = useCallback(() => {
     if (autoScrollTimerRef.current !== null) {
@@ -2947,11 +3040,22 @@ export const App: React.FC = () => {
       {/* Updates & Changelog Modal */}
       <UpdatesModal
         open={updatesOpen}
+        humanName={humanName}
+        authConfigured={Boolean(authStatus?.password_configured)}
+        canUseTouchId={canUseTouchId}
         triggerRef={updatesTriggerRef}
         onClose={() => setUpdatesOpen(false)}
+        onOpenSecurity={() => setAuthModalOpen(true)}
+        onApplyUpdateWithTouchId={handleApplyUpdateWithTouchId}
+        onApplyUpdateWithPassword={handleApplyUpdateWithPassword}
         onRemoteChecked={(remote) => {
           if (!remote.error) {
             setUpdatesAheadCount(remote.ahead_count);
+            writeDailyUpdateCache({
+              dayKey: getLocalDayKey(),
+              aheadCount: remote.ahead_count,
+              checkedAt: remote.checked_at,
+            });
           }
         }}
       />

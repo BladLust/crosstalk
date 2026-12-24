@@ -10,6 +10,9 @@ const server = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 const { UpdatesModal } = await server.ssrLoadModule("/src/components/UpdatesModal.tsx");
+const { getLocalDayKey, shouldRunDailyUpdateCheck } = await server.ssrLoadModule(
+  "/src/updatesHelpers.ts"
+);
 const { I18nProvider } = await server.ssrLoadModule("/src/i18n.ts");
 await server.close();
 
@@ -101,4 +104,65 @@ test("UpdatesModal renders nothing when closed and distinguishes uninstalled vs 
   assert.match(enHtml, /Available Updates \(2\)/);
   assert.match(enHtml, /Added dynamic room search with calendar view\./);
   assert.match(enHtml, /Upgraded quota indicators to Codex-style split rings\./);
+});
+
+test("daily update check runs once per local calendar day", () => {
+  const today = getLocalDayKey(new Date(2026, 11, 24, 9, 30));
+  assert.equal(today, "2026-12-24");
+  assert.equal(shouldRunDailyUpdateCheck(null, today), true);
+  assert.equal(
+    shouldRunDailyUpdateCheck({ dayKey: "2026-12-23", aheadCount: 0, checkedAt: "" }, today),
+    true
+  );
+  assert.equal(
+    shouldRunDailyUpdateCheck({ dayKey: "2026-12-24", aheadCount: 2, checkedAt: "" }, today),
+    false
+  );
+});
+
+test("UpdatesModal shows verified one-click update button when eligible and block reason when not", () => {
+  const noop = () => {};
+  const eligibleHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      { lang: "en" },
+      React.createElement(UpdatesModal, {
+        open: true,
+        initialLocal: sampleLocal,
+        initialRemote: { ...sampleRemoteAhead, can_apply: true },
+        authConfigured: true,
+        canUseTouchId: true,
+        onApplyUpdateWithTouchId: async () => null,
+        onApplyUpdateWithPassword: async () => {
+          throw new Error("unused");
+        },
+        onClose: noop,
+      })
+    )
+  );
+  assert.match(eligibleHtml, /Touch ID Update/);
+  assert.match(eligibleHtml, /Copy agent prompt/);
+
+  const blockedHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      { lang: "zh" },
+      React.createElement(UpdatesModal, {
+        open: true,
+        initialLocal: sampleLocal,
+        initialRemote: {
+          ...sampleRemoteAhead,
+          can_apply: false,
+          apply_block_reason_zh: "当前在 develop 分支（一键安全更新仅允许在 main 分支执行）。",
+        },
+        authConfigured: true,
+        canUseTouchId: true,
+        onApplyUpdateWithTouchId: async () => null,
+        onClose: noop,
+      })
+    )
+  );
+  assert.doesNotMatch(blockedHtml, /Touch ID 一键更新/);
+  assert.match(blockedHtml, /当前在 develop 分支/);
+  assert.match(blockedHtml, /复制更新指令给 Agent/);
 });

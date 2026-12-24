@@ -112,6 +112,114 @@ def test_local_updates_and_non_destructive_remote_check(tmp_path: Path):
     # Strictly verify NO auto-update happened
     assert _git(local_repo, "rev-parse", "HEAD") == local_head_before
     assert (local_repo / "app.txt").read_text(encoding="utf-8") == "v1\n"
+    assert remote_res["can_apply"] is True
+    assert remote_res["apply_block_reason_en"] is None
+
+    # Refuses when working tree is dirty
+    (local_repo / "app.txt").write_text("dirty\n", encoding="utf-8")
+    dirty_res = updates.apply_remote_updates(repo_dir=local_repo, skip_web_build=True)
+    assert dirty_res["ok"] is False
+    assert dirty_res["updated"] is False
+    assert "uncommitted" in (dirty_res["error"] or "").lower()
+    _git(local_repo, "checkout", "--", "app.txt")
+
+    # Refuses when on non-release branch (e.g. develop)
+    _git(local_repo, "checkout", "-b", "develop")
+    dev_check = updates.check_remote_updates(repo_dir=local_repo, limit=10)
+    assert dev_check["can_apply"] is False
+    assert "develop" in (dev_check["apply_block_reason_en"] or "")
+    dev_apply = updates.apply_remote_updates(repo_dir=local_repo, skip_web_build=True)
+    assert dev_apply["ok"] is False
+    assert dev_apply["updated"] is False
+    _git(local_repo, "checkout", "main")
+    _git(local_repo, "branch", "-D", "develop")
+
+    # Add a backend file change upstream so restart_required is detected
+    (upstream_work / "server").mkdir()
+    (upstream_work / "server" / "dummy.py").write_text("x = 1\n", encoding="utf-8")
+    _git(upstream_work, "add", "server/dummy.py")
+    _git(upstream_work, "commit", "-m", "fix(server): dummy update")
+    _git(upstream_work, "push", "origin", "main")
+
+    # Clean main clone fast-forwards cleanly
+    apply_res = updates.apply_remote_updates(repo_dir=local_repo, skip_web_build=True)
+    assert apply_res["ok"] is True
+    assert apply_res["updated"] is True
+    assert apply_res["commits_applied"] == 3
+    assert apply_res["backend_changed"] is True
+    assert apply_res["restart_required"] is True
+    assert (local_repo / "app.txt").read_text(encoding="utf-8") == "v3\n"
+    assert (local_repo / "server" / "dummy.py").is_file()
+
+    # Re-applying when already up-to-date is a clean no-op
+    noop_res = updates.apply_remote_updates(repo_dir=local_repo, skip_web_build=True)
+    assert noop_res["ok"] is True
+    assert noop_res["updated"] is False
+    assert noop_res["up_to_date"] is True
+
+    # Diverged local commit refuses non-ff merge cleanly
+    (local_repo / "local_only.txt").write_text("local\n", encoding="utf-8")
+    _git(local_repo, "add", "local_only.txt")
+    _git(local_repo, "commit", "-m", "feat: local diverged commit")
+    (upstream_work / "app.txt").write_text("v4\n", encoding="utf-8")
+    _git(upstream_work, "add", "app.txt")
+    _git(upstream_work, "commit", "-m", "feat: upstream diverged commit")
+    _git(upstream_work, "push", "origin", "main")
+    div_res = updates.apply_remote_updates(repo_dir=local_repo, skip_web_build=True)
+    assert div_res["ok"] is False
+    assert div_res["updated"] is False
+    assert "diverged" in (div_res["error"] or "").lower()
+
+
+def test_apply_remote_updates_preserves_merged_state_on_npm_timeout(tmp_path: Path, monkeypatch):
+    origin = tmp_path / "origin.git"
+    upstream = tmp_path / "upstream"
+    local_repo = tmp_path / "local"
+
+    _git(tmp_path, "init", "--bare", str(origin))
+    _init_repo(upstream)
+    _git(upstream, "remote", "add", "origin", str(origin))
+
+    (upstream / "web").mkdir()
+    (upstream / "web" / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+    _git(upstream, "add", "web/package.json")
+    _git(upstream, "commit", "-m", "feat(web): init")
+    _git(upstream, "push", "-u", "origin", "main")
+
+    _git(tmp_path, "clone", str(origin), str(local_repo))
+    (local_repo / "web" / "node_modules").mkdir()
+    prev_sha = _git(local_repo, "rev-parse", "--short=7", "HEAD")
+
+    # Upstream adds both web and backend changes
+    (upstream / "web" / "index.ts").write_text("export const v = 2;\n", encoding="utf-8")
+    (upstream / "server").mkdir()
+    (upstream / "server" / "mod.py").write_text("v = 2\n", encoding="utf-8")
+    _git(upstream, "add", "web/index.ts", "server/mod.py")
+    _git(upstream, "commit", "-m", "feat: update web and server")
+    _git(upstream, "push", "origin", "main")
+    expected_sha = _git(upstream, "rev-parse", "--short=7", "HEAD")
+
+    monkeypatch.setattr(updates, "_find_npm_bin", lambda: "/usr/bin/npm")
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "/usr/bin/npm":
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 1))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(updates.subprocess, "run", fake_run)
+
+    res = updates.apply_remote_updates(repo_dir=local_repo, build_timeout=3.0)
+    assert res["ok"] is True
+    assert res["updated"] is True
+    assert res["previous_sha"] == prev_sha
+    assert res["current_sha"] == expected_sha
+    assert res["web_changed"] is True
+    assert res["web_rebuilt"] is False
+    assert res["backend_changed"] is True
+    assert res["restart_required"] is True
+    assert "timed out" in (res["build_error"] or "").lower()
+    assert _git(local_repo, "rev-parse", "--short=7", "HEAD") == expected_sha
 
 
 def test_updates_http_endpoints(tmp_path: Path, monkeypatch):
@@ -144,8 +252,33 @@ def test_updates_http_endpoints(tmp_path: Path, monkeypatch):
             "remote_sha": "abc1234",
             "ahead_count": 1,
             "up_to_date": False,
+            "can_apply": True,
+            "apply_block_reason_en": None,
+            "apply_block_reason_zh": None,
             "uninstalled": [],
             "error": None,
+        },
+    )
+    monkeypatch.setattr(
+        updates,
+        "apply_remote_updates",
+        lambda: {
+            "ok": True,
+            "updated": True,
+            "up_to_date": False,
+            "previous_sha": "c35d1ec",
+            "current_sha": "abc1234",
+            "branch": "main",
+            "remote_ref": "origin/main",
+            "commits_applied": 1,
+            "web_changed": True,
+            "web_rebuilt": True,
+            "backend_changed": False,
+            "deps_changed": False,
+            "restart_required": False,
+            "build_error": None,
+            "error": None,
+            "error_zh": None,
         },
     )
 
@@ -158,3 +291,17 @@ def test_updates_http_endpoints(tmp_path: Path, monkeypatch):
         assert r2.status_code == 200
         assert r2.json()["ahead_count"] == 1
         assert r2.json()["up_to_date"] is False
+        assert r2.json()["can_apply"] is True
+
+        # Apply endpoint MUST reject unauthenticated / unconfigured / wrong password calls
+        assert tc.post("/api/updates/apply", json={"auth": {"method": "password", "password": "pw"}}).status_code == 400
+        assert tc.post("/api/auth/setup-password", json={"password": "test-secret-pw"}).status_code == 200
+        assert tc.post("/api/updates/apply", json={"auth": {"method": "password", "password": "wrong"}}).status_code == 401
+
+        r3 = tc.post("/api/updates/apply", json={"auth": {"method": "password", "password": "test-secret-pw"}})
+        assert r3.status_code == 200
+        body = r3.json()
+        assert body["ok"] is True
+        assert body["updated"] is True
+        assert body["current_sha"] == "abc1234"
+        assert body["verified_method"] == "password"

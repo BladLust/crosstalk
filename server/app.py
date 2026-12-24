@@ -523,6 +523,10 @@ class HumanSendReq(BaseModel):
     media_paths: list[str] = Field(default_factory=list)
 
 
+class ApplyUpdatesReq(BaseModel):
+    auth: dict[str, Any]
+
+
 class AckReq(BaseModel):
     conv_id: str
     up_to: int | None = None
@@ -775,6 +779,31 @@ def create_app() -> FastAPI:
     async def check_remote_updates(limit: int = Query(default=30, ge=1, le=100)) -> dict[str, Any]:
         """Non-destructive remote update check (git fetch only; never pulls or modifies files)."""
         return await asyncio.to_thread(updates.check_remote_updates, limit=limit)
+
+    updates_apply_lock = asyncio.Lock()
+
+    @app.post("/api/updates/apply")
+    async def apply_remote_updates(req: ApplyUpdatesReq, request: Request) -> dict[str, Any]:
+        """Human-verified one-click safe update (Touch ID or password required; clean release branch ff-only)."""
+        with db.db_session(write=True) as conn:
+            verified_method = auth.verify_human_send_auth(conn, req.auth)
+            next_challenge = None
+            try:
+                next_challenge = auth.create_auth_challenge(
+                    conn,
+                    origin_header=request.headers.get("origin"),
+                    host_header=request.headers.get("host"),
+                )
+            except HTTPException:
+                next_challenge = None
+
+        async with updates_apply_lock:
+            result = await asyncio.to_thread(updates.apply_remote_updates)
+
+        result["verified_method"] = verified_method
+        result["next_challenge"] = next_challenge
+        result["touch_id_available"] = macos.touch_id_available()
+        return result
 
     @app.get("/api/auth/status")
     def auth_status() -> dict[str, Any]:

@@ -1,4 +1,5 @@
 import type {
+  ApplyUpdatesResponse,
   AppSettings,
   AuthStatus,
   BoardState,
@@ -76,6 +77,11 @@ export const api = {
       `/api/updates/check?limit=${encodeURIComponent(String(limit))}`,
       { method: "POST", ...(signal ? { signal } : {}) }
     ),
+  applyRemoteUpdates: (auth: Record<string, unknown>) =>
+    req<ApplyUpdatesResponse>("/api/updates/apply", {
+      method: "POST",
+      body: JSON.stringify({ auth }),
+    }),
   updateSettings: (payload: Partial<Pick<AppSettings, "human_mention_alerts_enabled" | "language">>) =>
     req<AppSettings>("/api/settings", {
       method: "PATCH",

@@ -2917,13 +2917,85 @@ a.report-title-link:hover {
   transform: translateY(-0.5px);
 }
 .updates-trigger-btn.has-updates {
-  border-color: rgba(245, 158, 11, 0.55);
-  background: rgba(245, 158, 11, 0.12);
+  position: relative;
+  overflow: hidden;
+  border-color: rgba(245, 158, 11, 0.65);
+  background: rgba(245, 158, 11, 0.14);
   color: #d97706;
+  animation: updates-btn-glow 3.2s ease-in-out infinite;
+}
+.updates-trigger-btn.has-updates::after {
+  content: "";
+  position: absolute;
+  inset: -40% auto -40% -70%;
+  width: 48%;
+  background: linear-gradient(
+    110deg,
+    transparent 0%,
+    rgba(255, 251, 235, 0.55) 50%,
+    transparent 100%
+  );
+  transform: skewX(-20deg);
+  pointer-events: none;
+  animation: updates-btn-shimmer 3.8s ease-in-out infinite;
+}
+.updates-trigger-btn.has-updates .updates-trigger-icon {
+  animation: updates-icon-twinkle 2.6s ease-in-out infinite;
 }
 @media (prefers-color-scheme: dark) {
   .updates-trigger-btn.has-updates {
     color: #fbbf24;
+  }
+  .updates-trigger-btn.has-updates::after {
+    background: linear-gradient(
+      110deg,
+      transparent 0%,
+      rgba(254, 243, 199, 0.28) 50%,
+      transparent 100%
+    );
+  }
+}
+@keyframes updates-btn-glow {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.08), 0 0 8px rgba(245, 158, 11, 0.16);
+  }
+  50% {
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.18), 0 0 14px rgba(245, 158, 11, 0.34);
+  }
+}
+@keyframes updates-btn-shimmer {
+  0%, 62% {
+    left: -70%;
+    opacity: 0;
+  }
+  70% {
+    opacity: 1;
+  }
+  92% {
+    left: 135%;
+    opacity: 0.9;
+  }
+  100% {
+    left: 135%;
+    opacity: 0;
+  }
+}
+@keyframes updates-icon-twinkle {
+  0%, 100% {
+    transform: scale(1) rotate(0deg);
+  }
+  50% {
+    transform: scale(1.14) rotate(8deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .updates-trigger-btn.has-updates,
+  .updates-trigger-btn.has-updates::after,
+  .updates-trigger-btn.has-updates .updates-trigger-icon {
+    animation: none;
+  }
+  .updates-trigger-btn.has-updates::after {
+    display: none;
   }
 }
 .updates-trigger-icon {
@@ -3016,6 +3088,53 @@ a.report-title-link:hover {
 }
 .updates-ahead-title {
   font-weight: 700;
+}
+.updates-ahead-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.updates-apply-btn {
+  border: 1px solid #d97706;
+  background: #f59e0b;
+  color: #111827;
+  border-radius: 7px;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, transform 0.12s ease, opacity 0.15s ease;
+}
+.updates-apply-btn:hover:not(:disabled) {
+  background: #d97706;
+  color: #ffffff;
+}
+.updates-apply-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.updates-pw-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+}
+.updates-pw-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.updates-pw-input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.updates-apply-err {
+  font-size: 11.5px;
+  color: var(--danger);
 }
 .updates-ahead-hint {
   font-size: 11.5px;

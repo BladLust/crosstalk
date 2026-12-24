@@ -275,6 +275,35 @@ export interface RemoteUpdatesCheckResponse {
   remote_sha: string | null;
   ahead_count: number;
   up_to_date: boolean;
+  can_apply?: boolean;
+  apply_block_reason_en?: string | null;
+  apply_block_reason_zh?: string | null;
   uninstalled: UpdateCommitItem[];
   error: string | null;
+}
+
+export interface ApplyUpdatesResponse {
+  ok: boolean;
+  updated: boolean;
+  up_to_date: boolean;
+  previous_sha: string | null;
+  current_sha: string | null;
+  branch: string | null;
+  remote_ref: string | null;
+  commits_applied: number;
+  web_changed: boolean;
+  web_rebuilt: boolean;
+  backend_changed: boolean;
+  deps_changed: boolean;
+  restart_required: boolean;
+  build_error: string | null;
+  error: string | null;
+  error_zh?: string | null;
+  verified_method?: string;
+  next_challenge?: {
+    challenge_id: string;
+    options: Record<string, unknown>;
+    expires_in: number;
+  } | null;
+  touch_id_available?: boolean | null;
 }

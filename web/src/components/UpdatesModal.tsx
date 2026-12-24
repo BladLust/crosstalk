@@ -3,10 +3,12 @@ import { createPortal } from "react-dom";
 import { api } from "../api";
 import { tr, useLanguage, type Language } from "../i18n";
 import type {
+  ApplyUpdatesResponse,
   LocalUpdatesResponse,
   RemoteUpdatesCheckResponse,
   UpdateCommitItem,
 } from "../types";
+import { isEscapeDismissKey } from "./PasswordPromptModal";
 
 function formatCommitDate(iso: string, lang: Language): string {
   try {
@@ -38,18 +40,32 @@ interface Props {
   open: boolean;
   initialLocal?: LocalUpdatesResponse | null;
   initialRemote?: RemoteUpdatesCheckResponse | null;
+  initialApplyResult?: ApplyUpdatesResponse | null;
+  humanName?: string;
+  authConfigured?: boolean;
+  canUseTouchId?: boolean;
   triggerRef?: React.RefObject<HTMLButtonElement | null>;
   onClose: () => void;
+  onOpenSecurity?: () => void;
   onRemoteChecked?: (remote: RemoteUpdatesCheckResponse) => void;
+  onApplyUpdateWithTouchId?: () => Promise<ApplyUpdatesResponse | "fallback_password" | null>;
+  onApplyUpdateWithPassword?: (password: string) => Promise<ApplyUpdatesResponse>;
 }
 
 export const UpdatesModal: React.FC<Props> = ({
   open,
   initialLocal = null,
   initialRemote = null,
+  initialApplyResult = null,
+  humanName = "Human",
+  authConfigured = false,
+  canUseTouchId = false,
   triggerRef,
   onClose,
+  onOpenSecurity,
   onRemoteChecked,
+  onApplyUpdateWithTouchId,
+  onApplyUpdateWithPassword,
 }) => {
   const lang = useLanguage();
   const [localData, setLocalData] = useState<LocalUpdatesResponse | null>(initialLocal);
@@ -59,8 +75,17 @@ export const UpdatesModal: React.FC<Props> = ({
   const [remoteData, setRemoteData] = useState<RemoteUpdatesCheckResponse | null>(initialRemote);
   const [checking, setChecking] = useState(false);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [applyResult, setApplyResult] = useState<ApplyUpdatesResponse | null>(initialApplyResult);
+  const [applyError, setApplyError] = useState<string | null>(null);
+  const [pwBoxOpen, setPwBoxOpen] = useState(false);
+  const [pwInput, setPwInput] = useState("");
+  const [pwNote, setPwNote] = useState<string | null>(null);
 
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const pwInputRef = useRef<HTMLInputElement | null>(null);
+  const pwBoxOpenRef = useRef(false);
+  pwBoxOpenRef.current = pwBoxOpen;
   const localAbortRef = useRef<AbortController | null>(null);
   const remoteAbortRef = useRef<AbortController | null>(null);
   const prevOpenRef = useRef(false);
@@ -137,19 +162,35 @@ export const UpdatesModal: React.FC<Props> = ({
     prevOpenRef.current = open;
     if (open) {
       if (!wasOpen) {
+        setApplyError(null);
+        setPwBoxOpen(false);
+        setPwInput("");
+        setPwNote(null);
+        if (!initialApplyResult) {
+          setApplyResult(null);
+        }
         requestAnimationFrame(() => panelRef.current?.focus());
       }
       const onKeyDown = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
+        if (isEscapeDismissKey(e)) {
           e.preventDefault();
-          onCloseRef.current();
+          e.stopPropagation();
+          if (pwBoxOpenRef.current) {
+            setPwBoxOpen(false);
+            setPwInput("");
+            setPwNote(null);
+            setApplyError(null);
+            panelRef.current?.focus();
+          } else {
+            onCloseRef.current();
+          }
           return;
         }
         if (e.key === "Tab" && panelRef.current) {
           const panel = panelRef.current;
           const focusables = Array.from(
             panel.querySelectorAll<HTMLElement>(
-              'button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+              'button:not([disabled]), input:not([disabled]):not([hidden]), a[href], [tabindex]:not([tabindex="-1"])'
             )
           );
           if (focusables.length === 0) return;
@@ -166,8 +207,8 @@ export const UpdatesModal: React.FC<Props> = ({
           }
         }
       };
-      window.addEventListener("keydown", onKeyDown);
-      return () => window.removeEventListener("keydown", onKeyDown);
+      window.addEventListener("keydown", onKeyDown, true);
+      return () => window.removeEventListener("keydown", onKeyDown, true);
     }
     if (wasOpen && !open) {
       const trigger = triggerRef?.current;
@@ -183,6 +224,90 @@ export const UpdatesModal: React.FC<Props> = ({
   const uninstalledCommits = remoteData?.uninstalled || [];
   const aheadCount = remoteData?.ahead_count || 0;
   const remoteRef = remoteData?.remote_ref || localData?.remote_ref || "origin/main";
+  const canApplyUpdate = remoteData?.can_apply !== false;
+  const blockReason =
+    lang === "en"
+      ? remoteData?.apply_block_reason_en || null
+      : remoteData?.apply_block_reason_zh || remoteData?.apply_block_reason_en || null;
+
+  const finalizeApplyResult = (res: ApplyUpdatesResponse) => {
+    setApplyResult(res);
+    if (!res.ok) {
+      setApplyError(lang === "en" ? res.error || "Update failed" : res.error_zh || res.error || "更新失败");
+      return;
+    }
+    setApplyError(null);
+    setPwBoxOpen(false);
+    setPwInput("");
+    setPwNote(null);
+    const updatedRemote: RemoteUpdatesCheckResponse = {
+      checked_at: new Date().toISOString(),
+      remote_ref: res.remote_ref || remoteRef,
+      remote_sha: res.current_sha,
+      ahead_count: 0,
+      up_to_date: true,
+      can_apply: false,
+      uninstalled: [],
+      error: null,
+    };
+    setRemoteData(updatedRemote);
+    onRemoteCheckedRef.current?.(updatedRemote);
+    void fetchLocal();
+  };
+
+  const openInlinePasswordBox = (note: string | null = null) => {
+    setApplyError(null);
+    setPwNote(note);
+    setPwInput("");
+    setPwBoxOpen(true);
+    requestAnimationFrame(() => pwInputRef.current?.focus());
+  };
+
+  const handleTouchIdApply = async () => {
+    if (applying || !onApplyUpdateWithTouchId) return;
+    if (!authConfigured) {
+      onClose();
+      onOpenSecurity?.();
+      return;
+    }
+    setApplying(true);
+    setApplyError(null);
+    try {
+      const outcome = await onApplyUpdateWithTouchId();
+      if (outcome === "fallback_password") {
+        openInlinePasswordBox(
+          tr(
+            lang,
+            "Touch ID 已取消或暂不可用，可输入密码完成安全更新。",
+            "Touch ID unavailable or cancelled — enter your password to update."
+          )
+        );
+        return;
+      }
+      if (outcome) {
+        finalizeApplyResult(outcome);
+      }
+    } catch (ex) {
+      setApplyError(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const handlePasswordApplySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (applying || !pwInput || !onApplyUpdateWithPassword) return;
+    setApplying(true);
+    setApplyError(null);
+    try {
+      const res = await onApplyUpdateWithPassword(pwInput);
+      finalizeApplyResult(res);
+    } catch (ex) {
+      setApplyError(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setApplying(false);
+    }
+  };
 
   const copyUpdatePrompt = async () => {
     const promptText = tr(
@@ -269,8 +394,8 @@ export const UpdatesModal: React.FC<Props> = ({
             <p className="modal-sub">
               {tr(
                 lang,
-                "查看当前已安装版本说明并检查远程仓库更新（不自动覆盖，由你的 Agent 执行更新）",
-                "Recent human-readable updates & remote check (never auto-updates; let your agent pull)"
+                "每日首次打开自动检查更新；不会后台静默拉取，可经身份验证后安全快进更新或复制指令给 Agent",
+                "Auto-checks once per day; never pulls silently — verify to fast-forward safely or ask your agent"
               )}
             </p>
           </div>
@@ -293,20 +418,87 @@ export const UpdatesModal: React.FC<Props> = ({
         <div
           className={[
             "updates-status-bar",
-            checking
+            applying || checking
               ? "is-checking"
-              : remoteData?.error
-                ? "is-error"
-                : aheadCount > 0
-                  ? "is-ahead"
-                  : remoteData
-                    ? "is-latest"
-                    : "is-checking",
+              : applyResult?.ok && applyResult.updated
+                ? "is-latest"
+                : remoteData?.error
+                  ? "is-error"
+                  : aheadCount > 0
+                    ? "is-ahead"
+                    : remoteData
+                      ? "is-latest"
+                      : "is-checking",
           ].join(" ")}
           role="status"
           aria-live="polite"
         >
-          {checking ? (
+          {applying ? (
+            <div className="updates-status-main">
+              <span className="updates-spinner" aria-hidden="true" />
+              <span>
+                {tr(
+                  lang,
+                  `正在安全拉取 ${remoteRef} 并按需重建前端…`,
+                  `Fast-forwarding ${remoteRef} and rebuilding assets if needed…`
+                )}
+              </span>
+            </div>
+          ) : applyResult?.ok && applyResult.updated ? (
+            <div className="updates-ahead-box">
+              <div className="updates-status-row">
+                <div className="updates-status-main">
+                  <span className="updates-check-ok" aria-hidden="true">
+                    ✓
+                  </span>
+                  <span>
+                    {tr(
+                      lang,
+                      `已安全更新 ${applyResult.commits_applied} 个提交（${applyResult.previous_sha} → ${applyResult.current_sha}）`,
+                      `Updated ${applyResult.commits_applied} commit${applyResult.commits_applied === 1 ? "" : "s"} (${applyResult.previous_sha} → ${applyResult.current_sha})`
+                    )}
+                  </span>
+                </div>
+                {!applyResult.restart_required && (!applyResult.web_changed || applyResult.web_rebuilt) && (
+                  <button
+                    type="button"
+                    className="btn-primary-xs"
+                    onClick={() => window.location.reload()}
+                  >
+                    {tr(lang, "立即刷新", "Reload now")}
+                  </button>
+                )}
+              </div>
+              <div className="updates-ahead-hint">
+                {applyResult.restart_required
+                  ? tr(
+                      lang,
+                      `包含后端改动${applyResult.deps_changed ? "（含依赖变化，建议先运行 uv sync）" : ""}，请重启 chatroom serve 后刷新页面。`,
+                      `Backend files changed${applyResult.deps_changed ? " (dependencies updated — run uv sync)" : ""}: restart chatroom serve, then reload this page.`
+                    )
+                  : applyResult.web_rebuilt
+                    ? tr(
+                        lang,
+                        "前端资源已自动重新构建，刷新页面即可使用新版本。",
+                        "Web bundle rebuilt automatically — reload to use the new version."
+                      )
+                    : applyResult.web_changed && applyResult.build_error
+                      ? tr(
+                          lang,
+                          "仓库代码已快进更新，但前端未能自动重建，请手动执行 `cd web && npm run build` 后刷新页面。",
+                          "Git fast-forward succeeded, but web rebuild did not complete — run `cd web && npm run build` and reload."
+                        )
+                      : tr(
+                          lang,
+                          "代码已同步完成。",
+                          "Repository updated cleanly."
+                        )}
+              </div>
+              {applyResult.build_error && (
+                <div className="updates-apply-err">{applyResult.build_error}</div>
+              )}
+            </div>
+          ) : checking ? (
             <div className="updates-status-main">
               <span className="updates-spinner" aria-hidden="true" />
               <span>
@@ -340,22 +532,121 @@ export const UpdatesModal: React.FC<Props> = ({
                     `${aheadCount} new commit${aheadCount === 1 ? "" : "s"} ahead on ${remoteRef}`
                   )}
                 </span>
-                <button
-                  type="button"
-                  className="updates-copy-btn"
-                  onClick={() => void copyUpdatePrompt()}
-                >
-                  {copiedPrompt
-                    ? tr(lang, "✓ 已复制指令", "✓ Copied prompt")
-                    : tr(lang, "复制更新指令给 Agent", "Copy agent update prompt")}
-                </button>
+                <div className="updates-ahead-actions">
+                  {canApplyUpdate && (onApplyUpdateWithTouchId || onApplyUpdateWithPassword) && (
+                    <>
+                      {canUseTouchId && onApplyUpdateWithTouchId ? (
+                        <button
+                          type="button"
+                          className="updates-apply-btn"
+                          disabled={applying}
+                          onClick={() => void handleTouchIdApply()}
+                        >
+                          {tr(lang, "Touch ID 一键更新", "Touch ID Update")}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="updates-apply-btn"
+                          disabled={applying}
+                          onClick={() => {
+                            if (!authConfigured) {
+                              onClose();
+                              onOpenSecurity?.();
+                              return;
+                            }
+                            openInlinePasswordBox(null);
+                          }}
+                        >
+                          {authConfigured
+                            ? tr(lang, "验证并更新", "Verify & Update")
+                            : tr(lang, "先设置密码", "Set password")}
+                        </button>
+                      )}
+                      {canUseTouchId && onApplyUpdateWithPassword && (
+                        <button
+                          type="button"
+                          className="updates-copy-btn"
+                          disabled={applying}
+                          onClick={() => openInlinePasswordBox(null)}
+                        >
+                          {tr(lang, "密码更新", "Password")}
+                        </button>
+                      )}
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="updates-copy-btn"
+                    onClick={() => void copyUpdatePrompt()}
+                  >
+                    {copiedPrompt
+                      ? tr(lang, "✓ 已复制指令", "✓ Copied prompt")
+                      : tr(lang, "复制更新指令给 Agent", "Copy agent prompt")}
+                  </button>
+                </div>
               </div>
+              {pwBoxOpen && (
+                <form className="updates-pw-form" onSubmit={(e) => void handlePasswordApplySubmit(e)}>
+                  {pwNote && <div className="updates-ahead-hint">{pwNote}</div>}
+                  <div className="updates-pw-row">
+                    <input
+                      type="text"
+                      name="username"
+                      autoComplete="username"
+                      value={humanName}
+                      readOnly
+                      hidden
+                    />
+                    <input
+                      ref={pwInputRef}
+                      type="password"
+                      name="password"
+                      autoComplete="current-password"
+                      className="input-sm updates-pw-input"
+                      placeholder={tr(
+                        lang,
+                        `输入 ${humanName} 密码确认执行快进更新`,
+                        `Enter ${humanName} password to apply fast-forward update`
+                      )}
+                      value={pwInput}
+                      onChange={(e) => {
+                        setPwInput(e.target.value);
+                        if (applyError) setApplyError(null);
+                      }}
+                      required
+                    />
+                    <button
+                      type="submit"
+                      className="updates-apply-btn"
+                      disabled={applying || !pwInput}
+                    >
+                      {tr(lang, "确认更新", "Apply")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost-xs"
+                      onClick={() => {
+                        setPwBoxOpen(false);
+                        setPwInput("");
+                        setPwNote(null);
+                        setApplyError(null);
+                      }}
+                    >
+                      {tr(lang, "取消", "Cancel")}
+                    </button>
+                  </div>
+                </form>
+              )}
+              {applyError && <div className="updates-apply-err">{applyError}</div>}
               <div className="updates-ahead-hint">
-                {tr(
-                  lang,
-                  "为保证本地改动安全，这里不会自动更新；请复制指令或直接在你的 Agent 会话里让 Agent 拉取更新。",
-                  "Auto-update is disabled to protect local work — ask your agent to pull and restart."
-                )}
+                {!canApplyUpdate && blockReason
+                  ? blockReason
+                  : tr(
+                      lang,
+                      "仅在干净的发布分支严格快进更新，不后台静默拉取；如含后端改动，更新后按提示重启服务即可。",
+                      "Runs a strict fast-forward only on a clean release branch (never pulls silently)."
+                    )}
               </div>
             </div>
           ) : (
