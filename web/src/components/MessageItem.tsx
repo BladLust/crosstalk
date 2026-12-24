@@ -1,8 +1,8 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { api } from "../api";
 import { tr, useLanguage } from "../i18n";
-import { renderLatex, splitBlocks, splitInlineMath } from "../math";
 import type { ChatMessage, FileRef } from "../types";
+import { MessageMarkdown } from "./MessageMarkdown";
 
 // Set by App from /api/auth/status so the human user's @mention keeps its highlight.
 let humanHandleLower = "human";
@@ -34,221 +34,6 @@ function formatSize(bytes: number | null): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function renderPlainLinksAndMentions(
-  part: string,
-  resolvedMentions: Set<string>,
-  keyPrefix: string
-): React.ReactNode[] {
-  const tokenRe = /(https?:\/\/[^\s)\]>\"'，。；！？]+)|((?:^|[\s(\[{\"'（【，。：；！？])@[A-Za-z0-9_-]+)/g;
-  const out: React.ReactNode[] = [];
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = tokenRe.exec(part)) !== null) {
-    if (m.index > last) {
-      out.push(part.slice(last, m.index));
-    }
-    if (m[1]) {
-      const url = m[1].replace(/[.,;:!?)'"”’）】》>。，]+$/, "");
-      const trailing = m[1].slice(url.length);
-      out.push(
-        <a
-          key={`${keyPrefix}-u-${m.index}`}
-          href={url}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="msg-link"
-        >
-          {url}
-        </a>
-      );
-      if (trailing) out.push(trailing);
-    } else if (m[2]) {
-      const full = m[2];
-      const atPos = full.indexOf("@");
-      const prefix = full.slice(0, atPos);
-      const mentionToken = full.slice(atPos);
-      const handleName = mentionToken.slice(1).toLowerCase();
-      const active =
-        handleName === "all" ||
-        handleName === humanHandleLower ||
-        resolvedMentions.has(handleName);
-      if (prefix) out.push(prefix);
-      if (active) {
-        out.push(
-          <span
-            key={`${keyPrefix}-m-${m.index}`}
-            className={`mention-pill ${handleName === humanHandleLower ? "mention-human" : ""}`}
-          >
-            {mentionToken}
-          </span>
-        );
-      } else {
-        out.push(mentionToken);
-      }
-    }
-    last = tokenRe.lastIndex;
-  }
-  if (last < part.length) {
-    out.push(part.slice(last));
-  }
-  return out;
-}
-
-/**
- * Render inline text: inline code, inline LaTeX ($...$ / \(...\)), http(s) links, and @mentions.
- */
-function renderInlineTokens(text: string, resolvedMentions: Set<string>): React.ReactNode[] {
-  // Split by inline code first so code spans never parse math, links, or @mentions
-  const parts = text.split(/(`[^`\n]+`)/g);
-  return parts.map((part, idx) => {
-    if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
-      return (
-        <code key={idx} className="inline-code">
-          {part.slice(1, -1)}
-        </code>
-      );
-    }
-    const mathSegs = splitInlineMath(part);
-    return (
-      <React.Fragment key={idx}>
-        {mathSegs.map((seg, si) => {
-          if (seg.type === "inline-math") {
-            return (
-              <span
-                key={`${idx}-math-${si}`}
-                className="math-inline"
-                title={seg.expr.trim()}
-                dangerouslySetInnerHTML={{ __html: renderLatex(seg.expr, false) }}
-              />
-            );
-          }
-          return (
-            <React.Fragment key={`${idx}-txt-${si}`}>
-              {renderPlainLinksAndMentions(seg.content, resolvedMentions, `${idx}-${si}`)}
-            </React.Fragment>
-          );
-        })}
-      </React.Fragment>
-    );
-  });
-}
-
-function renderLinesWithLists(block: string, resolvedMentions: Set<string>, keyPrefix: string): React.ReactNode[] {
-  const lines = block.split("\n");
-  const out: React.ReactNode[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const bulletM = lines[i].match(/^([ \t]*)([-*•])[ \t]+(.+)$/);
-    if (bulletM) {
-      const items: React.ReactNode[] = [];
-      const startIdx = i;
-      while (i < lines.length) {
-        const m = lines[i].match(/^([ \t]*)([-*•])[ \t]+(.+)$/);
-        if (!m) break;
-        const level = Math.min(3, Math.floor(m[1].replace(/\t/g, "  ").length / 2));
-        items.push(
-          <li key={`${keyPrefix}-ul-${i}`} style={level > 0 ? { marginLeft: `${level * 16}px` } : undefined}>
-            {renderInlineTokens(m[3], resolvedMentions)}
-          </li>
-        );
-        i++;
-      }
-      out.push(
-        <ul key={`${keyPrefix}-ul-grp-${startIdx}`} className="msg-list msg-ul">
-          {items}
-        </ul>
-      );
-      continue;
-    }
-
-    const subAlphaM = lines[i].match(/^([ \t]*)(\d+\.[a-z]+[.)])[ \t]+(.+)$/);
-    const numM = !subAlphaM ? lines[i].match(/^([ \t]*)(\d+)[.)][ \t]+(.+)$/) : null;
-    if (numM || subAlphaM) {
-      const items: React.ReactNode[] = [];
-      const startIdx = i;
-      const startNum = numM ? parseInt(numM[2], 10) : 1;
-      let hasSubAlpha = Boolean(subAlphaM);
-      while (i < lines.length) {
-        const sm = lines[i].match(/^([ \t]*)(\d+\.[a-z]+[.)])[ \t]+(.+)$/);
-        if (sm) {
-          hasSubAlpha = true;
-          items.push(
-            <li key={`${keyPrefix}-sub-${i}`} className="msg-ol-sub">
-              <span className="msg-ol-sub-marker">{sm[2]}</span>{" "}
-              <span>{renderInlineTokens(sm[3], resolvedMentions)}</span>
-            </li>
-          );
-          i++;
-          continue;
-        }
-        const m = lines[i].match(/^([ \t]*)(\d+)[.)][ \t]+(.+)$/);
-        if (!m) break;
-        const level = Math.min(3, Math.floor(m[1].replace(/\t/g, "  ").length / 2));
-        items.push(
-          <li
-            key={`${keyPrefix}-ol-${i}`}
-            value={parseInt(m[2], 10)}
-            style={level > 0 ? { marginLeft: `${level * 16}px` } : undefined}
-          >
-            {renderInlineTokens(m[3], resolvedMentions)}
-          </li>
-        );
-        i++;
-      }
-      out.push(
-        <ol
-          key={`${keyPrefix}-ol-grp-${startIdx}`}
-          start={startNum}
-          className={`msg-list msg-ol ${hasSubAlpha ? "has-sub" : ""}`}
-        >
-          {items}
-        </ol>
-      );
-      continue;
-    }
-
-    out.push(
-      <React.Fragment key={`${keyPrefix}-ln-${i}`}>
-        {renderInlineTokens(lines[i], resolvedMentions)}
-        {i < lines.length - 1 &&
-          !/^([ \t]*)(?:[-*•]|\d+\.[a-z]+[.)]|\d+[.)])[ \t]+/.test(lines[i + 1]) && <br />}
-      </React.Fragment>
-    );
-    i++;
-  }
-  return out;
-}
-
-function renderRichBody(text: string, resolvedMentions: Set<string>): React.ReactNode {
-  const blocks = splitBlocks(text);
-  return blocks.map((block, i) => {
-    if (block.type === "code") {
-      return (
-        <pre key={i} className="code-block">
-          {block.lang && <div className="code-lang">{block.lang}</div>}
-          <code>{block.content}</code>
-        </pre>
-      );
-    }
-    if (block.type === "display-math") {
-      return (
-        <div
-          key={i}
-          className="math-display"
-          title={block.expr.trim()}
-          dangerouslySetInnerHTML={{ __html: renderLatex(block.expr, true) }}
-        />
-      );
-    }
-    const trimmed = block.content.replace(/^\n+|\n+$/g, (m) =>
-      i === 0 || i === blocks.length - 1 ? "" : m.length > 1 ? "\n" : ""
-    );
-    if (!trimmed) return null;
-    return <React.Fragment key={i}>{renderLinesWithLists(trimmed, resolvedMentions, `b${i}`)}</React.Fragment>;
-  });
 }
 
 const FileChip: React.FC<{ fileRef: FileRef }> = ({ fileRef }) => {
@@ -357,7 +142,10 @@ export const MessageItem: React.FC<Props> = React.memo(({ msg, highlighted }) =>
   const [copiedMedia, setCopiedMedia] = useState<string | null>(null);
   const isHuman = msg.verified_human || msg.sender_role === "human";
   const isAlarm = Boolean(msg.mentions?.alarm_id && !msg.sender_conv_id && !isHuman);
-  const resolvedSet = new Set((msg.mentions?.resolved || []).map((h) => h.toLowerCase()));
+  const resolvedSet = useMemo(
+    () => new Set((msg.mentions?.resolved || []).map((h) => h.toLowerCase())),
+    [msg.mentions?.resolved]
+  );
 
   const copyPath = async (p: string) => {
     try {
@@ -451,7 +239,18 @@ export const MessageItem: React.FC<Props> = React.memo(({ msg, highlighted }) =>
         ) : (
           <>
             {msg.text_body && (
-              <div className="msg-text">{isAlarm ? msg.text_body : renderRichBody(msg.text_body, resolvedSet)}</div>
+              <div className={isAlarm ? "msg-text" : "msg-text msg-md"}>
+                {isAlarm ? (
+                  msg.text_body
+                ) : (
+                  <MessageMarkdown
+                    text={msg.text_body}
+                    resolvedMentions={resolvedSet}
+                    humanHandleLower={humanHandleLower}
+                    fileRefs={msg.file_refs}
+                  />
+                )}
+              </div>
             )}
             {msg.file_refs.length > 0 && (
               <div className="file-chip-list">
