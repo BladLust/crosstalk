@@ -90,3 +90,65 @@ def test_desktop_writer_wins_without_retry(monkeypatch):
     }})
     assert run(monkeypatch, proc) == "owned by another client"
     assert [m["method"] for m in messages(proc)].count("thread/resume") == 1
+
+
+def resumed(monkeypatch, *, items=None, status="idle"):
+    # Zero grace deterministically exercises the silent auto-drain path.
+    monkeypatch.setattr(codex_resume, "AUTO_START_GRACE", 0)
+    return [
+        *ready(), {"id": 4, "result": {}},
+        {"id": 5, "result": {"thread": {"id": THREAD, "status": {"type": status}}}},
+        {"id": 6, "result": {"data": [ITEM] if items is None else items, "nextCursor": None}},
+    ]
+
+
+START = {"method": "turn/started", "params": {"threadId": THREAD, "turn": {"id": "t"}}}
+DONE = {"method": "turn/completed", "params": {
+    "threadId": THREAD, "turn": {"id": "t", "status": "completed"},
+}}
+
+
+def test_silent_resume_starts_exact_receipt_without_new_input(monkeypatch):
+    proc = rpc(*resumed(monkeypatch), {"id": 7, "result": {"turn": {"id": "t"}}}, START, DONE)
+    assert run(monkeypatch, proc) == "completed"
+    sent = messages(proc)
+    assert sent[-1] == {"id": 7, "method": "thread/queue/start",
+                        "params": {"threadId": THREAD, "queuedSubmissionId": RECEIPT}}
+    assert [m["method"] for m in sent].count("thread/queue/start") == 1
+    assert "turn/start" not in str(sent) and queue.NOTICE not in str(sent)
+
+
+@pytest.mark.parametrize("items", [
+    [ITEM, dict(ITEM, id="user")], [dict(ITEM, id="another-id")],
+    [dict(ITEM, input=[{"type": "text", "text": "changed"}])],
+])
+def test_mixed_or_edited_after_resume_never_starts(monkeypatch, items):
+    proc = rpc(*resumed(monkeypatch, items=items))
+    assert run(monkeypatch, proc) in ("mixed queue", "receipt mismatch")
+    assert messages(proc)[-1]["method"] == "thread/queue/list"
+
+
+def test_ack_during_resume_prevents_start(monkeypatch):
+    proc = rpc(*resumed(monkeypatch))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    pending = Mock(side_effect=[True, False])
+    assert asyncio.run(codex_resume.resume_pending(
+        "/test/bin/codex", {}, THREAD, RECEIPT, queue.NOTICE, pending,
+    )) == "no longer pending"
+    assert messages(proc)[-1]["method"] == "thread/queue/list"
+
+
+@pytest.mark.parametrize("race", ["active", "drained", "event", "declined"])
+def test_auto_start_races_never_abandon_live_turn(monkeypatch, race):
+    replies = resumed(monkeypatch, items=[] if race == "drained" else None)
+    if race == "active":
+        replies = resumed(monkeypatch, status="active")[:-1]
+    if race == "event":
+        replies.insert(-1, START)
+    if race == "declined":
+        replies.append({"id": 7, "error": {"message": "queued submission not found"}})
+    if race != "event":
+        replies.append(START)
+    proc = rpc(*replies, DONE)
+    assert run(monkeypatch, proc) == "completed"
+    assert [m["method"] for m in messages(proc)].count("thread/queue/start") == int(race == "declined")

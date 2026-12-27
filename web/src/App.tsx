@@ -2305,6 +2305,17 @@ export const App: React.FC = () => {
                       <span>{tr(lang, `已读 #${m.last_read_seq}`, `Read #${m.last_read_seq}`)}</span>
                       {m.watch_online && <span className="watch-on">{tr(lang, "⚡在线", "⚡Live")}</span>}
                     </div>
+                    {m.codex_wake && m.codex_wake !== "consumed" && (
+                      <div className="member-sub" role="status">
+                        {({
+                          queued: tr(lang, "提醒已排队", "Reminder queued"),
+                          retry: tr(lang, "唤醒未确认，将重试", "Wake unconfirmed · retry scheduled"),
+                          busy: tr(lang, "等待现有客户端处理", "Waiting for existing client"),
+                          blocked: tr(lang, "队列已变化，请打开会话", "Queue changed · open thread"),
+                          stalled: tr(lang, "唤醒未确认，请打开会话", "Wake unconfirmed · open thread"),
+                        })[m.codex_wake]}
+                      </div>
+                    )}
                     {usage && (
                       <div className="member-usage" title={usage.title}>
                         <div className="member-usage-top">

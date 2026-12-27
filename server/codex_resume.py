@@ -1,4 +1,4 @@
-"""One-shot Codex stdio app-server client. No queue mutation or manual turn/start."""
+"""Resume a verified Crosstalk reminder without injecting a second user turn."""
 
 from __future__ import annotations
 
@@ -8,9 +8,14 @@ import logging
 from collections.abc import Callable
 
 _log = logging.getLogger(__name__)
+AUTO_START_GRACE = 2
 
 
 class _WriterBusy(Exception):
+    pass
+
+
+class _RpcError(Exception):
     pass
 
 
@@ -58,34 +63,67 @@ class _Session:
             if "error" in msg:
                 if "active writer" in msg["error"]["message"]:
                     raise _WriterBusy
-                raise RuntimeError(method)
+                raise _RpcError(method)
             return msg["result"]
+
+    async def _inspect(self, submission: str, notice: str, expected: str) -> str | None:
+        reply = await self.call("thread/read", threadId=self.thread, includeTurns=False)
+        thread = reply["thread"]
+        if thread["id"] != self.thread or thread["status"]["type"] != expected:
+            return "already loaded"
+        queue = await self.call("thread/queue/list", threadId=self.thread, limit=2)
+        if queue["nextCursor"] is not None or len(queue["data"]) > 1:
+            return "mixed queue"
+        if not queue["data"]:
+            return "consumed"
+        item = queue["data"][0]
+        inputs = item["input"]
+        if (item["id"] != submission or len(inputs) != 1
+                or inputs[0]["type"] != "text" or inputs[0]["text"] != notice):
+            return "receipt mismatch"
+        return None
+
+    async def _wait_started(self) -> None:
+        while self.turn is None:
+            await self.receive()
 
     async def resume(self, submission: str, notice: str, pending: Callable[[], bool]) -> str:
         async with asyncio.timeout(30):
             await self.call("initialize", clientInfo={"name": "crosstalk", "version": "0.1.0"},
                             capabilities={"experimentalApi": True})
             await self.send({"method": "initialized", "params": {}})
-            reply = await self.call("thread/read", threadId=self.thread, includeTurns=False)
-            thread = reply["thread"]
-            if thread["id"] != self.thread or thread["status"]["type"] != "notLoaded":
-                return "already loaded"
-            # A resume can drain more than one item: don't wake unrelated user input.
-            queue = await self.call("thread/queue/list", threadId=self.thread, limit=2)
-            if queue["nextCursor"] is not None or len(queue["data"]) != 1:
-                return "consumed or mixed queue"
-            item = queue["data"][0]
-            inputs = item["input"]
-            if (item["id"] != submission or len(inputs) != 1
-                    or inputs[0]["type"] != "text" or inputs[0]["text"] != notice):
-                return "receipt mismatch"
+            # Resume itself can drain the queue. Never load mixed or edited input.
+            skip = await self._inspect(submission, notice, "notLoaded")
+            if skip:
+                return skip
             if not await asyncio.to_thread(pending):
                 return "no longer pending"
             # notLoaded is local to THIS server. Codex's writer lock arbitrates
             # with Desktop. Do not force a takeover or supply session overrides.
             await self.call("thread/resume", threadId=self.thread, excludeTurns=True)
-            while self.turn is None:
-                await self.receive()
+            try:
+                await asyncio.wait_for(self._wait_started(), timeout=AUTO_START_GRACE)
+            except TimeoutError:
+                # Interrupting the previous turn can leave a resumed thread idle
+                # with input still queued. Re-read both status and receipt; a
+                # turn/started notification can interleave with ANY response.
+                skip = await self._inspect(submission, notice, "idle")
+                if not self.turn and skip in ("mixed queue", "receipt mismatch"):
+                    return skip
+                if not self.turn and not skip:
+                    if not await asyncio.to_thread(pending):
+                        return "no longer pending"
+                    if not self.turn:
+                        try:
+                            await self.call("thread/queue/start", threadId=self.thread,
+                                            queuedSubmissionId=submission)
+                        except _RpcError:
+                            # Auto-drain may have won the race just before start.
+                            # Wait for its event rather than closing its writer.
+                            if not self.turn:
+                                _log.info("Codex queue start declined for %s", self.thread)
+                # A consumed receipt or an active thread can precede turn/started.
+                await self._wait_started()
 
         # Stdio owns the resumed turn. Closing it on the resume response would
         # cut the turn short. Wait on events (not polling), then release the writer.

@@ -158,6 +158,18 @@ CREATE TABLE IF NOT EXISTS message_acks (
 CREATE INDEX IF NOT EXISTS idx_message_acks_target_status
     ON message_acks(target_conv_id, status);
 
+-- One latest native receipt per Codex thread. A receipt cannot follow a rebind.
+CREATE TABLE IF NOT EXISTS codex_wakes (
+    thread_id TEXT PRIMARY KEY,
+    submission TEXT NOT NULL,
+    batch TEXT NOT NULL,
+    sent_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    due_at REAL,
+    updated_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS alarms (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     room_id INTEGER NOT NULL REFERENCES rooms(id),

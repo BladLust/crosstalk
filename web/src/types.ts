@@ -32,6 +32,7 @@ export interface RoomMember {
   status_stale: boolean;
   heartbeat_at: string | null;
   watch_online: boolean;
+  codex_wake?: "queued" | "retry" | "blocked" | "busy" | "stalled" | "consumed";
   last_read_seq: number;
   joined_at: string;
   token_usage?: AgentTokenUsage | null;

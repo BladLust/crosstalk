@@ -223,11 +223,11 @@ def test_delayed_wake_same_batch_still_pending(cli, monkeypatch):
 ])
 def test_no_stale_wake_after_room_or_member_change(cli, monkeypatch, change):
     _accepted(cli)
+    monkeypatch.setattr(queue, "WAKE_DELAY", 0)
     batch, = queue.dispatch_codex([THREAD])
     with db.db_session(write=True) as conn:
         conn.execute(change)
     mention(seq=2)
-    monkeypatch.setattr(queue, "WAKE_DELAY", 0)
     resume = AsyncMock()
     monkeypatch.setattr(queue.codex_resume, "resume_pending", resume)
     asyncio.run(queue.Wakeups()._check(batch))
@@ -258,3 +258,150 @@ def test_shutdown_cancels_pending_check(cli, monkeypatch):
 
     asyncio.run(scenario())
     resume.assert_not_called()
+
+
+def wake_row():
+    with db.db_session() as conn:
+        return conn.execute("SELECT * FROM codex_wakes WHERE thread_id=?", (THREAD,)).fetchone()
+
+
+def test_persisted_receipt_covers_new_mentions_after_ten_minutes_and_restart(cli, monkeypatch):
+    _accepted(cli)
+    monkeypatch.setattr(queue, "WAKE_DELAY", 0)
+    batch, = queue.dispatch_codex([THREAD])
+    monkeypatch.setattr(queue, "COALESCE", 0)
+    mention(seq=2, room=2)
+    assert queue.dispatch_codex([THREAD]) == [batch]
+    assert queue.dispatch_codex(None) == [batch]
+    cli.assert_called_once()
+    assert not rows()[1]["delivered_at"]  # not part of first unread snapshot
+
+    async def scenario():
+        wakeups = queue.Wakeups()
+        await asyncio.gather(wakeups.dispatch(), wakeups.dispatch([THREAD]))
+        await asyncio.gather(*wakeups.tasks)
+        await wakeups.close()
+
+    resume = AsyncMock(return_value="mixed queue")
+    monkeypatch.setattr(queue.codex_resume, "resume_pending", resume)
+    asyncio.run(scenario())
+    assert wake_row()["state"] == "blocked"
+    resume.assert_awaited_once()
+    assert queue.dispatch_codex(None) == []
+    cli.assert_called_once()
+
+
+def test_transient_failure_retries_same_receipt_and_stops(cli, monkeypatch):
+    _accepted(cli)
+    monkeypatch.setattr(queue, "WAKE_DELAY", 0)
+    monkeypatch.setattr(queue, "RETRY_DELAYS", (0, 0))
+    resume = AsyncMock(side_effect=[TimeoutError(), EOFError(), TimeoutError()])
+    monkeypatch.setattr(queue.codex_resume, "resume_pending", resume)
+    batch, = queue.dispatch_codex([THREAD])
+    asyncio.run(queue.Wakeups()._check(batch))
+    assert [call.args[3] for call in resume.await_args_list] == [SUBMISSION] * 3
+    assert wake_row()["state"] == "stalled" and wake_row()["attempts"] == 3
+    assert not queue.dispatch_codex(None)
+    cli.assert_called_once()
+    assert rows()[0]["status"] == "pending"
+
+
+def test_recovery_resumes_remaining_budget_and_ignores_superseded_receipt(cli, monkeypatch):
+    _accepted(cli)
+    batch, = queue.dispatch_codex([THREAD])
+    batch.record("retry", 2, 1)
+    restored, = queue.dispatch_codex(None)
+    assert restored.attempts == 2 and restored.submission == batch.submission
+    resume = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(queue.codex_resume, "resume_pending", resume)
+    asyncio.run(queue.Wakeups()._check(restored))
+    resume.assert_awaited_once()
+    with db.db_session(write=True) as conn:
+        conn.execute("UPDATE message_acks SET status='acked'")
+    mention(seq=2)
+    cli.return_value.stdout = f"Queued message {THREAD} for thread {THREAD}."
+    newer, = queue.dispatch_codex([THREAD])
+    assert not batch.pending() and newer.pending()
+    assert not batch.record("blocked", 1)
+    assert wake_row()["state"] == "queued"
+
+
+def test_deferred_ack_dispatch_after_writer_exits(cli, monkeypatch):
+    _accepted(cli)
+    monkeypatch.setattr(queue, "WAKE_DELAY", 0)
+    wakeups = queue.Wakeups()
+
+    async def active(*args):
+        mention(seq=2)
+        with db.db_session(write=True) as conn:
+            conn.execute("UPDATE message_acks SET status='acked' WHERE message_seq=1")
+        await wakeups.dispatch([THREAD])
+        cli.assert_called_once()  # cannot start during writer shutdown
+        cli.return_value.stdout = f"Queued message {THREAD} for thread {THREAD}."
+        monkeypatch.setattr(queue, "WAKE_DELAY", 600)
+        return "completed"
+
+    async def scenario():
+        batch, = queue.dispatch_codex([THREAD])
+        await wakeups._check(batch)
+        assert cli.call_count == 2 and rows()[1]["delivered_at"]
+        assert wake_row()["submission"] == THREAD and wake_row()["state"] == "queued"
+        await wakeups.close()
+
+    monkeypatch.setattr(queue.codex_resume, "resume_pending", active)
+    asyncio.run(scenario())
+
+
+def test_wake_status_only_visible_for_pending_room_and_clears_on_ack(cli):
+    from server.app import _room_members_payload
+    _accepted(cli)
+    batch, = queue.dispatch_codex([THREAD])
+    batch.record("stalled", 3)
+    with db.db_session(write=True) as conn:
+        assert _room_members_payload(conn, 1)[0]["codex_wake"] == "stalled"
+        assert "codex_wake" not in _room_members_payload(conn, 2)[0]
+        conn.execute("UPDATE message_acks SET status='acked'")
+        assert "codex_wake" not in _room_members_payload(conn, 1)[0]
+
+
+def test_new_mention_after_exhaustion_rechecks_old_id_before_replacement(cli, monkeypatch):
+    _accepted(cli)
+    first, = queue.dispatch_codex([THREAD])
+    first.record("stalled", 3)
+    monkeypatch.setattr(queue, "COALESCE", 0)
+    mention(seq=2)
+    retry, = queue.dispatch_codex([THREAD])
+    assert retry.submission == first.submission
+    cli.assert_called_once()
+    # Only an empty native queue permits the new batch to be delivered.
+    cli.return_value.stdout = f"Queued message {THREAD} for thread {THREAD}."
+    resume = AsyncMock(return_value="consumed")
+    monkeypatch.setattr(queue.codex_resume, "resume_pending", resume)
+
+    async def scenario():
+        wakeups = queue.Wakeups()
+        await wakeups._check(retry)
+        await wakeups.close()
+
+    asyncio.run(scenario())
+    assert cli.call_count == 2 and wake_row()["submission"] == THREAD
+    assert rows()[1]["delivered_at"] and not first.pending()
+
+
+def test_ack_cancels_retries_without_resending(cli, monkeypatch):
+    _accepted(cli)
+    monkeypatch.setattr(queue, "WAKE_DELAY", 0)
+    monkeypatch.setattr(queue, "RETRY_DELAYS", (0, 0))
+
+    async def ack_then_timeout(*args):
+        with db.db_session(write=True) as conn:
+            conn.execute("UPDATE message_acks SET status='acked'")
+        raise TimeoutError
+
+    resume = AsyncMock(side_effect=ack_then_timeout)
+    monkeypatch.setattr(queue.codex_resume, "resume_pending", resume)
+    batch, = queue.dispatch_codex([THREAD])
+    asyncio.run(queue.Wakeups()._check(batch))
+    resume.assert_awaited_once()
+    cli.assert_called_once()
+    assert queue.dispatch_codex() == []

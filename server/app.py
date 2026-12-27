@@ -179,12 +179,18 @@ def _room_members_payload(conn: Any, room_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
         SELECT rm.handle, rm.last_read_seq, rm.joined_at,
+               w.state AS codex_wake,
                a.conv_id, a.platform, a.platform_session_ref, a.host_id,
                a.default_handle, a.status, a.status_updated_at, a.heartbeat_at,
                a.context_used_tokens, a.context_limit_tokens, a.context_remaining_pct,
                a.context_model, a.context_updated_at, a.created_at
         FROM room_members rm
         JOIN agents a ON a.conv_id = rm.conv_id
+        LEFT JOIN codex_wakes w ON w.thread_id = a.conv_id
+            AND a.platform = 'codex' AND a.host_id = 'local'
+            AND EXISTS (SELECT 1 FROM message_acks ma
+                        WHERE ma.target_conv_id = a.conv_id AND ma.room_id = rm.room_id
+                          AND ma.status = 'pending' AND ma.delivered_at = w.sent_at)
         WHERE rm.room_id = ?
         ORDER BY rm.handle COLLATE NOCASE ASC
         """,
@@ -196,6 +202,8 @@ def _room_members_payload(conn: Any, room_id: int) -> list[dict[str, Any]]:
         item["handle"] = r["handle"]
         item["last_read_seq"] = r["last_read_seq"]
         item["joined_at"] = r["joined_at"]
+        if r["codex_wake"]:
+            item["codex_wake"] = r["codex_wake"]
         out.append(item)
     return out
 
@@ -1417,6 +1425,7 @@ def create_app() -> FastAPI:
                 if dup is not None:
                     raise HTTPException(status_code=409, detail=f"目标 new_conv_id 已存在: {new_id}")
                 # Switching to a new conv_id resets old session-scoped context usage and model metadata
+                conn.execute("DELETE FROM codex_wakes WHERE thread_id IN (?, ?)", (old_id, new_id))
                 conn.execute(
                     """
                     UPDATE agents

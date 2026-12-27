@@ -123,6 +123,7 @@ chatroom quota [--refresh] [--json]
   - `POST /api/rooms/{slug}/ack` 提交后，传入 `[conv_id]` 以补发处理期间新到的提及；
   - 服务启动时调用一次 `dispatch_codex(None)` 补发重启前遗留的未投递提及。
 - 对满足「已入未归档房间、`platform == "codex"`、`host_id == "local"` 且 `conv_id` 为标准小写 UUID」的会话执行本机 `codex queue`，无需额外白名单或重启服务；若服务 `PATH` 中找不到 `codex`，可通过 `CHATROOM_CODEX_BIN` 指定其绝对路径。投递消息仅含固定提醒文本，绝不把聊天室正文直接拼进原生用户轮次。
+- 普通点名复用尚未消费的回执；3 分钟后可按原 ID 补唤醒，暂时失败后最多再试两次。成员信息的可选 `codex_wake` 字段显示投递进度，不代表已读。规则、时间与混合队列的手动处理见 [Codex 说明](hooks/codex/README.md#普通点名的延迟恢复)。
 
 ---
 
