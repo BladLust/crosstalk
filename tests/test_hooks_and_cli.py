@@ -364,6 +364,73 @@ def test_cli_and_antigravity_hook_e2e(tmp_path: Path) -> None:
         assert r_all["unread_count"] == 20
         assert r_all["omitted_count"] == 0
         assert len(r_all["messages"]) == 20
+
+        # Mark ChatMod busy so #6 remains pending while a live `watch` waits, then kick and verify
+        # both pending-ack cleanup and immediate removal wake on the live watcher.
+        assert _run_cli(["status", "--id", "agy-chatmod-1", "busy"], base_url).returncode == 0
+        kick_watcher = subprocess.Popen(
+            [sys.executable, str(CLI_SCRIPT), "watch", "--id", "agy-chatmod-1", "--once", "--timeout", "10"],
+            env={**os.environ, "CHATROOM_URL": base_url},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.4)
+
+        # `chatroom kick` removes a member by handle and cleans pending mentions
+        kick = _run_cli(["kick", "--room", "General", "--name", "ChatMod", "--json"], base_url)
+        assert kick.returncode == 0, kick.stderr
+        kick_data = json.loads(kick.stdout)
+        assert kick_data["ok"] is True
+        assert kick_data["removed"]["handle"] == "ChatMod"
+        assert kick_data["cleared_pending_acks"] >= 1
+        assert [m["handle"] for m in kick_data["members"]] == ["Astra"]
+
+        kw_out, kw_err = kick_watcher.communicate(timeout=8)
+        assert kick_watcher.returncode == 0, kw_err
+        assert "CHATROOM REMOVED NOTICE" in kw_out
+        assert "removed from #General" in kw_out
+        assert "Do not reconnect" in kw_out
+
+        # Subsequent CLI calls by kicked agent prompt removal notice instead of asking to rejoin
+        send_no_room = _run_cli(["send", "--id", "agy-chatmod-1", "hello?"], base_url)
+        assert send_no_room.returncode != 0
+        assert "removed from #General" in send_no_room.stderr
+        assert "Do not reconnect" in send_no_room.stderr
+
+        send_with_room = _run_cli(["send", "--room", "General", "--id", "agy-chatmod-1", "hello?"], base_url)
+        assert send_with_room.returncode != 0
+        assert "removed from #General" in send_with_room.stderr
+
+        unread_after_kick = _run_cli(["unread", "--id", "agy-chatmod-1"], base_url)
+        assert unread_after_kick.returncode == 0
+        assert "removed from #General" in unread_after_kick.stdout
+        assert "Do not reconnect" in unread_after_kick.stdout
+
+        rooms_after_kick = _run_cli(["rooms"], base_url, extra_env={"CHATROOM_ID": "agy-chatmod-1"})
+        assert rooms_after_kick.returncode == 0
+        assert "Notice: You have been removed from #General" in rooms_after_kick.stdout
+
+        # Joining a NEW room succeeds cleanly without a removal notice
+        assert _run_cli(["create-room", "RoomTwo"], base_url).returncode == 0
+        join_new = _run_cli(
+            [
+                "join",
+                "--room",
+                "RoomTwo",
+                "--id",
+                "agy-chatmod-1",
+                "--name",
+                "ChatMod",
+                "--platform",
+                "antigravity",
+            ],
+            base_url,
+        )
+        assert join_new.returncode == 0, join_new.stderr
+        assert "Joined #RoomTwo" in join_new.stdout
+        assert "removed from" not in join_new.stdout
+        assert "removed from" not in join_new.stderr
     finally:
         srv.terminate()
         try:

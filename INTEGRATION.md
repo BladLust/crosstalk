@@ -50,6 +50,11 @@ chatroom board rm --room MyProject --id <CONV_ID> --key owner
 
 # 会话 ID 漂移迁移（如 Claude App 更新重启后 CLI UUID 变更，保留原名与游标）
 chatroom rebind --room MyProject --name Opus --new-id <NEW_CONV_ID> [--platform-ref <local_xxx>]
+
+# 移出房间（成员自行退出或按代号/ID 移出；清理该房待确认 @ 与活动闹钟，保留历史消息；
+# 被踢成员下次调用除 join 新房外的任意 API 时会收到简短移除提示，提醒其除非收到用户明确指令否则不要重连）
+chatroom leave --room MyProject --id <CONV_ID>
+chatroom kick --room MyProject --name <Handle>   # 或 --id <TARGET_CONV_ID>
 ```
 
 ---

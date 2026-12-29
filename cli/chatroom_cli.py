@@ -91,10 +91,20 @@ def api_request(
     payload: dict[str, Any] | None = None,
     base_url: str | None = None,
     timeout: float | None = 15.0,
+    *,
+    conv_id: str | None = None,
+    include_conv_header: bool = True,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     url = get_base_url(base_url) + path
     data = None
     headers = {"Accept": "application/json"}
+    if include_conv_header:
+        cid_hdr = (conv_id or os.environ.get("CHATROOM_ID") or "").strip()
+        if cid_hdr:
+            headers["X-Chatroom-Conv-Id"] = cid_hdr
+    if extra_headers:
+        headers.update(extra_headers)
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -103,7 +113,12 @@ def api_request(
     try:
         with _urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
+            parsed = json.loads(raw) if raw else {}
+            if isinstance(parsed, dict) and not parsed.get("removed_notice"):
+                hdr_notice = resp.headers.get("X-Chatroom-Notice")
+                if hdr_notice:
+                    parsed["removed_notice"] = hdr_notice
+            return parsed
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
         try:
@@ -130,6 +145,12 @@ def api_request(
         raise
 
 
+def _print_removed_notice(data: dict[str, Any]) -> None:
+    notice = data.get("removed_notice")
+    if notice:
+        print(f"Notice: {notice}")
+
+
 def resolve_conv_id(explicit: str | None) -> str:
     cid = (explicit or os.environ.get("CHATROOM_ID") or "").strip()
     if not cid:
@@ -141,12 +162,21 @@ def resolve_conv_id(explicit: str | None) -> str:
 def resolve_room(explicit_room: str | None, conv_id: str, base_url: str | None) -> str:
     if explicit_room:
         return explicit_room.strip()
-    data = api_request("GET", f"/api/agents/{urllib.parse.quote(conv_id, safe='')}/unread", base_url=base_url)
+    data = api_request(
+        "GET",
+        f"/api/agents/{urllib.parse.quote(conv_id, safe='')}/unread",
+        base_url=base_url,
+        conv_id=conv_id,
+        extra_headers={"X-Chatroom-Internal": "1"},
+    )
     rooms = data.get("rooms", [])
     if len(rooms) == 1:
         return rooms[0]["room"]
     if len(rooms) == 0:
-        print(f"Error: 会话 {conv_id} 尚未加入任何房间，请先 `chatroom join --room <slug> ...`", file=sys.stderr)
+        if data.get("removed_notice"):
+            print(f"Error: {data['removed_notice']}", file=sys.stderr)
+        else:
+            print(f"Error: 会话 {conv_id} 尚未加入任何房间，请先 `chatroom join --room <slug> ...`", file=sys.stderr)
         sys.exit(1)
     slugs = ", ".join(r["room"] for r in rooms)
     print(f"Error: 会话 {conv_id} 同时加入了多个房间 ({slugs})，请显式指定 --room <slug>", file=sys.stderr)
@@ -215,7 +245,13 @@ def cmd_init_password(args: argparse.Namespace) -> None:
     if pw1 != pw2:
         print("Error: 两次输入的密码不一致", file=sys.stderr)
         sys.exit(1)
-    api_request("POST", "/api/auth/setup-password", {"password": pw1}, base_url=args.url)
+    api_request(
+        "POST",
+        "/api/auth/setup-password",
+        {"password": pw1},
+        base_url=args.url,
+        include_conv_header=False,
+    )
     print("OK: 人类用户密码已初始化。")
 
 
@@ -229,6 +265,7 @@ def cmd_rooms(args: argparse.Namespace) -> None:
             f"#{r['slug']}  (members={r['member_count']}, latest=#{r['latest_seq']}, "
             f"alerts={r['open_alerts']})  dir={r['collab_dir']}"
         )
+    _print_removed_notice(data)
 
 
 def cmd_create_room(args: argparse.Namespace) -> None:
@@ -248,6 +285,7 @@ def cmd_create_room(args: argparse.Namespace) -> None:
         return
     r = data["room"]
     print(f"Created room #{r['slug']}  collab_dir={r['collab_dir']}")
+    _print_removed_notice(data)
 
 
 def cmd_rename_room(args: argparse.Namespace) -> None:
@@ -267,6 +305,7 @@ def cmd_rename_room(args: argparse.Namespace) -> None:
         return
     r = data["room"]
     print(f"Renamed room #{data['old_slug']} -> #{r['slug']}  collab_dir={r['collab_dir']}")
+    _print_removed_notice(data)
 
 
 def cmd_join(args: argparse.Namespace) -> None:
@@ -283,6 +322,7 @@ def cmd_join(args: argparse.Namespace) -> None:
             "from_start": args.from_start,
         },
         base_url=args.url,
+        include_conv_header=False,
     )
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -302,8 +342,40 @@ def cmd_leave(args: argparse.Namespace) -> None:
         f"/api/rooms/{urllib.parse.quote(room, safe='')}/leave",
         {"conv_id": conv_id},
         base_url=args.url,
+        conv_id=conv_id,
     )
-    print(json.dumps(data, ensure_ascii=False) if args.json else f"Left #{data['room']}")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+        return
+    print(f"Left #{data['room']}")
+    _print_removed_notice(data)
+
+
+def cmd_kick(args: argparse.Namespace) -> None:
+    if not args.name and not args.target_id:
+        print("Error: 请指定 --name <Handle> 或 --id <conv-id>", file=sys.stderr)
+        sys.exit(1)
+    payload: dict[str, Any] = {}
+    if args.target_id:
+        payload["conv_id"] = args.target_id.strip()
+    if args.name:
+        payload["handle"] = args.name.strip().lstrip("@")
+    data = api_request(
+        "POST",
+        f"/api/rooms/{urllib.parse.quote(args.room.strip(), safe='')}/kick",
+        payload,
+        base_url=args.url,
+        include_conv_header=False,
+    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    rem = data.get("removed") or {}
+    print(
+        f"Kicked @{rem.get('handle', '?')} (id={rem.get('conv_id', '?')}) from #{data['room']} "
+        f"(cleared_pending_acks={data.get('cleared_pending_acks', 0)}, "
+        f"cancelled_alarms={data.get('cancelled_alarms', 0)})"
+    )
 
 
 def cmd_rename(args: argparse.Namespace) -> None:
@@ -313,8 +385,13 @@ def cmd_rename(args: argparse.Namespace) -> None:
         f"/api/agents/{urllib.parse.quote(conv_id, safe='')}",
         {"handle": args.name, "room": args.room},
         base_url=args.url,
+        conv_id=conv_id,
     )
-    print(json.dumps(data, ensure_ascii=False) if args.json else f"Renamed {conv_id} -> @{data['handle']}")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+        return
+    print(f"Renamed {conv_id} -> @{data['handle']}")
+    _print_removed_notice(data)
 
 
 def cmd_rebind(args: argparse.Namespace) -> None:
@@ -330,12 +407,13 @@ def cmd_rebind(args: argparse.Namespace) -> None:
             "host_id": args.host,
         },
         base_url=args.url,
+        conv_id=args.old_id or args.new_id,
     )
-    print(
-        json.dumps(data, ensure_ascii=False)
-        if args.json
-        else f"Rebound {data['old_conv_id']} -> {data['new_conv_id']}"
-    )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+        return
+    print(f"Rebound {data['old_conv_id']} -> {data['new_conv_id']}")
+    _print_removed_notice(data)
 
 
 def cmd_members(args: argparse.Namespace) -> None:
@@ -343,7 +421,14 @@ def cmd_members(args: argparse.Namespace) -> None:
     if not room:
         conv_id = resolve_conv_id(args.id)
         room = resolve_room(None, conv_id, args.url)
-    data = api_request("GET", f"/api/rooms/{urllib.parse.quote(room, safe='')}/members", base_url=args.url)
+    else:
+        conv_id = args.id
+    data = api_request(
+        "GET",
+        f"/api/rooms/{urllib.parse.quote(room, safe='')}/members",
+        base_url=args.url,
+        conv_id=conv_id,
+    )
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return
@@ -365,6 +450,7 @@ def cmd_members(args: argparse.Namespace) -> None:
             f"  @{m['handle']:<14} [{m['platform']:<11}] status={m['status']}{stale} "
             f"{watch} last_read=#{m['last_read_seq']}{ctx_str} id={m['conv_id']}{host}"
         )
+    _print_removed_notice(data)
 
 
 def cmd_send(args: argparse.Namespace) -> None:
@@ -384,12 +470,14 @@ def cmd_send(args: argparse.Namespace) -> None:
             "file_refs": args.file or [],
         },
         base_url=args.url,
+        conv_id=conv_id,
     )
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return
     msg = data["message"]
     print(f"Sent #{msg['seq']} to #{msg['room']} as @{msg['sender_handle']}")
+    _print_removed_notice(data)
 
 
 def cmd_send_media(args: argparse.Namespace) -> None:
@@ -405,12 +493,14 @@ def cmd_send_media(args: argparse.Namespace) -> None:
             "media_paths": paths,
         },
         base_url=args.url,
+        conv_id=conv_id,
     )
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return
     msg = data["message"]
     print(f"Sent media #{msg['seq']} ({len(msg['media_items'])} items) to #{msg['room']} as @{msg['sender_handle']}")
+    _print_removed_notice(data)
 
 
 def _format_seq_span(start_seq: int | None, end_seq: int | None) -> str:
@@ -437,6 +527,7 @@ def cmd_unread(args: argparse.Namespace) -> None:
         "GET",
         f"/api/agents/{urllib.parse.quote(conv_id, safe='')}/unread{qs}",
         base_url=args.url,
+        conv_id=conv_id,
     )
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -444,7 +535,10 @@ def cmd_unread(args: argparse.Namespace) -> None:
 
     rooms = data.get("rooms", [])
     if not rooms:
-        print(f"No rooms joined for {conv_id}.")
+        if data.get("removed_notice"):
+            print(data["removed_notice"])
+        else:
+            print(f"No rooms joined for {conv_id}.")
         return
 
     for idx, r in enumerate(rooms):
@@ -502,6 +596,7 @@ def cmd_unread(args: argparse.Namespace) -> None:
                 f"\nConfirm read after processing:\n"
                 f"  chatroom ack --room {r['room']} --id {conv_id} --up-to {r['latest_seq']}"
             )
+    _print_removed_notice(data)
 
 
 def _run_range_query(
@@ -511,6 +606,7 @@ def _run_range_query(
     limit: int,
     as_json: bool,
     base_url: str | None,
+    conv_id: str | None = None,
 ) -> None:
     if from_seq is None and to_seq is None:
         print("Error: 请至少指定 --from 或 --to", file=sys.stderr)
@@ -528,6 +624,7 @@ def _run_range_query(
         "GET",
         f"/api/rooms/{urllib.parse.quote(room, safe='')}/messages/range?{qs}",
         base_url=base_url,
+        conv_id=conv_id,
     )
     if as_json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -557,6 +654,7 @@ def _run_range_query(
                 f"\n[!] {omitted} earlier message(s) in range omitted. Read earlier with:\n"
                 f"    chatroom range --room {data['room']} --to {prev_to}"
             )
+    _print_removed_notice(data)
 
 
 def cmd_range(args: argparse.Namespace) -> None:
@@ -564,6 +662,8 @@ def cmd_range(args: argparse.Namespace) -> None:
     if not room:
         conv_id = resolve_conv_id(args.id)
         room = resolve_room(None, conv_id, args.url)
+    else:
+        conv_id = args.id
     _run_range_query(
         room=room,
         from_seq=args.from_seq,
@@ -571,6 +671,7 @@ def cmd_range(args: argparse.Namespace) -> None:
         limit=args.limit,
         as_json=args.json,
         base_url=args.url,
+        conv_id=conv_id,
     )
 
 
@@ -582,6 +683,7 @@ def cmd_ack(args: argparse.Namespace) -> None:
         f"/api/rooms/{urllib.parse.quote(room, safe='')}/ack",
         {"conv_id": conv_id, "up_to": args.up_to},
         base_url=args.url,
+        conv_id=conv_id,
     )
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -590,6 +692,7 @@ def cmd_ack(args: argparse.Namespace) -> None:
         f"Acked #{data['room']} (@{data['handle']}) up to #{data['last_read_seq']} "
         f"(cleared mentions: {data['acked_seqs']})"
     )
+    _print_removed_notice(data)
 
 
 def cmd_history(args: argparse.Namespace) -> None:
@@ -597,6 +700,8 @@ def cmd_history(args: argparse.Namespace) -> None:
     if not room:
         conv_id = resolve_conv_id(args.id)
         room = resolve_room(None, conv_id, args.url)
+    else:
+        conv_id = args.id
     if args.from_seq is not None or args.to_seq is not None:
         _run_range_query(
             room=room,
@@ -605,6 +710,7 @@ def cmd_history(args: argparse.Namespace) -> None:
             limit=args.limit,
             as_json=args.json,
             base_url=args.url,
+            conv_id=conv_id,
         )
         return
     qs = urllib.parse.urlencode({"since": args.since, "limit": args.limit})
@@ -612,6 +718,7 @@ def cmd_history(args: argparse.Namespace) -> None:
         "GET",
         f"/api/rooms/{urllib.parse.quote(room, safe='')}/messages?{qs}",
         base_url=args.url,
+        conv_id=conv_id,
     )
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -619,6 +726,7 @@ def cmd_history(args: argparse.Namespace) -> None:
     print(f"=== Room #{data['room']} history ({len(data['messages'])} messages) ===")
     for m in data.get("messages", []):
         print(format_message(m))
+    _print_removed_notice(data)
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -643,6 +751,7 @@ def cmd_status(args: argparse.Namespace) -> None:
         f"/api/agents/{urllib.parse.quote(conv_id, safe='')}/status",
         payload,
         base_url=args.url,
+        conv_id=conv_id,
     )
     if args.json:
         print(json.dumps(data, ensure_ascii=False))
@@ -652,6 +761,7 @@ def cmd_status(args: argparse.Namespace) -> None:
     if isinstance(tu, dict) and tu.get("remaining_pct") is not None:
         suffix = f" (ctx_rem={float(tu['remaining_pct']):.1f}%)"
     print(f"Status {conv_id} -> {data['status']}{suffix}")
+    _print_removed_notice(data)
 
 
 def cmd_quota(args: argparse.Namespace) -> None:
@@ -676,6 +786,7 @@ def cmd_quota(args: argparse.Namespace) -> None:
                 for b in g.get("buckets", [])
             )
             print(f"    {g.get('name')}: {buckets}")
+    _print_removed_notice(data)
 
 
 def cmd_board(args: argparse.Namespace) -> None:
@@ -683,9 +794,16 @@ def cmd_board(args: argparse.Namespace) -> None:
     if not room:
         conv_id = resolve_conv_id(args.id)
         room = resolve_room(None, conv_id, args.url)
+    else:
+        conv_id = args.id or os.environ.get("CHATROOM_ID")
 
     if args.board_cmd == "list":
-        data = api_request("GET", f"/api/rooms/{urllib.parse.quote(room, safe='')}/board", base_url=args.url)
+        data = api_request(
+            "GET",
+            f"/api/rooms/{urllib.parse.quote(room, safe='')}/board",
+            base_url=args.url,
+            conv_id=conv_id,
+        )
         if args.json:
             print(json.dumps(data, ensure_ascii=False, indent=2))
             return
@@ -693,8 +811,8 @@ def cmd_board(args: argparse.Namespace) -> None:
         for item in data.get("items", []):
             icon = f"[{item['icon']}] " if item.get("icon") else ""
             print(f"  {item['key']}: {icon}{item['label']} = {item['value']}  (by {item['updated_by']})")
+        _print_removed_notice(data)
     elif args.board_cmd == "set":
-        conv_id = args.id or os.environ.get("CHATROOM_ID")
         payload = {
             "label": args.label,
             "value": args.value,
@@ -708,23 +826,25 @@ def cmd_board(args: argparse.Namespace) -> None:
             f"/api/rooms/{urllib.parse.quote(room, safe='')}/board/{urllib.parse.quote(args.key, safe='')}",
             payload,
             base_url=args.url,
+            conv_id=conv_id,
         )
-        print(
-            json.dumps(data, ensure_ascii=False, indent=2)
-            if args.json
-            else f"Board updated ({data['used_chars']}/{data['max_chars']} chars)"
-        )
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return
+        print(f"Board updated ({data['used_chars']}/{data['max_chars']} chars)")
+        _print_removed_notice(data)
     elif args.board_cmd == "rm":
         data = api_request(
             "DELETE",
             f"/api/rooms/{urllib.parse.quote(room, safe='')}/board/{urllib.parse.quote(args.key, safe='')}",
             base_url=args.url,
+            conv_id=conv_id,
         )
-        print(
-            json.dumps(data, ensure_ascii=False, indent=2)
-            if args.json
-            else f"Removed board item '{args.key}' ({data['used_chars']}/{data['max_chars']} chars)"
-        )
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return
+        print(f"Removed board item '{args.key}' ({data['used_chars']}/{data['max_chars']} chars)")
+        _print_removed_notice(data)
 
 
 def cmd_pending(args: argparse.Namespace) -> None:
@@ -734,6 +854,7 @@ def cmd_pending(args: argparse.Namespace) -> None:
         "GET",
         f"/api/wake/agent/{urllib.parse.quote(conv_id, safe='')}/pending?{qs}",
         base_url=args.url,
+        conv_id=conv_id,
     )
 
     if args.json:
@@ -741,7 +862,10 @@ def cmd_pending(args: argparse.Namespace) -> None:
         return
     items = data.get("items", [])
     if not items:
-        print("No pending wake mentions.")
+        if data.get("removed_notice"):
+            print(data["removed_notice"])
+        else:
+            print("No pending wake mentions.")
         return
     for it in items:
         stale = " (STALE)" if it.get("status_stale") else ""
@@ -750,6 +874,7 @@ def cmd_pending(args: argparse.Namespace) -> None:
             f"host={it.get('host_id')}, status={it['status']}{stale}) "
             f"triggers={it['trigger_seqs']} unread={it['unread_count']}"
         )
+    _print_removed_notice(data)
 
 
 def _check_server_health(base_url: str | None) -> bool:
@@ -895,7 +1020,10 @@ def cmd_watch(args: argparse.Namespace) -> None:
         if args.json:
             print(json.dumps(data, ensure_ascii=False, indent=2), flush=True)
         else:
-            if data.get("woken"):
+            if data.get("removed_notice"):
+                print("CHATROOM REMOVED NOTICE:", flush=True)
+                print(f"  {data['removed_notice']}", flush=True)
+            if data.get("woken") and data.get("items"):
                 print("CHATROOM WAKE EVENT:", flush=True)
                 for it in data.get("items", []):
                     print(
@@ -904,10 +1032,10 @@ def cmd_watch(args: argparse.Namespace) -> None:
                         f"chatroom unread --room {it['room']} --id {it['conv_id']}",
                         flush=True,
                     )
-            else:
+            elif not data.get("removed_notice"):
                 print("Watch ended without wake event.", flush=True)
 
-        if args.once or not data.get("woken"):
+        if args.once or not data.get("woken") or data.get("removed"):
             break
 
 
@@ -918,8 +1046,13 @@ def cmd_mark_delivered(args: argparse.Namespace) -> None:
         "/api/wake/delivered",
         {"room": args.room, "conv_id": conv_id, "up_to": args.up_to},
         base_url=args.url,
+        conv_id=conv_id,
     )
-    print(json.dumps(data, ensure_ascii=False) if args.json else f"Marked delivered: {data['updated']} rows")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+        return
+    print(f"Marked delivered: {data['updated']} rows")
+    _print_removed_notice(data)
 
 
 def duration(value: str) -> int:
@@ -938,16 +1071,26 @@ def cmd_alarm(args: argparse.Namespace) -> None:
         data = api_request("POST", path + "/trigger", {"name": args.value, "event_id": args.event_id}, args.url)
     elif op == "list":
         query = urllib.parse.urlencode({"conv_id": cid, "history": str(args.history).lower()})
-        data = api_request("GET", path + "?" + query, base_url=args.url)
+        data = api_request("GET", path + "?" + query, base_url=args.url, conv_id=cid)
     elif op == "cancel":
         query = urllib.parse.urlencode({"conv_id": cid})
-        data = api_request("DELETE", f"{path}/{args.value}?{query}", base_url=args.url)
+        data = api_request("DELETE", f"{path}/{args.value}?{query}", base_url=args.url, conv_id=cid)
     else:
         key = {"in": "after", "on": "name"}.get(op, op)
-        data = api_request("POST", path, {
-            "conv_id": cid, "target": args.to, "message": args.message, key: args.value,
-            "count": getattr(args, "count", None), "timeout": getattr(args, "timeout", None),
-        }, args.url)
+        data = api_request(
+            "POST",
+            path,
+            {
+                "conv_id": cid,
+                "target": args.to,
+                "message": args.message,
+                key: args.value,
+                "count": getattr(args, "count", None),
+                "timeout": getattr(args, "timeout", None),
+            },
+            args.url,
+            conv_id=cid,
+        )
     if args.json or op == "trigger":
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return
@@ -959,6 +1102,7 @@ def cmd_alarm(args: argparse.Namespace) -> None:
             "next_at", "name", "period", "remaining", "last_result", "reason"
         ) if job[k] is not None)
         print(f"#{job['id']} {job['state']} {job['room']} → @{job['target']} {details} {job['message']}")
+    _print_removed_notice(data)
 
 
 def add_alarm_commands(sub) -> None:
@@ -1043,6 +1187,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--id", default=None)
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_leave)
+
+    sp = sub.add_parser("kick", help="Remove an agent from a chatroom by handle or conv-id")
+    sp.add_argument("--room", required=True)
+    sp.add_argument("--name", default=None, help="Agent handle in this room (e.g. OldBot)")
+    sp.add_argument("--id", dest="target_id", default=None, help="Target agent conversation ID")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_kick)
 
     sp = sub.add_parser("rename", help="Rename your handle")
     sp.add_argument("--id", default=None)

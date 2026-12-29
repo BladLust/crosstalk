@@ -11,6 +11,7 @@ import secrets
 import shutil
 import stat
 import threading
+import urllib.parse
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,7 +20,7 @@ from typing import Any, AsyncIterator, Iterable, Literal
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -472,6 +473,11 @@ class LeaveRoomReq(BaseModel):
     conv_id: str
 
 
+class KickMemberReq(BaseModel):
+    conv_id: str | None = None
+    handle: str | None = None
+
+
 class RenameAgentReq(BaseModel):
     handle: str
     room: str | None = None
@@ -736,6 +742,44 @@ def create_app() -> FastAPI:
             media_type="application/json; charset=utf-8",
         )
 
+    _ROOM_API_RE = re.compile(r"^/api/rooms/([^/]+)(?:/(.*))?$")
+
+    def _is_hook_request(request: Request) -> bool:
+        return request.headers.get("x-chatroom-hook") == "1"
+
+    def _should_consume_notice(request: Request) -> bool:
+        return (not _is_hook_request(request)) and request.headers.get("x-chatroom-internal") != "1"
+
+    def _attach_agent_notice(
+        payload: dict[str, Any],
+        conv_id: str | None,
+        request: Request,
+    ) -> dict[str, Any]:
+        request.state.removed_notice_handled = True
+        if _is_hook_request(request):
+            return payload
+        return db.attach_removed_notice(
+            payload,
+            conv_id,
+            consume=_should_consume_notice(request),
+        )
+
+    def _raise_if_removed_from_room(
+        slug: str,
+        conv_id: str | None,
+        request: Request,
+    ) -> None:
+        if _is_hook_request(request):
+            return
+        notice = db.check_room_slug_removed(
+            slug,
+            conv_id,
+            mark_notified=_should_consume_notice(request),
+        )
+        if notice:
+            request.state.removed_notice_handled = True
+            raise HTTPException(status_code=403, detail=notice)
+
     @app.middleware("http")
     async def host_guard_and_localhost_redirect(request: Request, call_next: Any) -> Any:
         # 1. Prevent DNS rebinding: only accept local Host headers
@@ -762,7 +806,93 @@ def create_app() -> FastAPI:
             if request.url.query:
                 target += f"?{request.url.query}"
             return RedirectResponse(url=target, status_code=307)
-        return await call_next(request)
+
+        # 3. Kicked-agent notice enforcement for callers sending X-Chatroom-Conv-Id
+        #    (exempt: POST /api/rooms/{slug}/join, admin kick/delete, SSE, raw files, hooks).
+        header_conv_id = (request.headers.get("x-chatroom-conv-id") or "").strip()
+        path = request.url.path
+        room_match = _ROOM_API_RE.match(path)
+        room_slug_raw = urllib.parse.unquote(room_match.group(1)) if room_match else None
+        room_subpath = (room_match.group(2) or "") if room_match else ""
+        is_join_api = bool(room_match and request.method == "POST" and room_subpath == "join")
+        is_kick_api = bool(
+            room_match
+            and (
+                (request.method == "POST" and room_subpath == "kick")
+                or (request.method == "DELETE" and room_subpath.startswith("members/"))
+            )
+        )
+        notice_eligible = bool(
+            header_conv_id
+            and path.startswith("/api/")
+            and not _is_hook_request(request)
+            and not is_join_api
+            and not is_kick_api
+            and path not in ("/api/events", "/api/files/raw")
+        )
+        if notice_eligible and room_slug_raw:
+            notice = db.check_room_slug_removed(
+                room_slug_raw,
+                header_conv_id,
+                mark_notified=_should_consume_notice(request),
+            )
+            if notice:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": notice},
+                    headers={"X-Chatroom-Notice": notice},
+                    media_type="application/json; charset=utf-8",
+                )
+
+        response = await call_next(request)
+
+        if (
+            notice_eligible
+            and not getattr(request.state, "removed_notice_handled", False)
+            and 200 <= response.status_code < 300
+            and response.headers.get("content-type", "").startswith("application/json")
+        ):
+            removed_rooms, removed_notice = db.consume_agent_removal_notices(
+                header_conv_id,
+                consume=_should_consume_notice(request),
+            )
+            if removed_notice:
+                body_chunks: list[bytes] = []
+                async for chunk in response.body_iterator:
+                    body_chunks.append(chunk)
+                raw_body = b"".join(body_chunks)
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8"))
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    parsed.setdefault("removed_rooms", removed_rooms)
+                    parsed.setdefault("removed_notice", removed_notice)
+                    resp_headers = {
+                        k: v
+                        for k, v in response.headers.items()
+                        if k.lower() not in ("content-length", "content-type")
+                    }
+                    resp_headers["X-Chatroom-Notice"] = removed_notice
+                    return JSONResponse(
+                        status_code=response.status_code,
+                        content=parsed,
+                        headers=resp_headers,
+                        media_type="application/json; charset=utf-8",
+                    )
+                resp_headers = {
+                    k: v
+                    for k, v in response.headers.items()
+                    if k.lower() != "content-length"
+                }
+                resp_headers["X-Chatroom-Notice"] = removed_notice
+                return Response(
+                    content=raw_body,
+                    status_code=response.status_code,
+                    headers=resp_headers,
+                    media_type=response.media_type,
+                )
+        return response
 
     # ---- Health & Auth ----
 
@@ -1144,7 +1274,8 @@ def create_app() -> FastAPI:
         }
 
     @app.post("/api/rooms/{slug}/join")
-    def join_room(slug: str, req: JoinRoomReq) -> dict[str, Any]:
+    def join_room(slug: str, req: JoinRoomReq, request: Request) -> dict[str, Any]:
+        request.state.removed_notice_handled = True
         conv_id = req.conv_id.strip()
         if not conv_id:
             raise HTTPException(status_code=400, detail="conv_id 不能为空")
@@ -1251,6 +1382,7 @@ def create_app() -> FastAPI:
                     (handle, room_row["id"], conv_id),
                 )
 
+            db.clear_removed_member_notice(conn, room_row["id"], conv_id)
             members = _room_members_payload(conn, room_row["id"])
             room_info = dict(room_row)
 
@@ -1271,12 +1403,31 @@ def create_app() -> FastAPI:
             "host_id": host_id,
         }
 
-    @app.post("/api/rooms/{slug}/leave")
-    def leave_room(slug: str, req: LeaveRoomReq) -> dict[str, Any]:
+    def _remove_room_member(
+        slug: str,
+        *,
+        conv_id: str | None,
+        handle: str | None,
+        request: Request,
+        record_removal_notice: bool = False,
+    ) -> dict[str, Any]:
+        cid_in = (conv_id or "").strip()
+        handle_in = (handle or "").strip().lstrip("@")
+        if not cid_in and not handle_in:
+            raise HTTPException(status_code=400, detail="请提供要移出的 conv_id 或 handle")
+
+        if not record_removal_notice and cid_in:
+            _raise_if_removed_from_room(slug, cid_in, request)
+
         committed_seqs: dict[int, int] = {}
         room_id = 0
         room_slug = ""
+        target_conv_id = ""
+        target_handle = ""
+        cleared_pending_acks = 0
+        cancelled_alarms = 0
         members: list[dict[str, Any]] = []
+
         with db.db_session(
             write=True,
             on_commit=lambda: _record_room_commits([room_id], committed_seqs),
@@ -1284,18 +1435,102 @@ def create_app() -> FastAPI:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
                 raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
-            cur = conn.execute(
-                "DELETE FROM room_members WHERE room_id = ? AND conv_id = ?",
-                (room_row["id"], req.conv_id.strip()),
-            )
-            if cur.rowcount == 0:
-                raise HTTPException(status_code=404, detail="该会话不在此房间中")
-            members = _room_members_payload(conn, room_row["id"])
             room_id = int(room_row["id"])
             room_slug = str(room_row["slug"])
+
+            if cid_in:
+                member_row = conn.execute(
+                    "SELECT conv_id, handle FROM room_members WHERE room_id = ? AND conv_id = ?",
+                    (room_id, cid_in),
+                ).fetchone()
+            else:
+                member_row = conn.execute(
+                    "SELECT conv_id, handle FROM room_members WHERE room_id = ? AND handle = ? COLLATE NOCASE",
+                    (room_id, handle_in),
+                ).fetchone()
+            if member_row is None:
+                raise HTTPException(status_code=404, detail="该会话不在此房间中")
+
+            target_conv_id = str(member_row["conv_id"])
+            target_handle = str(member_row["handle"])
+
+            conn.execute(
+                "DELETE FROM room_members WHERE room_id = ? AND conv_id = ?",
+                (room_id, target_conv_id),
+            )
+            cleared_pending_acks = conn.execute(
+                """
+                DELETE FROM message_acks
+                WHERE room_id = ? AND target_conv_id = ? AND status = 'pending'
+                """,
+                (room_id, target_conv_id),
+            ).rowcount
+            cancelled_alarms = conn.execute(
+                """
+                UPDATE alarms SET state = 'cancelled', next_at = NULL
+                WHERE room_id = ? AND target = ? AND state = 'active'
+                """,
+                (room_id, target_conv_id),
+            ).rowcount
+
+            still_pending_elsewhere = conn.execute(
+                """
+                SELECT 1
+                FROM message_acks ma
+                JOIN room_members rm ON rm.room_id = ma.room_id AND rm.conv_id = ma.target_conv_id
+                JOIN rooms r ON r.id = ma.room_id
+                WHERE ma.target_conv_id = ? AND ma.status = 'pending' AND r.archived = 0
+                LIMIT 1
+                """,
+                (target_conv_id,),
+            ).fetchone()
+            if still_pending_elsewhere is None:
+                conn.execute("DELETE FROM codex_wakes WHERE thread_id = ?", (target_conv_id,))
+
+            if record_removal_notice:
+                db.record_removed_member_notice(conn, room_id, room_slug, target_conv_id, target_handle)
+            else:
+                db.clear_removed_member_notice(conn, room_id, target_conv_id)
+
+            members = _room_members_payload(conn, room_id)
+
+        if cancelled_alarms > 0 and hasattr(request.app.state, "alarms"):
+            request.app.state.alarms.changed.set()
+        if record_removal_notice:
+            broker.notify_agent(target_conv_id)
         _enrich_members(members)
         _publish_room_members_sse(room_id, room_slug, members, committed_seqs[room_id])
-        return {"ok": True, "room": room_slug}
+        resp: dict[str, Any] = {
+            "ok": True,
+            "room": room_slug,
+            "removed": {"conv_id": target_conv_id, "handle": target_handle},
+            "cleared_pending_acks": cleared_pending_acks,
+            "cancelled_alarms": cancelled_alarms,
+            "members": members,
+        }
+        if not record_removal_notice:
+            _attach_agent_notice(resp, target_conv_id, request)
+        else:
+            request.state.removed_notice_handled = True
+        return resp
+
+    @app.post("/api/rooms/{slug}/leave")
+    def leave_room(slug: str, req: LeaveRoomReq, request: Request) -> dict[str, Any]:
+        return _remove_room_member(
+            slug, conv_id=req.conv_id, handle=None, request=request, record_removal_notice=False
+        )
+
+    @app.post("/api/rooms/{slug}/kick")
+    def kick_room_member(slug: str, req: KickMemberReq, request: Request) -> dict[str, Any]:
+        return _remove_room_member(
+            slug, conv_id=req.conv_id, handle=req.handle, request=request, record_removal_notice=True
+        )
+
+    @app.delete("/api/rooms/{slug}/members/{conv_id}")
+    def delete_room_member(slug: str, conv_id: str, request: Request) -> dict[str, Any]:
+        return _remove_room_member(
+            slug, conv_id=conv_id, handle=None, request=request, record_removal_notice=True
+        )
 
     # ---- Agents ----
 
@@ -1324,8 +1559,10 @@ def create_app() -> FastAPI:
         return {"agents": agents}
 
     @app.patch("/api/agents/{conv_id}")
-    def rename_agent(conv_id: str, req: RenameAgentReq) -> dict[str, Any]:
+    def rename_agent(conv_id: str, req: RenameAgentReq, request: Request) -> dict[str, Any]:
         new_handle = _validate_handle(req.handle)
+        if req.room:
+            _raise_if_removed_from_room(req.room, conv_id, request)
         committed_seqs: dict[int, int] = {}
         updated_rooms: list[tuple[int, str, list[dict[str, Any]]]] = []
         with db.db_session(
@@ -1380,10 +1617,10 @@ def create_app() -> FastAPI:
         for room_id, room_slug, members in updated_rooms:
             _enrich_members(members)
             _publish_room_members_sse(room_id, room_slug, members, committed_seqs[room_id])
-        return {"ok": True, "conv_id": conv_id, "handle": new_handle}
+        return _attach_agent_notice({"ok": True, "conv_id": conv_id, "handle": new_handle}, conv_id, request)
 
     @app.post("/api/agents/rebind")
-    def rebind_agent(req: RebindAgentReq) -> dict[str, Any]:
+    def rebind_agent(req: RebindAgentReq, request: Request) -> dict[str, Any]:
         new_id = req.new_conv_id.strip()
         if not new_id:
             raise HTTPException(status_code=400, detail="new_conv_id 不能为空")
@@ -1471,7 +1708,7 @@ def create_app() -> FastAPI:
         for room_id, room_slug, members in updated_rooms:
             _enrich_members(members)
             _publish_room_members_sse(room_id, room_slug, members, committed_seqs[room_id])
-        return {"ok": True, "old_conv_id": old_id, "new_conv_id": new_id}
+        return _attach_agent_notice({"ok": True, "old_conv_id": old_id, "new_conv_id": new_id}, new_id, request)
 
     @app.get("/api/quota")
     async def get_quota(refresh: bool = Query(default=False)) -> dict[str, Any]:
@@ -1502,7 +1739,7 @@ def create_app() -> FastAPI:
         return claude_mod.install()
 
     @app.post("/api/agents/{conv_id}/status")
-    def update_agent_status(conv_id: str, req: AgentStatusReq) -> dict[str, Any]:
+    def update_agent_status(conv_id: str, req: AgentStatusReq, request: Request) -> dict[str, Any]:
         status = req.status.strip().lower()
         if status not in config.VALID_STATUSES:
             raise HTTPException(
@@ -1644,13 +1881,17 @@ def create_app() -> FastAPI:
             _publish_room_members_sse(room_id, room_slug, members, committed_seqs[room_id])
         if status == "idle":
             broker.notify_agent(conv_id)
-        return {
-            "ok": True,
-            "conv_id": conv_id,
-            "status": status,
-            "status_updated_at": now,
-            "token_usage": token_usage,
-        }
+        return _attach_agent_notice(
+            {
+                "ok": True,
+                "conv_id": conv_id,
+                "status": status,
+                "status_updated_at": now,
+                "token_usage": token_usage,
+            },
+            conv_id,
+            request,
+        )
 
     @app.get("/api/agents/{conv_id}/unread")
     async def get_agent_unread(
@@ -1659,8 +1900,11 @@ def create_app() -> FastAPI:
         room: str | None = None,
         limit: int = Query(default=DEFAULT_UNREAD_LIMIT, ge=0, le=500),
     ) -> dict[str, Any]:
+        if room:
+            _raise_if_removed_from_room(room, conv_id, request)
         await request.app.state.alarms.before_read(conv_id)
-        return await asyncio.to_thread(read_unread, conv_id, room, limit)
+        res = await asyncio.to_thread(read_unread, conv_id, room, limit)
+        return _attach_agent_notice(res, conv_id, request)
 
     def read_unread(conv_id: str, room: str | None, limit: int = DEFAULT_UNREAD_LIMIT) -> dict[str, Any]:
         with db.db_session() as conn:
@@ -2365,11 +2609,15 @@ def create_app() -> FastAPI:
 
     @app.post("/api/rooms/{slug}/messages")
     def agent_send_message(
-        slug: str, req: AgentSendMessageReq, background_tasks: BackgroundTasks
+        slug: str,
+        req: AgentSendMessageReq,
+        request: Request,
+        background_tasks: BackgroundTasks,
     ) -> dict[str, Any]:
         conv_id = req.conv_id.strip()
         if not conv_id or conv_id.lower() in config.RESERVED_HANDLES:
             raise HTTPException(status_code=403, detail="Agent 接口严禁使用保留或人类身份")
+        _raise_if_removed_from_room(slug, conv_id, request)
 
         media_items: list[dict[str, Any]] = []
         if req.kind == "media":
@@ -2437,7 +2685,7 @@ def create_app() -> FastAPI:
                 sender=human_alert["sender_handle"],
                 preview=human_alert["preview"],
             )
-        return {"message": msg}
+        return _attach_agent_notice({"message": msg}, conv_id, request)
 
     @app.post("/api/rooms/{slug}/human-send")
     def human_send_message(
@@ -2541,8 +2789,14 @@ def create_app() -> FastAPI:
         }
 
     @app.post("/api/rooms/{slug}/ack")
-    def ack_room(slug: str, req: AckReq, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    def ack_room(
+        slug: str,
+        req: AckReq,
+        request: Request,
+        background_tasks: BackgroundTasks,
+    ) -> dict[str, Any]:
         conv_id = req.conv_id.strip()
+        _raise_if_removed_from_room(slug, conv_id, request)
         now = db.utc_now_iso()
         committed_seqs: dict[int, int] = {}
         room_id = 0
@@ -2611,14 +2865,18 @@ def create_app() -> FastAPI:
             committed_seqs[room_id],
         )
         background_tasks.add_task(app.state.codex.dispatch, [conv_id])
-        return {
-            "ok": True,
-            "room": room_slug,
-            "conv_id": conv_id,
-            "handle": handle,
-            "last_read_seq": new_cursor,
-            "acked_seqs": acked_seqs,
-        }
+        return _attach_agent_notice(
+            {
+                "ok": True,
+                "room": room_slug,
+                "conv_id": conv_id,
+                "handle": handle,
+                "last_read_seq": new_cursor,
+                "acked_seqs": acked_seqs,
+            },
+            conv_id,
+            request,
+        )
 
     # ---- Uploads & Local File Actions ----
 
@@ -2749,7 +3007,10 @@ def create_app() -> FastAPI:
             return db.serialize_board(conn, room_row)
 
     @app.put("/api/rooms/{slug}/board/{key}")
-    def put_board_item(slug: str, key: str, req: BoardSetReq) -> dict[str, Any]:
+    def put_board_item(slug: str, key: str, req: BoardSetReq, request: Request) -> dict[str, Any]:
+        caller_conv_id = (req.conv_id or request.headers.get("x-chatroom-conv-id") or "").strip() or None
+        if caller_conv_id:
+            _raise_if_removed_from_room(slug, caller_conv_id, request)
         clean_key = key.strip()
         if not BOARD_KEY_RE.match(clean_key):
             raise HTTPException(status_code=400, detail="board key 仅支持字母/数字/._-，长度 1-48")
@@ -2811,10 +3072,15 @@ def create_app() -> FastAPI:
             board = db.serialize_board(conn, room_row)
 
         broker.publish_sse("board_updated", {"room": board["room"], "board": board})
+        if caller_conv_id:
+            return _attach_agent_notice(board, caller_conv_id, request)
         return board
 
     @app.delete("/api/rooms/{slug}/board/{key}")
-    def delete_board_item(slug: str, key: str) -> dict[str, Any]:
+    def delete_board_item(slug: str, key: str, request: Request) -> dict[str, Any]:
+        caller_conv_id = (request.headers.get("x-chatroom-conv-id") or "").strip() or None
+        if caller_conv_id:
+            _raise_if_removed_from_room(slug, caller_conv_id, request)
         with db.db_session(write=True) as conn:
             room_row = db.get_room_by_slug(conn, slug)
             if room_row is None:
@@ -2825,6 +3091,8 @@ def create_app() -> FastAPI:
             )
             board = db.serialize_board(conn, room_row)
         broker.publish_sse("board_updated", {"room": board["room"], "board": board})
+        if caller_conv_id:
+            return _attach_agent_notice(board, caller_conv_id, request)
         return board
 
     # ---- Human Alerts (@human) ----
@@ -2873,10 +3141,12 @@ def create_app() -> FastAPI:
     @app.get("/api/wake/agent/{conv_id}/pending")
     def wake_agent_pending(
         conv_id: str,
+        request: Request,
         cooldown: int = Query(default=config.DEFAULT_COOLDOWN_SECONDS, ge=0),
     ) -> dict[str, Any]:
         with db.db_session() as conn:
-            return _query_agent_pending(conn, conv_id, cooldown_seconds=cooldown)
+            res = _query_agent_pending(conn, conv_id, cooldown_seconds=cooldown)
+        return _attach_agent_notice(res, conv_id, request)
 
     @app.get("/api/wake/agent/{conv_id}/wait")
     async def wake_agent_wait(
@@ -2890,6 +3160,7 @@ def create_app() -> FastAPI:
         Long-poll wait for a single agent across all rooms (Antigravity Reactive Wakeup).
         Marks the agent's wake channel online while connected.
         """
+        request.state.removed_notice_handled = True
         ev = broker.register_agent_waiter(conv_id)
         deadline = (asyncio.get_running_loop().time() + timeout) if timeout > 0 else None
         try:
@@ -2899,13 +3170,34 @@ def create_app() -> FastAPI:
                 ev.clear()
                 with db.db_session() as conn:
                     res = _query_agent_pending(conn, conv_id, cooldown_seconds=cooldown)
+                removed_rooms, removed_notice = db.consume_agent_removal_notices(
+                    conv_id,
+                    consume=True,
+                    include_notified_if_no_rooms=True,
+                )
                 if res.get("registered"):
                     agent = res["agent"]
                     ready = (not only_idle) or (agent["status"] != "busy")
                     if ready:
                         request.app.state.alarms.collect(conv_id, ev, res)
+                    if removed_notice:
+                        return {
+                            "woken": True,
+                            "removed": True,
+                            "removed_rooms": removed_rooms,
+                            "removed_notice": removed_notice,
+                            **res,
+                        }
                     if ready and res["items"]:
                         return {"woken": True, **res}
+                elif removed_notice:
+                    return {
+                        "woken": True,
+                        "removed": True,
+                        "removed_rooms": removed_rooms,
+                        "removed_notice": removed_notice,
+                        **res,
+                    }
                 wait_slice = 25.0
                 if deadline is not None:
                     remaining = deadline - asyncio.get_running_loop().time()
@@ -2921,7 +3213,9 @@ def create_app() -> FastAPI:
             broker.unregister_agent_waiter(conv_id, ev)
 
     @app.post("/api/wake/delivered")
-    def mark_delivered(req: MarkDeliveredReq) -> dict[str, Any]:
+    def mark_delivered(req: MarkDeliveredReq, request: Request) -> dict[str, Any]:
+        cid = req.conv_id.strip()
+        _raise_if_removed_from_room(req.room, cid, request)
         now = db.utc_now_iso()
         with db.db_session(write=True) as conn:
             room_row = db.get_room_by_slug(conn, req.room)
@@ -2933,9 +3227,13 @@ def create_app() -> FastAPI:
                 SET delivered_at = ?
                 WHERE room_id = ? AND target_conv_id = ? AND message_seq <= ? AND status = 'pending'
                 """,
-                (now, room_row["id"], req.conv_id.strip(), int(req.up_to)),
+                (now, room_row["id"], cid, int(req.up_to)),
             )
-        return {"ok": True, "updated": cur.rowcount, "delivered_at": now}
+        return _attach_agent_notice(
+            {"ok": True, "updated": cur.rowcount, "delivered_at": now},
+            cid,
+            request,
+        )
 
     # ---- SSE Stream ----
 

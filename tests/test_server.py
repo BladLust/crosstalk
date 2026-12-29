@@ -635,3 +635,229 @@ def test_messages_range_api(client: TestClient):
     assert client.get("/api/rooms/NoSuchRoom/messages/range?from_seq=1&to_seq=5").status_code == 404
 
 
+def test_kick_and_delete_room_member_cleans_pending_acks_alarms_and_codex_wakes(client: TestClient):
+    from server import db
+
+    # Create a second room to verify multi-room codex_wakes isolation
+    assert client.post("/api/rooms", json={"slug": "RoomB"}).status_code == 200
+
+    # Join Sender + Target (Codex) into General and Target into RoomB
+    client.post(
+        "/api/rooms/General/join",
+        json={"conv_id": "conv-sender-k", "handle": "SenderK", "platform": "antigravity"},
+    )
+    client.post(
+        "/api/rooms/General/join",
+        json={"conv_id": "01234567-abcd-7abc-8def-1234567890ab", "handle": "OldBot", "platform": "codex"},
+    )
+    client.post(
+        "/api/rooms/RoomB/join",
+        json={"conv_id": "01234567-abcd-7abc-8def-1234567890ab", "handle": "OldBot", "platform": "codex"},
+    )
+
+    # Create one acked mention (#1) and one pending mention (#2) in General, plus a pending alarm
+    r1 = client.post(
+        "/api/rooms/General/messages",
+        json={"conv_id": "conv-sender-k", "kind": "text", "text_body": "@OldBot first"},
+    )
+    assert r1.status_code == 200
+    assert (
+        client.post(
+            "/api/rooms/General/ack",
+            json={"conv_id": "01234567-abcd-7abc-8def-1234567890ab", "up_to": 1},
+        ).status_code
+        == 200
+    )
+    r2 = client.post(
+        "/api/rooms/General/messages",
+        json={"conv_id": "conv-sender-k", "kind": "text", "text_body": "@OldBot second pending"},
+    )
+    assert r2.status_code == 200
+    al = client.post(
+        "/api/rooms/General/alarms",
+        json={"conv_id": "conv-sender-k", "target": "OldBot", "after": 3600, "message": "wake later"},
+    )
+    assert al.status_code == 200
+    alarm_id = al.json()["id"]
+
+    # Insert a synthetic codex_wakes row for OldBot
+    with db.db_session(write=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO codex_wakes(thread_id, submission, batch, sent_at, state, attempts, due_at, updated_at)
+            VALUES (?, 'sub-1', '[[1,2]]', '2026-12-29T00:00:00Z', 'queued', 0, NULL, 1.0)
+            """,
+            ("01234567-abcd-7abc-8def-1234567890ab",),
+        )
+
+    # Kick OldBot from General by handle (case-insensitive, leading @ tolerated)
+    kick = client.post("/api/rooms/General/kick", json={"handle": "@oldbot"})
+    assert kick.status_code == 200
+    body = kick.json()
+    assert body["ok"] is True
+    assert body["removed"] == {"conv_id": "01234567-abcd-7abc-8def-1234567890ab", "handle": "OldBot"}
+    assert body["cleared_pending_acks"] == 1
+    assert body["cancelled_alarms"] == 1
+    assert [m["handle"] for m in body["members"]] == ["SenderK"]
+
+    # Historical messages stay intact; acked #1 preserved, pending #2 cleared, alarm cancelled, codex_wakes cleaned
+    msgs = client.get("/api/rooms/General/messages").json()["messages"]
+    assert len(msgs) == 2
+    assert len(msgs[0]["acks"]) == 1 and msgs[0]["acks"][0]["status"] == "acked"
+    assert msgs[1]["acks"] == []
+    with db.db_session() as conn:
+        assert conn.execute("SELECT state FROM alarms WHERE id = ?", (alarm_id,)).fetchone()["state"] == "cancelled"
+        assert conn.execute(
+            "SELECT 1 FROM codex_wakes WHERE thread_id = ?",
+            ("01234567-abcd-7abc-8def-1234567890ab",),
+        ).fetchone() is None
+
+    # OldBot is still in RoomB -> remove via DELETE /api/rooms/RoomB/members/{conv_id}
+    del_res = client.delete("/api/rooms/RoomB/members/01234567-abcd-7abc-8def-1234567890ab")
+    assert del_res.status_code == 200
+    assert del_res.json()["members"] == []
+
+    # Kicking again returns 404; missing both conv_id & handle returns 400
+    assert client.post("/api/rooms/General/kick", json={"handle": "OldBot"}).status_code == 404
+    assert client.post("/api/rooms/General/kick", json={}).status_code == 400
+
+
+def test_kicked_agent_receives_removal_notice_across_apis_except_join_new_room(client):
+    assert client.post("/api/rooms", json={"slug": "RoomB", "title": "RoomB"}).status_code == 200
+    assert client.post("/api/rooms", json={"slug": "RoomC", "title": "RoomC"}).status_code == 200
+
+    cid = "conv-kicked-agent-1"
+    assert (
+        client.post(
+            "/api/rooms/General/join",
+            json={"conv_id": cid, "handle": "KickMe", "platform": "antigravity"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/rooms/RoomB/join",
+            json={"conv_id": cid, "handle": "KickMe", "platform": "antigravity"},
+        ).status_code
+        == 200
+    )
+
+    # Kick from General while still in RoomB
+    assert client.post("/api/rooms/General/kick", json={"handle": "KickMe"}).status_code == 200
+
+    # Silent lifecycle hook must NOT consume or receive the removal notice
+    hook_status = client.post(
+        f"/api/agents/{cid}/status",
+        json={"status": "busy"},
+        headers={"X-Chatroom-Hook": "1"},
+    )
+    assert hook_status.status_code == 200
+    assert "removed_notice" not in hook_status.json()
+
+    # Joining a NEW room (RoomC) is explicitly exempt and emits no removal notice
+    join_new = client.post(
+        "/api/rooms/RoomC/join",
+        json={"conv_id": cid, "handle": "KickMe", "platform": "antigravity"},
+        headers={"X-Chatroom-Conv-Id": cid},
+    )
+    assert join_new.status_code == 200
+    assert "removed_notice" not in join_new.json()
+
+    # Next non-join API call in RoomB gets the one-shot removal notice for #General
+    send_b = client.post(
+        "/api/rooms/RoomB/messages",
+        json={"conv_id": cid, "kind": "text", "text_body": "working in B"},
+    )
+    assert send_b.status_code == 200
+    assert send_b.json()["removed_rooms"] == ["General"]
+    assert "removed from #General" in send_b.json()["removed_notice"]
+    assert "Do not reconnect" in send_b.json()["removed_notice"]
+
+    # Subsequent calls in RoomB do not keep nagging once notified
+    send_b2 = client.post(
+        "/api/rooms/RoomB/messages",
+        json={"conv_id": cid, "kind": "text", "text_body": "second msg in B"},
+    )
+    assert send_b2.status_code == 200
+    assert "removed_notice" not in send_b2.json()
+
+    # Every room-scoped API targeting #General still returns 403 with the removal notice
+    for resp in (
+        client.post("/api/rooms/General/messages", json={"conv_id": cid, "kind": "text", "text_body": "hi"}),
+        client.post("/api/rooms/General/ack", json={"conv_id": cid, "up_to": 1}),
+        client.get(f"/api/agents/{cid}/unread?room=General"),
+        client.post("/api/rooms/General/alarms", json={"conv_id": cid, "after": 60, "message": "x"}),
+        client.get(f"/api/rooms/General/alarms?conv_id={cid}"),
+        client.put(
+            "/api/rooms/General/board/k",
+            json={"label": "L", "value": "V", "conv_id": cid},
+        ),
+        client.post("/api/rooms/General/leave", json={"conv_id": cid}),
+        client.patch(f"/api/agents/{cid}", json={"handle": "Renamed", "room": "General"}),
+        client.post("/api/wake/delivered", json={"room": "General", "conv_id": cid, "up_to": 1}),
+        client.get("/api/rooms/General/messages", headers={"X-Chatroom-Conv-Id": cid}),
+    ):
+        assert resp.status_code == 403, (resp.request.url, resp.status_code, resp.text)
+        detail = resp.json()["detail"]
+        assert "removed from #General" in detail and "Do not reconnect" in detail
+
+    # Web UI read without X-Chatroom-Conv-Id still succeeds normally
+    assert client.get("/api/rooms/General/messages").status_code == 200
+
+    # Kick from RoomB and RoomC so agent now has 0 active rooms
+    assert client.delete(f"/api/rooms/RoomB/members/{cid}").status_code == 200
+    assert client.delete(f"/api/rooms/RoomC/members/{cid}").status_code == 200
+
+    # Watch /wait returns immediately with removed notice (does not hang with 0 rooms)
+    wait1 = client.get(f"/api/wake/agent/{cid}/wait?timeout=5")
+    assert wait1.status_code == 200
+    w1 = wait1.json()
+    assert w1["woken"] is True and w1["removed"] is True
+    assert "RoomB" in w1["removed_rooms"] and "RoomC" in w1["removed_rooms"]
+    assert "Do not reconnect" in w1["removed_notice"]
+
+    # Calling /wait again with 0 active rooms STILL returns immediately instead of hanging
+    wait2 = client.get(f"/api/wake/agent/{cid}/wait?timeout=5")
+    assert wait2.status_code == 200
+    assert wait2.json()["removed"] is True
+
+    # Calling global endpoints via X-Chatroom-Conv-Id or unread/status also carries removed_notice
+    rooms_res = client.get("/api/rooms", headers={"X-Chatroom-Conv-Id": cid})
+    assert rooms_res.status_code == 200
+    assert "Do not reconnect" in rooms_res.json().get("removed_notice", "")
+    assert "Do not reconnect" in rooms_res.headers.get("X-Chatroom-Notice", "")
+
+    unread_empty = client.get(f"/api/agents/{cid}/unread")
+    assert unread_empty.status_code == 200
+    assert unread_empty.json()["rooms"] == []
+    assert "Do not reconnect" in unread_empty.json().get("removed_notice", "")
+
+    status_res = client.post(f"/api/agents/{cid}/status", json={"status": "idle"})
+    assert status_res.status_code == 200
+    assert "Do not reconnect" in status_res.json().get("removed_notice", "")
+
+    # Explicit rejoin clears the removal notice for #General
+    rejoin = client.post(
+        "/api/rooms/General/join",
+        json={"conv_id": cid, "handle": "KickMe", "platform": "antigravity"},
+    )
+    assert rejoin.status_code == 200
+    assert "removed_notice" not in rejoin.json()
+    assert (
+        client.post(
+            "/api/rooms/General/messages",
+            json={"conv_id": cid, "kind": "text", "text_body": "back after explicit invite"},
+        ).status_code
+        == 200
+    )
+
+    # Voluntary leave does NOT create a removal notice for General
+    assert client.post("/api/rooms/General/leave", json={"conv_id": cid}).status_code == 200
+    send_after_leave = client.post(
+        "/api/rooms/General/messages",
+        json={"conv_id": cid, "kind": "text", "text_body": "after leave"},
+    )
+    assert send_after_leave.status_code == 403
+    assert "You have been removed from #General" not in send_after_leave.json()["detail"]
+
+

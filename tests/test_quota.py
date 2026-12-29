@@ -412,7 +412,7 @@ def test_cli_status_context_flags_and_quota_command(
 ):
     captured: list[tuple[str, str, dict[str, Any] | None]] = []
 
-    def fake_api_request(method: str, path: str, payload=None, base_url=None, timeout=15.0):
+    def fake_api_request(method: str, path: str, payload=None, base_url=None, timeout=15.0, **_kwargs):
         captured.append((method, path, payload))
         if path.startswith("/api/quota"):
             return {
@@ -730,7 +730,7 @@ def test_cli_quota_timeout_headroom_and_timeout_error_handling(
     # 2. CLI quota passes timeout strictly larger than server-side default agy timeout
     captured_timeouts: list[float | None] = []
 
-    def spy_api_request(method: str, path: str, payload=None, base_url=None, timeout=15.0):
+    def spy_api_request(method: str, path: str, payload=None, base_url=None, timeout=15.0, **_kwargs):
         captured_timeouts.append(timeout)
         return {"fetched_at": "2026-12-21T00:00:00Z", "providers": []}
 
@@ -1362,9 +1362,9 @@ def test_antigravity_transcript_auto_context_and_symlink_safety(
     monkeypatch: pytest.MonkeyPatch,
 ):
     brain_root = tmp_path / "agy_brain"
-    local_uuid = "239fceb4-ca46-46dd-93b3-634138936d77"
-    unknown_model_uuid = "239fceb4-ca46-46dd-93b3-634138936d78"
-    symlink_uuid = "239fceb4-ca46-46dd-93b3-634138936d79"
+    local_uuid = "11111111-2222-4333-8444-555555555551"
+    unknown_model_uuid = "11111111-2222-4333-8444-555555555552"
+    symlink_uuid = "11111111-2222-4333-8444-555555555553"
     monkeypatch.setenv("CHATROOM_AGY_BRAIN_DIR", str(brain_root))
     monkeypatch.delenv("CHATROOM_AGY_CONTEXT_LIMIT", raising=False)
     quota.clear_caches()

@@ -54,7 +54,7 @@ def _urlopen(req: urllib.request.Request, timeout: float | None = None):
 def _http_json(method: str, path: str, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any] | None]:
     url = DEFAULT_URL + path
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "X-Chatroom-Hook": "1"}
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)

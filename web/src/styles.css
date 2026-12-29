@@ -443,6 +443,42 @@ code {
 }
 .member-handle {
   font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.member-kick-btn {
+  margin-left: auto;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 5px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.14s ease, color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
+}
+.member-row:hover .member-kick-btn,
+.member-row:focus-within .member-kick-btn,
+.member-kick-btn:focus-visible {
+  opacity: 1;
+}
+.member-kick-btn:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: rgba(220, 38, 38, 0.3);
+}
+@media (hover: none), (pointer: coarse) {
+  .member-kick-btn {
+    opacity: 0.72;
+  }
 }
 .status-dot {
   width: 7px;
@@ -2076,6 +2112,46 @@ a.file-chip-name:hover { text-decoration: underline; }
   border-color: transparent;
   padding: 4px 9px;
   font-size: 12px;
+}
+.btn-danger {
+  border: 1px solid var(--danger);
+  background: var(--danger);
+  color: #ffffff;
+  border-radius: 8px;
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: opacity 0.15s ease, filter 0.15s ease;
+}
+.btn-danger:hover:not(:disabled) {
+  filter: brightness(0.92);
+}
+.kick-member-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.kick-member-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.kick-member-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+}
+.kick-member-id {
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-all;
 }
 button:disabled {
   opacity: 0.5;

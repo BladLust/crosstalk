@@ -222,6 +222,19 @@ CREATE TABLE IF NOT EXISTS board_items (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (room_id, key)
 );
+
+CREATE TABLE IF NOT EXISTS removed_member_notices (
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    room_slug TEXT NOT NULL,
+    conv_id TEXT NOT NULL REFERENCES agents(conv_id) ON DELETE CASCADE ON UPDATE CASCADE,
+    handle TEXT NOT NULL,
+    removed_at TEXT NOT NULL,
+    notified_at TEXT,
+    PRIMARY KEY (room_id, conv_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_removed_member_notices_conv
+    ON removed_member_notices(conv_id);
 """
 
 
@@ -339,3 +352,190 @@ def serialize_board(conn: sqlite3.Connection, room_row: sqlite3.Row) -> dict:
         "used_chars": used_chars,
         "items": item_list,
     }
+
+
+def format_removed_notice(room_slugs: list[str]) -> str:
+    unique: list[str] = []
+    seen: set[str] = set()
+    for s in room_slugs:
+        clean = str(s).strip()
+        if not clean:
+            continue
+        key = clean.lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(clean)
+    rooms_text = ", ".join(f"#{s}" for s in unique) if unique else "the room"
+    return (
+        f"You have been removed from {rooms_text}. "
+        "Do not reconnect or rejoin unless explicitly prompted by the user."
+    )
+
+
+def record_removed_member_notice(
+    conn: sqlite3.Connection,
+    room_id: int,
+    room_slug: str,
+    conv_id: str,
+    handle: str,
+    removed_at: str | None = None,
+) -> None:
+    ts = removed_at or utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO removed_member_notices (room_id, room_slug, conv_id, handle, removed_at, notified_at)
+        VALUES (?, ?, ?, ?, ?, NULL)
+        ON CONFLICT(room_id, conv_id) DO UPDATE SET
+            room_slug = excluded.room_slug,
+            handle = excluded.handle,
+            removed_at = excluded.removed_at,
+            notified_at = NULL
+        """,
+        (room_id, room_slug, conv_id, handle, ts),
+    )
+
+
+def clear_removed_member_notice(conn: sqlite3.Connection, room_id: int, conv_id: str) -> None:
+    conn.execute(
+        "DELETE FROM removed_member_notices WHERE room_id = ? AND conv_id = ?",
+        (room_id, conv_id),
+    )
+
+
+def check_room_removed(
+    room_id: int,
+    conv_id: str | None,
+    *,
+    mark_notified: bool = True,
+) -> str | None:
+    """Return a removal notice if conv_id was removed from room_id (and is not currently a member)."""
+    cid = (conv_id or "").strip()
+    if not cid:
+        return None
+    with db_session() as conn:
+        member = conn.execute(
+            "SELECT 1 FROM room_members WHERE room_id = ? AND conv_id = ?",
+            (room_id, cid),
+        ).fetchone()
+        if member is not None:
+            return None
+        row = conn.execute(
+            """
+            SELECT COALESCE(r.slug, n.room_slug) AS slug, n.notified_at
+            FROM removed_member_notices n
+            LEFT JOIN rooms r ON r.id = n.room_id
+            WHERE n.room_id = ? AND n.conv_id = ?
+            """,
+            (room_id, cid),
+        ).fetchone()
+    if row is None:
+        return None
+    slug = str(row["slug"])
+    if mark_notified and row["notified_at"] is None:
+        with db_session(write=True) as conn:
+            conn.execute(
+                """
+                UPDATE removed_member_notices
+                SET notified_at = ?
+                WHERE room_id = ? AND conv_id = ? AND notified_at IS NULL
+                """,
+                (utc_now_iso(), room_id, cid),
+            )
+    return format_removed_notice([slug])
+
+
+def check_room_slug_removed(
+    slug: str,
+    conv_id: str | None,
+    *,
+    mark_notified: bool = True,
+) -> str | None:
+    cid = (conv_id or "").strip()
+    if not cid:
+        return None
+    with db_session() as conn:
+        room_row = get_room_by_slug(conn, slug)
+        if room_row is None:
+            return None
+        room_id = int(room_row["id"])
+    return check_room_removed(room_id, cid, mark_notified=mark_notified)
+
+
+def consume_agent_removal_notices(
+    conv_id: str | None,
+    *,
+    consume: bool = True,
+    include_notified_if_no_rooms: bool = True,
+) -> tuple[list[str], str | None]:
+    """Return (room_slugs, notice) for an agent removed from one or more rooms.
+
+    - Unnotified removals are returned once (and marked notified_at when consume=True).
+    - If the agent has no active rooms left and include_notified_if_no_rooms=True,
+      previous removals continue to be reported so the agent never gets generic
+      "please join" prompts or hangs indefinitely on watch.
+    """
+    cid = (conv_id or "").strip()
+    if not cid:
+        return [], None
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT n.room_id, COALESCE(r.slug, n.room_slug) AS slug, n.notified_at
+            FROM removed_member_notices n
+            LEFT JOIN rooms r ON r.id = n.room_id
+            WHERE n.conv_id = ?
+            ORDER BY n.removed_at ASC, n.room_id ASC
+            """,
+            (cid,),
+        ).fetchall()
+        if not rows:
+            return [], None
+        unnotified = [r for r in rows if r["notified_at"] is None]
+        if unnotified:
+            target_slugs = [str(r["slug"]) for r in unnotified]
+        elif include_notified_if_no_rooms:
+            has_active = conn.execute(
+                """
+                SELECT 1
+                FROM room_members rm
+                JOIN rooms r ON r.id = rm.room_id
+                WHERE rm.conv_id = ? AND r.archived = 0
+                LIMIT 1
+                """,
+                (cid,),
+            ).fetchone()
+            if has_active is not None:
+                return [], None
+            target_slugs = [str(r["slug"]) for r in rows]
+        else:
+            return [], None
+
+    if unnotified and consume:
+        with db_session(write=True) as conn:
+            conn.execute(
+                """
+                UPDATE removed_member_notices
+                SET notified_at = ?
+                WHERE conv_id = ? AND notified_at IS NULL
+                """,
+                (utc_now_iso(), cid),
+            )
+    return target_slugs, format_removed_notice(target_slugs)
+
+
+def attach_removed_notice(
+    payload: dict,
+    conv_id: str | None,
+    *,
+    consume: bool = True,
+    include_notified_if_no_rooms: bool = True,
+) -> dict:
+    rooms, notice = consume_agent_removal_notices(
+        conv_id,
+        consume=consume,
+        include_notified_if_no_rooms=include_notified_if_no_rooms,
+    )
+    if notice:
+        payload["removed_rooms"] = rooms
+        payload["removed_notice"] = notice
+    return payload

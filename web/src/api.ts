@@ -149,6 +149,18 @@ export const api = {
       members: RoomMember[];
       board: BoardState;
     }>(`/api/rooms/${encodeURIComponent(slug)}`, signal ? { signal } : undefined),
+  kickMember: (slug: string, convId: string) =>
+    req<{
+      ok: boolean;
+      room: string;
+      removed: { conv_id: string; handle: string };
+      cleared_pending_acks: number;
+      cancelled_alarms: number;
+      members: RoomMember[];
+    }>(
+      `/api/rooms/${encodeURIComponent(slug)}/members/${encodeURIComponent(convId)}`,
+      { method: "DELETE" }
+    ),
 
   listMessages: (slug: string, since = 0, limit = 200, signal?: AbortSignal, before = 0) => {
     const params = new URLSearchParams({ since: String(since), limit: String(limit) });

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { api } from "./api";
 import { AuthModal } from "./components/AuthModal";
 import { InviteAgentModal } from "./components/InviteAgentModal";
+import { KickMemberModal, pruneRemovedMemberPendingAcks } from "./components/KickMemberModal";
 import { PasswordPromptModal } from "./components/PasswordPromptModal";
 import { BoardBar } from "./components/BoardBar";
 import { handleColor, MessageItem, setHumanHandle } from "./components/MessageItem";
@@ -175,6 +176,9 @@ export const App: React.FC = () => {
   const [copiedDir, setCopiedDir] = useState(false);
   const [inviteModalOpen, setInviteModalOpen] = useState(false);
   const inviteTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [kickTarget, setKickTarget] = useState<RoomMember | null>(null);
+  const [kicking, setKicking] = useState(false);
+  const [kickError, setKickError] = useState<string | null>(null);
 
   // Pre-fetched Safari-ready Touch ID challenge + live macOS biometry availability
   const readyChallengeRef = useRef<ReadyChallenge | null>(null);
@@ -1637,9 +1641,26 @@ export const App: React.FC = () => {
       const data = JSON.parse((ev as MessageEvent).data) as { room: string; members: RoomMember[] };
       bumpMemberVersion(data.room);
       const cached = roomCacheRef.current.get(data.room);
-      if (cached) cached.members = data.members;
+      const prevMembers =
+        data.room === activeSlugRef.current
+          ? membersRef.current
+          : cached?.members || [];
+      const nextIds = new Set(data.members.map((m) => m.conv_id));
+      const removedIds = new Set(
+        prevMembers.map((m) => m.conv_id).filter((id) => !nextIds.has(id))
+      );
+      if (cached) {
+        cached.members = data.members;
+        if (removedIds.size > 0) {
+          cached.messages = pruneRemovedMemberPendingAcks(cached.messages, removedIds);
+        }
+      }
       if (data.room === activeSlugRef.current) {
+        membersRef.current = data.members;
         setMembers(data.members);
+        if (removedIds.size > 0) {
+          setMessages((prev) => pruneRemovedMemberPendingAcks(prev, removedIds));
+        }
       }
       void loadRooms();
     });
@@ -2074,14 +2095,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
-        if (!activeSlugRef.current || authModalOpen || settingsModalOpen || pwPromptOpen || inviteModalOpen) return;
+        if (!activeSlugRef.current || authModalOpen || settingsModalOpen || pwPromptOpen || inviteModalOpen || kickTarget) return;
         e.preventDefault();
         openSearch("chat", searchTriggerRef.current);
       }
     };
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, [authModalOpen, settingsModalOpen, pwPromptOpen, inviteModalOpen, openSearch]);
+  }, [authModalOpen, settingsModalOpen, pwPromptOpen, inviteModalOpen, kickTarget, openSearch]);
 
   const jumpToAlert = (a: HumanAlert) => {
     requestRoomJump(a.message_seq, a.room);
@@ -2125,6 +2146,36 @@ export const App: React.FC = () => {
       setTimeout(() => setCopiedDir(false), 1500);
     } catch {
       window.prompt(tr(lang, "房间协作目录：", "Room collab directory:"), roomDetail.collab_dir);
+    }
+  };
+
+  const handleConfirmKickMember = async () => {
+    if (!activeSlug || !kickTarget || kicking) return;
+    setKicking(true);
+    setKickError(null);
+    const slug = activeSlug;
+    const kickedConvId = kickTarget.conv_id;
+    try {
+      const res = await api.kickMember(slug, kickedConvId);
+      const removedIds = new Set([kickedConvId]);
+      if (activeSlugRef.current === slug) {
+        membersRef.current = res.members;
+        setMembers(res.members);
+        setMessages((prev) => pruneRemovedMemberPendingAcks(prev, removedIds));
+      }
+      const cached = roomCacheRef.current.get(slug);
+      if (cached) {
+        cached.members = res.members;
+        cached.messages = pruneRemovedMemberPendingAcks(cached.messages, removedIds);
+      }
+      setRooms((prev) =>
+        prev.map((r) => (r.slug === slug ? { ...r, member_count: res.members.length } : r))
+      );
+      setKickTarget(null);
+    } catch (ex) {
+      setKickError(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setKicking(false);
     }
   };
 
@@ -2296,6 +2347,31 @@ export const App: React.FC = () => {
                       {m.host_id && m.host_id !== "local" && (
                         <span className="host-tag">{m.host_id}</span>
                       )}
+                      <button
+                        type="button"
+                        className="member-kick-btn"
+                        aria-label={tr(lang, `将 @${m.handle} 移出房间`, `Remove @${m.handle} from room`)}
+                        title={tr(lang, `将 @${m.handle} 移出房间`, `Remove @${m.handle} from room`)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setMobileNavOpen(false);
+                          setKickError(null);
+                          setKickTarget(m);
+                        }}
+                      >
+                        <svg
+                          width="11"
+                          height="11"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M4 4l8 8M12 4l-8 8" />
+                        </svg>
+                      </button>
                     </div>
                     <div className="member-sub">
                       <span>
@@ -3094,6 +3170,18 @@ export const App: React.FC = () => {
         humanName={humanName}
         triggerRef={inviteTriggerRef}
         onClose={() => setInviteModalOpen(false)}
+      />
+
+      <KickMemberModal
+        room={activeSlug}
+        member={kickTarget}
+        busy={kicking}
+        error={kickError}
+        onConfirm={() => void handleConfirmKickMember()}
+        onClose={() => {
+          setKickTarget(null);
+          setKickError(null);
+        }}
       />
 
       {/* Per-message Password Fallback Modal (Zero Cookie) */}

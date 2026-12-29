@@ -99,8 +99,25 @@ def describe(conn, aid: int):
     return data
 
 
+def _ensure_member_or_removed(slug: str, cid: str | None, *, mark_notified: bool = True) -> None:
+    if cid is None:
+        return
+    notice = db.check_room_slug_removed(slug, cid, mark_notified=mark_notified)
+    if notice:
+        raise HTTPException(403, notice)
+
+
+def _attach_alarm_notice(result: dict, conv_id: str | None, request: Request) -> dict:
+    request.state.removed_notice_handled = True
+    if request.headers.get("x-chatroom-hook") == "1":
+        return result
+    consume = request.headers.get("x-chatroom-internal") != "1"
+    return db.attach_removed_notice(result, conv_id, consume=consume)
+
+
 @router.post("")
 async def create_alarm(slug: str, req: AlarmRequest, request: Request):
+    _ensure_member_or_removed(slug, req.conv_id, mark_notified=request.headers.get("x-chatroom-hook") != "1")
     with db.db_session(write=True) as conn:
         rid = room(conn, slug, req.conv_id)["id"]
         member = conn.execute(
@@ -119,21 +136,24 @@ async def create_alarm(slug: str, req: AlarmRequest, request: Request):
         ).lastrowid
         result = describe(conn, aid)
     request.app.state.alarms.changed.set()
-    return result
+    return _attach_alarm_notice(result, req.conv_id, request)
 
 
 @router.get("")
-def list_alarms(slug: str, conv_id: str, history: bool = False):
+def list_alarms(slug: str, conv_id: str, request: Request, history: bool = False):
+    _ensure_member_or_removed(slug, conv_id, mark_notified=request.headers.get("x-chatroom-hook") != "1")
     with db.db_session() as conn:
         rid = room(conn, slug, conv_id)["id"]
         ids = conn.execute("""
             SELECT id FROM alarms WHERE room_id=? AND (creator=? OR target=?)
             AND (? OR state='active') ORDER BY id DESC""", (rid, conv_id, conv_id, history))
-        return {"alarms": [describe(conn, row[0]) for row in ids]}
+        result = {"alarms": [describe(conn, row[0]) for row in ids]}
+    return _attach_alarm_notice(result, conv_id, request)
 
 
 @router.delete("/{aid}")
 async def cancel_alarm(slug: str, aid: int, conv_id: str, request: Request):
+    _ensure_member_or_removed(slug, conv_id, mark_notified=request.headers.get("x-chatroom-hook") != "1")
     with db.db_session(write=True) as conn:
         rid = room(conn, slug, conv_id)["id"]
         if not conn.execute("""
@@ -144,7 +164,7 @@ async def cancel_alarm(slug: str, aid: int, conv_id: str, request: Request):
             raise HTTPException(404, "找不到该会话可取消的活动闹钟")
         result = describe(conn, aid)
     request.app.state.alarms.changed.set()
-    return result
+    return _attach_alarm_notice(result, conv_id, request)
 
 
 def reserve(conn, alarm, due: float, steps: int = 1):
