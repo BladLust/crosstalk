@@ -192,6 +192,7 @@ export const App: React.FC = () => {
   const [kickTarget, setKickTarget] = useState<RoomMember | null>(null);
   const [kicking, setKicking] = useState(false);
   const [kickError, setKickError] = useState<string | null>(null);
+  const [allToggleBusyId, setAllToggleBusyId] = useState<string | null>(null);
   const [codexHandoffConvId, setCodexHandoffConvId] = useState<string | null>(null);
   const [codexModeBusyId, setCodexModeBusyId] = useState<string | null>(null);
   const [codexInterrupting, setCodexInterrupting] = useState(false);
@@ -1820,9 +1821,25 @@ export const App: React.FC = () => {
   const mentionCandidates = useMemo(() => {
     if (mentionQuery === null) return [];
     const q = mentionQuery.toLowerCase();
+    const includedCount = members.filter((m) => m.include_in_all !== false).length;
+    const totalCount = members.length;
+    const allSubtitle =
+      totalCount > 0 && includedCount < totalCount
+        ? tr(
+            lang,
+            `唤醒已加入 @all 的 ${includedCount}/${totalCount} 位 Agent`,
+            `Wake ${includedCount}/${totalCount} agents included in @all`
+          )
+        : tr(lang, "唤醒本房间全部 Agent", "Wake all agents in this room");
     const list = [
-      { handle: "all", subtitle: tr(lang, "唤醒本房间全部 Agent", "Wake all agents in this room") },
-      ...members.map((m) => ({ handle: m.handle, subtitle: `${m.platform} · ${m.status}` })),
+      { handle: "all", subtitle: allSubtitle },
+      ...members.map((m) => ({
+        handle: m.handle,
+        subtitle:
+          m.include_in_all === false
+            ? `${m.platform} · ${m.status} · ${tr(lang, "不响应 @all", "excluded from @all")}`
+            : `${m.platform} · ${m.status}`,
+      })),
     ];
     return list.filter((c) => c.handle.toLowerCase().includes(q));
   }, [mentionQuery, members, lang]);
@@ -2286,6 +2303,28 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleToggleIncludeInAll = async (member: RoomMember) => {
+    const slug = activeSlugRef.current;
+    if (!slug || allToggleBusyId) return;
+    const nextVal = member.include_in_all === false;
+    setAllToggleBusyId(member.conv_id);
+    try {
+      const res = await api.setMemberIncludeInAll(slug, member.conv_id, nextVal);
+      if (activeSlugRef.current === slug) {
+        membersRef.current = res.members;
+        setMembers(res.members);
+      }
+      const cached = roomCacheRef.current.get(slug);
+      if (cached) {
+        cached.members = res.members;
+      }
+    } catch {
+      // Ignore transient failure; SSE keeps member state consistent
+    } finally {
+      setAllToggleBusyId(null);
+    }
+  };
+
   const applyCodexControlUpdate = useCallback((convId: string, control: CodexControl) => {
     for (const cached of roomCacheRef.current.values()) {
       if (cached.members.some((m) => m.conv_id === convId)) {
@@ -2574,6 +2613,42 @@ export const App: React.FC = () => {
                       </span>
                       <span>{tr(lang, `已读 #${m.last_read_seq}`, `Read #${m.last_read_seq}`)}</span>
                       {m.watch_online && <span className="watch-on">{tr(lang, "⚡在线", "⚡Live")}</span>}
+                      {(() => {
+                        const included = m.include_in_all !== false;
+                        const busyToggle = allToggleBusyId === m.conv_id;
+                        return (
+                          <button
+                            type="button"
+                            className={`member-all-toggle${included ? " is-included" : " is-excluded"}`}
+                            disabled={busyToggle}
+                            aria-pressed={included}
+                            aria-label={
+                              included
+                                ? tr(lang, `已将 @${m.handle} 包含在 @all 中，点击排除`, `@${m.handle} is included in @all, click to exclude`)
+                                : tr(lang, `已将 @${m.handle} 排除出 @all，点击重新加入`, `@${m.handle} is excluded from @all, click to include`)
+                            }
+                            title={
+                              included
+                                ? tr(
+                                    lang,
+                                    "已包含在 @all 群呼中（点击移出 @all，仍支持单独 @点名）",
+                                    "Included in @all (click to exclude; direct @mentions still wake)"
+                                  )
+                                : tr(
+                                    lang,
+                                    "已排除出 @all（仅响应单独 @点名；点击重新加入 @all）",
+                                    "Excluded from @all (direct @mentions still wake; click to include)"
+                                  )
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleToggleIncludeInAll(m);
+                            }}
+                          >
+                            @all
+                          </button>
+                        );
+                      })()}
                     </div>
                     {(() => {
                       const codexLine = deriveCodexStatusLine(m, lang);

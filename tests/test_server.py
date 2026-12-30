@@ -1034,3 +1034,116 @@ def test_pin_and_unpin_messages_in_human_alerts_strip(client, monkeypatch):
     assert client.get("/api/alerts").json()["alerts"] == []
 
 
+def test_member_include_in_all_toggle_skips_at_all_but_allows_explicit_mentions(client, monkeypatch):
+    from server.events import broker
+
+    assert client.post("/api/rooms", json={"slug": "RoomB", "title": "RoomB"}).status_code == 200
+
+    for cid, handle in (
+        ("conv-sender-all", "SenderA"),
+        ("conv-core-1", "CoreBot"),
+        ("conv-spec-1", "SpecBot"),
+    ):
+        assert (
+            client.post(
+                "/api/rooms/General/join",
+                json={"conv_id": cid, "handle": handle, "platform": "antigravity"},
+            ).status_code
+            == 200
+        )
+
+    # Also join SpecBot into RoomB to verify per-room isolation
+    assert (
+        client.post(
+            "/api/rooms/RoomB/join",
+            json={"conv_id": "conv-spec-1", "handle": "SpecBot", "platform": "antigravity"},
+        ).status_code
+        == 200
+    )
+
+    # Default is include_in_all=True
+    members_before = {m["handle"]: m for m in client.get("/api/rooms/General/members").json()["members"]}
+    assert members_before["CoreBot"]["include_in_all"] is True
+    assert members_before["SpecBot"]["include_in_all"] is True
+
+    published: list[tuple[str, dict]] = []
+    orig_publish = broker.publish_sse
+
+    def spy_publish(ev_type: str, payload: dict) -> None:
+        published.append((ev_type, payload))
+        orig_publish(ev_type, payload)
+
+    monkeypatch.setattr(broker, "publish_sse", spy_publish)
+
+    # Exclude SpecBot from @all in General only
+    patch_res = client.patch(
+        "/api/rooms/General/members/conv-spec-1",
+        json={"include_in_all": False},
+    )
+    assert patch_res.status_code == 200
+    p_body = patch_res.json()
+    assert p_body["ok"] is True
+    assert p_body["member"] == {"conv_id": "conv-spec-1", "handle": "SpecBot", "include_in_all": False}
+    assert any(ev == "members_updated" and p.get("room") == "General" for ev, p in published)
+
+    # RoomB stays include_in_all=True (per-room isolation)
+    room_b_members = {m["handle"]: m for m in client.get("/api/rooms/RoomB/members").json()["members"]}
+    assert room_b_members["SpecBot"]["include_in_all"] is True
+
+    # 1) Plain @all wakes ONLY CoreBot, NOT SpecBot
+    m1 = client.post(
+        "/api/rooms/General/messages",
+        json={"conv_id": "conv-sender-all", "kind": "text", "text_body": "@all daily sync"},
+    )
+    assert m1.status_code == 200
+    m1_acks = [a["target_handle"] for a in m1.json()["message"]["acks"]]
+    assert m1_acks == ["CoreBot"]
+
+    # 2) Explicit @SpecBot still wakes SpecBot
+    m2 = client.post(
+        "/api/rooms/General/messages",
+        json={"conv_id": "conv-sender-all", "kind": "text", "text_body": "@SpecBot please run task"},
+    )
+    assert m2.status_code == 200
+    m2_acks = [a["target_handle"] for a in m2.json()["message"]["acks"]]
+    assert m2_acks == ["SpecBot"]
+
+    # 3) Combined @all @SpecBot wakes BOTH CoreBot and explicitly mentioned SpecBot
+    m3 = client.post(
+        "/api/rooms/General/messages",
+        json={"conv_id": "conv-sender-all", "kind": "text", "text_body": "@all @SpecBot everyone including specialist"},
+    )
+    assert m3.status_code == 200
+    m3_acks = sorted(a["target_handle"] for a in m3.json()["message"]["acks"])
+    assert m3_acks == ["CoreBot", "SpecBot"]
+
+    # Re-joining without specifying include_in_all preserves existing False setting
+    rejoin = client.post(
+        "/api/rooms/General/join",
+        json={"conv_id": "conv-spec-1", "handle": "SpecBot", "platform": "antigravity"},
+    )
+    assert rejoin.status_code == 200
+    gen_after = {m["handle"]: m for m in client.get("/api/rooms/General/members").json()["members"]}
+    assert gen_after["SpecBot"]["include_in_all"] is False
+
+    # Re-enable include_in_all=True -> @all wakes both again
+    assert (
+        client.patch(
+            "/api/rooms/General/members/conv-spec-1",
+            json={"include_in_all": True},
+        ).status_code
+        == 200
+    )
+    m4 = client.post(
+        "/api/rooms/General/messages",
+        json={"conv_id": "conv-sender-all", "kind": "text", "text_body": "@all back in rotation"},
+    )
+    assert m4.status_code == 200
+    assert sorted(a["target_handle"] for a in m4.json()["message"]["acks"]) == ["CoreBot", "SpecBot"]
+
+    # Unknown room or member returns 404
+    assert client.patch("/api/rooms/NoSuchRoom/members/conv-spec-1", json={"include_in_all": False}).status_code == 404
+    assert client.patch("/api/rooms/General/members/no-such-id", json={"include_in_all": False}).status_code == 404
+
+
+

@@ -310,17 +310,20 @@ def cmd_rename_room(args: argparse.Namespace) -> None:
 
 def cmd_join(args: argparse.Namespace) -> None:
     conv_id = resolve_conv_id(args.id)
+    payload: dict[str, Any] = {
+        "conv_id": conv_id,
+        "handle": args.name,
+        "platform": args.platform,
+        "platform_session_ref": args.platform_ref,
+        "host_id": args.host,
+        "from_start": args.from_start,
+    }
+    if args.exclude_from_all:
+        payload["include_in_all"] = False
     data = api_request(
         "POST",
         f"/api/rooms/{urllib.parse.quote(args.room, safe='')}/join",
-        {
-            "conv_id": conv_id,
-            "handle": args.name,
-            "platform": args.platform,
-            "platform_session_ref": args.platform_ref,
-            "host_id": args.host,
-            "from_start": args.from_start,
-        },
+        payload,
         base_url=args.url,
         include_conv_header=False,
     )
@@ -446,9 +449,10 @@ def cmd_members(args: argparse.Namespace) -> None:
             ctx_str = f" ctx_rem={pct:.0f}%"
             if tu.get("remaining_tokens") is not None and tu.get("limit_tokens"):
                 ctx_str += f" ({tu['remaining_tokens']}/{tu['limit_tokens']})"
+        no_all = " [no-@all]" if m.get("include_in_all") is False else ""
         print(
             f"  @{m['handle']:<14} [{m['platform']:<11}] status={m['status']}{stale} "
-            f"{watch} last_read=#{m['last_read_seq']}{ctx_str} id={m['conv_id']}{host}"
+            f"{watch} last_read=#{m['last_read_seq']}{ctx_str} id={m['conv_id']}{host}{no_all}"
         )
     _print_removed_notice(data)
 
@@ -1179,6 +1183,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--platform-ref", default=None, help="Stable platform ref (e.g. Claude local_...)")
     sp.add_argument("--host", default="local", help="Host identifier (default: local)")
     sp.add_argument("--from-start", action="store_true", help="Set initial cursor to #0 instead of latest")
+    sp.add_argument("--exclude-from-all", action="store_true", help="Exclude this member from @all wakes (explicit @mentions still wake)")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_join)
 

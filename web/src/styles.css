@@ -475,6 +475,47 @@ code {
   background: var(--danger-soft);
   border-color: rgba(220, 38, 38, 0.3);
 }
+.member-all-toggle {
+  margin-left: auto;
+  flex-shrink: 0;
+  border-radius: 99px;
+  padding: 0 6px;
+  height: 17px;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  line-height: 15px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+.member-all-toggle.is-included {
+  border: 1px solid rgba(37, 99, 235, 0.32);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.member-all-toggle.is-included:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.member-all-toggle.is-excluded {
+  border: 1px dashed var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  text-decoration: line-through;
+  opacity: 0.78;
+}
+.member-all-toggle.is-excluded:hover:not(:disabled) {
+  opacity: 1;
+  border-color: var(--accent);
+  color: var(--accent);
+  text-decoration: none;
+}
+.member-all-toggle:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
 @media (hover: none), (pointer: coarse) {
   .member-kick-btn {
     opacity: 0.72;

@@ -45,6 +45,7 @@ export interface RoomMember {
   watch_online: boolean;
   codex_wake?: "queued" | "retry" | "blocked" | "busy" | "stalled" | "consumed";
   codex_control?: CodexControl | null;
+  include_in_all?: boolean;
   last_read_seq: number;
   joined_at: string;
   token_usage?: AgentTokenUsage | null;

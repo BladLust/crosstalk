@@ -164,6 +164,20 @@ export const api = {
       { method: "DELETE" }
     ),
 
+  setMemberIncludeInAll: (slug: string, convId: string, includeInAll: boolean) =>
+    req<{
+      ok: boolean;
+      room: string;
+      member: { conv_id: string; handle: string; include_in_all: boolean };
+      members: RoomMember[];
+    }>(
+      `/api/rooms/${encodeURIComponent(slug)}/members/${encodeURIComponent(convId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ include_in_all: includeInAll }),
+      }
+    ),
+
   setCodexMode: (convId: string, mode: CodexMode) =>
     req<{
       ok: boolean;

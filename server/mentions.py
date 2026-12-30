@@ -68,15 +68,19 @@ def parse_mentions(
         for m in members_list:
             if m["conv_id"] == sender_conv_id:
                 continue
+            if not m.get("include_in_all", True):
+                continue
             if m["conv_id"] not in target_ids:
                 target_ids.add(m["conv_id"])
                 targets.append({"conv_id": m["conv_id"], "handle": m["handle"]})
-    else:
-        for token in raw_matches:
-            m = member_by_lower.get(token.lower())
-            if m and m["conv_id"] != sender_conv_id and m["conv_id"] not in target_ids:
-                target_ids.add(m["conv_id"])
-                targets.append({"conv_id": m["conv_id"], "handle": m["handle"]})
+
+    # Always resolve explicit @handle mentions too (even alongside @all), so agents
+    # excluded from @all still wake up whenever explicitly mentioned by name.
+    for token in raw_matches:
+        m = member_by_lower.get(token.lower())
+        if m and m["conv_id"] != sender_conv_id and m["conv_id"] not in target_ids:
+            target_ids.add(m["conv_id"])
+            targets.append({"conv_id": m["conv_id"], "handle": m["handle"]})
 
     resolved_handles = [t["handle"] for t in targets]
     if mentions_human:

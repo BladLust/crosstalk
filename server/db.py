@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS room_members (
     conv_id TEXT NOT NULL REFERENCES agents(conv_id) ON DELETE CASCADE ON UPDATE CASCADE,
     handle TEXT NOT NULL,
     last_read_seq INTEGER NOT NULL DEFAULT 0,
+    include_in_all INTEGER NOT NULL DEFAULT 1,
     joined_at TEXT NOT NULL,
     PRIMARY KEY (room_id, conv_id)
 );
@@ -263,6 +264,12 @@ def _ensure_human_alert_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE human_alerts ADD COLUMN kind TEXT NOT NULL DEFAULT 'mention'")
 
 
+def _ensure_room_member_columns(conn: sqlite3.Connection) -> None:
+    existing = {str(r["name"]) for r in conn.execute("PRAGMA table_info(room_members)").fetchall()}
+    if "include_in_all" not in existing:
+        conn.execute("ALTER TABLE room_members ADD COLUMN include_in_all INTEGER NOT NULL DEFAULT 1")
+
+
 def init_db(db_path: Path | None = None) -> None:
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.ROOMS_DIR.mkdir(parents=True, exist_ok=True)
@@ -270,6 +277,7 @@ def init_db(db_path: Path | None = None) -> None:
         conn.executescript(SCHEMA_SQL)
         _ensure_agent_columns(conn)
         _ensure_human_alert_columns(conn)
+        _ensure_room_member_columns(conn)
         # Seed default room only on a brand-new empty database
         count_row = conn.execute("SELECT COUNT(*) AS c FROM rooms").fetchone()
         if int(count_row["c"]) == 0:

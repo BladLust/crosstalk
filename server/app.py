@@ -200,7 +200,7 @@ def _agent_row_to_dict(row: Any) -> dict[str, Any]:
 def _room_members_payload(conn: Any, room_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
-        SELECT rm.handle, rm.last_read_seq, rm.joined_at,
+        SELECT rm.handle, rm.last_read_seq, rm.include_in_all, rm.joined_at,
                w.state AS codex_wake,
                a.conv_id, a.platform, a.platform_session_ref, a.host_id,
                a.default_handle, a.status, a.status_updated_at, a.heartbeat_at,
@@ -223,6 +223,7 @@ def _room_members_payload(conn: Any, room_id: int) -> list[dict[str, Any]]:
         item = _agent_row_to_dict(r)
         item["handle"] = r["handle"]
         item["last_read_seq"] = r["last_read_seq"]
+        item["include_in_all"] = bool(r["include_in_all"])
         item["joined_at"] = r["joined_at"]
         if r["codex_wake"]:
             item["codex_wake"] = r["codex_wake"]
@@ -261,12 +262,19 @@ def _insert_message_tx(
                     f"请将长内容写入 {room_row['collab_dir']} 下的 .md 或 .html 文件后在聊天中贴链接"
                 ),
             )
-        # Mention parsing only needs room member conv_id/handle; avoid touching local session files in write tx
+        # Mention parsing only needs room member conv_id/handle/include_in_all; avoid touching local session files in write tx
         member_rows = conn.execute(
-            "SELECT conv_id, handle FROM room_members WHERE room_id = ? ORDER BY handle COLLATE NOCASE ASC",
+            "SELECT conv_id, handle, include_in_all FROM room_members WHERE room_id = ? ORDER BY handle COLLATE NOCASE ASC",
             (room_id,),
         ).fetchall()
-        members = [{"conv_id": r["conv_id"], "handle": r["handle"]} for r in member_rows]
+        members = [
+            {
+                "conv_id": r["conv_id"],
+                "handle": r["handle"],
+                "include_in_all": bool(r["include_in_all"]),
+            }
+            for r in member_rows
+        ]
         parsed_mentions = mentions.parse_mentions(body, members, sender_conv_id, sender_role)
         media_payload: list[dict[str, Any]] = []
     elif kind == "media":
@@ -489,6 +497,11 @@ class JoinRoomReq(BaseModel):
     platform_session_ref: str | None = None
     host_id: str = "local"
     from_start: bool = False
+    include_in_all: bool | None = None
+
+
+class UpdateRoomMemberReq(BaseModel):
+    include_in_all: bool
 
 
 class LeaveRoomReq(BaseModel):
@@ -1434,18 +1447,25 @@ def create_app() -> FastAPI:
                         (room_row["id"],),
                     ).fetchone()
                     initial_seq = int(seq_row["m"])
+                initial_include = 1 if (req.include_in_all is None or req.include_in_all) else 0
                 conn.execute(
                     """
-                    INSERT INTO room_members (room_id, conv_id, handle, last_read_seq, joined_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO room_members (room_id, conv_id, handle, last_read_seq, include_in_all, joined_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (room_row["id"], conv_id, handle, initial_seq, now),
+                    (room_row["id"], conv_id, handle, initial_seq, initial_include, now),
                 )
             else:
-                conn.execute(
-                    "UPDATE room_members SET handle = ? WHERE room_id = ? AND conv_id = ?",
-                    (handle, room_row["id"], conv_id),
-                )
+                if req.include_in_all is not None:
+                    conn.execute(
+                        "UPDATE room_members SET handle = ?, include_in_all = ? WHERE room_id = ? AND conv_id = ?",
+                        (handle, 1 if req.include_in_all else 0, room_row["id"], conv_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE room_members SET handle = ? WHERE room_id = ? AND conv_id = ?",
+                        (handle, room_row["id"], conv_id),
+                    )
 
             db.clear_removed_member_notice(conn, room_row["id"], conv_id)
             members = _room_members_payload(conn, room_row["id"])
@@ -1596,6 +1616,53 @@ def create_app() -> FastAPI:
         return _remove_room_member(
             slug, conv_id=conv_id, handle=None, request=request, record_removal_notice=True
         )
+
+    @app.patch("/api/rooms/{slug}/members/{conv_id}")
+    def update_room_member(
+        slug: str,
+        conv_id: str,
+        req: UpdateRoomMemberReq,
+    ) -> dict[str, Any]:
+        cid = conv_id.strip()
+        committed_seqs: dict[int, int] = {}
+        room_id = 0
+        room_slug = ""
+        member_handle = ""
+        members: list[dict[str, Any]] = []
+        with db.db_session(
+            write=True,
+            on_commit=lambda: _record_room_commits([room_id], committed_seqs),
+        ) as conn:
+            room_row = db.get_room_by_slug(conn, slug)
+            if room_row is None:
+                raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
+            room_id = int(room_row["id"])
+            room_slug = str(room_row["slug"])
+            member_row = conn.execute(
+                "SELECT handle FROM room_members WHERE room_id = ? AND conv_id = ?",
+                (room_id, cid),
+            ).fetchone()
+            if member_row is None:
+                raise HTTPException(status_code=404, detail="该会话不在此房间中")
+            member_handle = str(member_row["handle"])
+            conn.execute(
+                "UPDATE room_members SET include_in_all = ? WHERE room_id = ? AND conv_id = ?",
+                (1 if req.include_in_all else 0, room_id, cid),
+            )
+            members = _room_members_payload(conn, room_id)
+
+        _enrich_members(members)
+        _publish_room_members_sse(room_id, room_slug, members, committed_seqs[room_id])
+        return {
+            "ok": True,
+            "room": room_slug,
+            "member": {
+                "conv_id": cid,
+                "handle": member_handle,
+                "include_in_all": bool(req.include_in_all),
+            },
+            "members": members,
+        }
 
     # ---- Agents ----
 
