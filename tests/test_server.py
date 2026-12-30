@@ -953,3 +953,84 @@ def test_codex_desktop_handoff_api_sse_and_rebind_reset(client, monkeypatch):
     assert after_rb["LocalCodex"]["conv_id"] == rebound_id
     assert after_rb["LocalCodex"]["codex_control"]["mode"] == "background"
 
+
+def test_pin_and_unpin_messages_in_human_alerts_strip(client, monkeypatch):
+    from server.events import broker
+
+    # Enable human mention alerts first to verify mention + pin coexistence
+    assert client.patch("/api/settings", json={"human_mention_alerts_enabled": True}).status_code == 200
+    assert (
+        client.post(
+            "/api/rooms/General/join",
+            json={"conv_id": "conv-pin-tester", "handle": "PinBot", "platform": "antigravity"},
+        ).status_code
+        == 200
+    )
+
+    # Send a normal message (#1) and a @Human mention message (#2)
+    r1 = client.post(
+        "/api/rooms/General/messages",
+        json={"conv_id": "conv-pin-tester", "kind": "text", "text_body": "Important design decision to remember"},
+    )
+    assert r1.status_code == 200
+    r2 = client.post(
+        "/api/rooms/General/messages",
+        json={"conv_id": "conv-pin-tester", "kind": "text", "text_body": "@Human please review this"},
+    )
+    assert r2.status_code == 200
+
+    published: list[tuple[str, dict]] = []
+    orig_publish = broker.publish_sse
+
+    def spy_publish(ev_type: str, payload: dict) -> None:
+        published.append((ev_type, payload))
+        orig_publish(ev_type, payload)
+
+    monkeypatch.setattr(broker, "publish_sse", spy_publish)
+
+    # Pin #1 -> appears in /api/alerts with kind="pin", broadcasts human_alert SSE, idempotent on repeat
+    pin1 = client.post("/api/rooms/General/messages/1/pin")
+    assert pin1.status_code == 200
+    p1_data = pin1.json()
+    assert p1_data["ok"] is True and p1_data["already_pinned"] is False
+    assert p1_data["alert"]["kind"] == "pin"
+    assert p1_data["alert"]["message_seq"] == 1
+    assert "Important design decision" in p1_data["alert"]["preview"]
+    assert any(ev == "human_alert" and p["alert"]["id"] == p1_data["alert"]["id"] for ev, p in published)
+
+    pin1_dup = client.post("/api/rooms/General/messages/1/pin")
+    assert pin1_dup.status_code == 200
+    assert pin1_dup.json()["already_pinned"] is True
+    assert pin1_dup.json()["alert"]["id"] == p1_data["alert"]["id"]
+
+    # Missing message returns 404
+    assert client.post("/api/rooms/General/messages/999/pin").status_code == 404
+
+    # Rooms open_alerts counts only mention alerts (1), not manual pins
+    rooms = client.get("/api/rooms").json()["rooms"]
+    assert rooms[0]["open_alerts"] == 1
+
+    # Both mention (#2) and pin (#1) appear in /api/alerts
+    alerts = client.get("/api/alerts").json()["alerts"]
+    assert {(a["kind"], a["message_seq"]) for a in alerts} == {("mention", 2), ("pin", 1)}
+
+    # Disabling human_mention_alerts_enabled still keeps manually pinned messages visible
+    assert client.patch("/api/settings", json={"human_mention_alerts_enabled": False}).status_code == 200
+    alerts_off = client.get("/api/alerts").json()["alerts"]
+    assert [(a["kind"], a["message_seq"]) for a in alerts_off] == [("pin", 1)]
+
+    # Re-enable and run dismiss-all -> clears mention (#2) while preserving manual pin (#1)
+    assert client.patch("/api/settings", json={"human_mention_alerts_enabled": True}).status_code == 200
+    clr = client.post("/api/alerts/dismiss-all")
+    assert clr.status_code == 200 and clr.json()["cleared"] == 1
+    after_clr = client.get("/api/alerts").json()["alerts"]
+    assert [(a["kind"], a["message_seq"]) for a in after_clr] == [("pin", 1)]
+
+    # DELETE /pin unpins #1 and broadcasts alert_dismissed SSE
+    unpin = client.delete("/api/rooms/General/messages/1/pin")
+    assert unpin.status_code == 200
+    assert unpin.json()["unpinned_ids"] == [p1_data["alert"]["id"]]
+    assert any(ev == "alert_dismissed" and p["id"] == p1_data["alert"]["id"] for ev, p in published)
+    assert client.get("/api/alerts").json()["alerts"] == []
+
+

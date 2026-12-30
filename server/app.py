@@ -336,8 +336,8 @@ def _insert_message_tx(
         preview = (body or "").replace("\n", " ").strip()[:200]
         cur = conn.execute(
             """
-            INSERT INTO human_alerts (room_id, message_seq, sender_handle, preview, created_at, dismissed_at)
-            VALUES (?, ?, ?, ?, ?, NULL)
+            INSERT INTO human_alerts (room_id, message_seq, sender_handle, preview, kind, created_at, dismissed_at)
+            VALUES (?, ?, ?, ?, 'mention', ?, NULL)
             """,
             (room_id, seq, sender_handle, preview, now),
         )
@@ -348,6 +348,7 @@ def _insert_message_tx(
             "message_seq": seq,
             "sender_handle": sender_handle,
             "preview": preview,
+            "kind": "mention",
             "created_at": now,
             "dismissed_at": None,
         }
@@ -1118,7 +1119,7 @@ def create_app() -> FastAPI:
                 SELECT r.*,
                        (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id = r.id) AS member_count,
                        (SELECT COALESCE(MAX(seq), 0) FROM messages m WHERE m.room_id = r.id) AS latest_seq,
-                       (SELECT COUNT(*) FROM human_alerts ha WHERE ha.room_id = r.id AND ha.dismissed_at IS NULL) AS open_alerts
+                       (SELECT COUNT(*) FROM human_alerts ha WHERE ha.room_id = r.id AND ha.dismissed_at IS NULL AND ha.kind = 'mention') AS open_alerts
                 FROM rooms r
                 WHERE r.archived = 0
                 ORDER BY r.id ASC
@@ -3213,31 +3214,140 @@ def create_app() -> FastAPI:
             return _attach_agent_notice(board, caller_conv_id, request)
         return board
 
-    # ---- Human Alerts (@human) ----
+    # ---- Human Alerts (@human & Pinned Messages) ----
+
+    def _build_pin_preview(msg_row: Any) -> str:
+        body = (msg_row["text_body"] or "").replace("\n", " ").strip()
+        if body:
+            return body[:200]
+        media_items = json.loads(msg_row["media_items_json"] or "[]")
+        if media_items:
+            names = [str(m.get("filename") or "media") for m in media_items if isinstance(m, dict)]
+            if names:
+                return f"[MEDIA] {', '.join(names)}"[:200]
+        file_refs = json.loads(msg_row["file_refs_json"] or "[]")
+        if file_refs:
+            names = [str(f.get("name") or f.get("path") or "file") for f in file_refs if isinstance(f, dict)]
+            if names:
+                return f"[FILE] {', '.join(names)}"[:200]
+        return f"#{msg_row['seq']}"
 
     @app.get("/api/alerts")
     def list_alerts() -> dict[str, Any]:
-        if not config.human_mention_alerts_enabled():
-            return {"alerts": []}
+        mentions_on = config.human_mention_alerts_enabled()
         with db.db_session() as conn:
-            rows = conn.execute(
+            if mentions_on:
+                rows = conn.execute(
+                    """
+                    SELECT ha.id, ha.room_id, r.slug AS room, ha.message_seq,
+                           ha.sender_handle, ha.preview, ha.kind, ha.created_at, ha.dismissed_at
+                    FROM human_alerts ha
+                    JOIN rooms r ON r.id = ha.room_id
+                    WHERE ha.dismissed_at IS NULL AND r.archived = 0
+                    ORDER BY ha.id DESC
+                    """
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT ha.id, ha.room_id, r.slug AS room, ha.message_seq,
+                           ha.sender_handle, ha.preview, ha.kind, ha.created_at, ha.dismissed_at
+                    FROM human_alerts ha
+                    JOIN rooms r ON r.id = ha.room_id
+                    WHERE ha.dismissed_at IS NULL AND ha.kind = 'pin' AND r.archived = 0
+                    ORDER BY ha.id DESC
+                    """
+                ).fetchall()
+            return {"alerts": [dict(r) for r in rows]}
+
+    @app.post("/api/rooms/{slug}/messages/{seq}/pin")
+    def pin_message(slug: str, seq: int) -> dict[str, Any]:
+        now = db.utc_now_iso()
+        already_pinned = False
+        alert: dict[str, Any] = {}
+        with db.db_session(write=True) as conn:
+            room_row = db.get_room_by_slug(conn, slug)
+            if room_row is None:
+                raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
+            msg_row = conn.execute(
+                "SELECT * FROM messages WHERE room_id = ? AND seq = ?",
+                (room_row["id"], seq),
+            ).fetchone()
+            if msg_row is None:
+                raise HTTPException(status_code=404, detail=f"消息不存在: #{seq}")
+            existing = conn.execute(
                 """
                 SELECT ha.id, ha.room_id, r.slug AS room, ha.message_seq,
-                       ha.sender_handle, ha.preview, ha.created_at, ha.dismissed_at
+                       ha.sender_handle, ha.preview, ha.kind, ha.created_at, ha.dismissed_at
                 FROM human_alerts ha
                 JOIN rooms r ON r.id = ha.room_id
-                WHERE ha.dismissed_at IS NULL
+                WHERE ha.room_id = ? AND ha.message_seq = ? AND ha.kind = 'pin' AND ha.dismissed_at IS NULL
                 ORDER BY ha.id DESC
+                LIMIT 1
+                """,
+                (room_row["id"], seq),
+            ).fetchone()
+            if existing is not None:
+                already_pinned = True
+                alert = dict(existing)
+            else:
+                preview = _build_pin_preview(msg_row)
+                cur = conn.execute(
+                    """
+                    INSERT INTO human_alerts (room_id, message_seq, sender_handle, preview, kind, created_at, dismissed_at)
+                    VALUES (?, ?, ?, ?, 'pin', ?, NULL)
+                    """,
+                    (room_row["id"], seq, msg_row["sender_handle"], preview, now),
+                )
+                alert = {
+                    "id": cur.lastrowid,
+                    "room_id": room_row["id"],
+                    "room": room_row["slug"],
+                    "message_seq": seq,
+                    "sender_handle": msg_row["sender_handle"],
+                    "preview": preview,
+                    "kind": "pin",
+                    "created_at": now,
+                    "dismissed_at": None,
+                }
+        if not already_pinned:
+            broker.publish_sse("human_alert", {"alert": alert})
+        return {"ok": True, "already_pinned": already_pinned, "alert": alert}
+
+    @app.delete("/api/rooms/{slug}/messages/{seq}/pin")
+    def unpin_message(slug: str, seq: int) -> dict[str, Any]:
+        now = db.utc_now_iso()
+        unpinned_ids: list[int] = []
+        with db.db_session(write=True) as conn:
+            room_row = db.get_room_by_slug(conn, slug)
+            if room_row is None:
+                raise HTTPException(status_code=404, detail=f"房间不存在: {slug}")
+            rows = conn.execute(
                 """
+                SELECT id FROM human_alerts
+                WHERE room_id = ? AND message_seq = ? AND kind = 'pin' AND dismissed_at IS NULL
+                """,
+                (room_row["id"], seq),
             ).fetchall()
-            return {"alerts": [dict(r) for r in rows]}
+            unpinned_ids = [int(r["id"]) for r in rows]
+            if unpinned_ids:
+                conn.execute(
+                    """
+                    UPDATE human_alerts SET dismissed_at = ?
+                    WHERE room_id = ? AND message_seq = ? AND kind = 'pin' AND dismissed_at IS NULL
+                    """,
+                    (now, room_row["id"], seq),
+                )
+        for aid in unpinned_ids:
+            broker.publish_sse("alert_dismissed", {"id": aid})
+        return {"ok": True, "unpinned_ids": unpinned_ids}
 
     @app.post("/api/alerts/dismiss-all")
     def dismiss_all_alerts() -> dict[str, Any]:
         now = db.utc_now_iso()
         with db.db_session(write=True) as conn:
             cur = conn.execute(
-                "UPDATE human_alerts SET dismissed_at = ? WHERE dismissed_at IS NULL",
+                "UPDATE human_alerts SET dismissed_at = ? WHERE dismissed_at IS NULL AND kind = 'mention'",
                 (now,),
             )
         broker.publish_sse("alerts_cleared", {"cleared": cur.rowcount})

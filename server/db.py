@@ -208,6 +208,7 @@ CREATE TABLE IF NOT EXISTS human_alerts (
     message_seq INTEGER NOT NULL,
     sender_handle TEXT NOT NULL,
     preview TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'mention',
     created_at TEXT NOT NULL,
     dismissed_at TEXT
 );
@@ -256,12 +257,19 @@ def _ensure_agent_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE agents ADD COLUMN {col_name} {col_type}")
 
 
+def _ensure_human_alert_columns(conn: sqlite3.Connection) -> None:
+    existing = {str(r["name"]) for r in conn.execute("PRAGMA table_info(human_alerts)").fetchall()}
+    if "kind" not in existing:
+        conn.execute("ALTER TABLE human_alerts ADD COLUMN kind TEXT NOT NULL DEFAULT 'mention'")
+
+
 def init_db(db_path: Path | None = None) -> None:
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.ROOMS_DIR.mkdir(parents=True, exist_ok=True)
     with db_session(write=True, db_path=db_path) as conn:
         conn.executescript(SCHEMA_SQL)
         _ensure_agent_columns(conn)
+        _ensure_human_alert_columns(conn)
         # Seed default room only on a brand-new empty database
         count_row = conn.execute("SELECT COUNT(*) AS c FROM rooms").fetchone()
         if int(count_row["c"]) == 0:

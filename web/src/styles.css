@@ -974,6 +974,14 @@ code {
   gap: 10px;
   font-size: 12.5px;
 }
+.alert-banner-pin {
+  padding-left: 6px;
+  border-left: 2.5px solid var(--accent);
+  border-radius: 3px;
+}
+.alert-pin-tag {
+  color: var(--accent);
+}
 .alert-jump {
   border: none;
   background: transparent;
@@ -1481,6 +1489,46 @@ code {
   gap: 8px;
   font-size: 11.5px;
   color: var(--text-muted);
+}
+.msg-pin-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 6px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.14s ease, color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
+}
+.msg-card:hover .msg-pin-btn,
+.msg-card:focus-within .msg-pin-btn,
+.msg-pin-btn:focus-visible,
+.msg-pin-btn.is-pinned {
+  opacity: 1;
+}
+.msg-pin-btn:hover:not(:disabled) {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: rgba(37, 99, 235, 0.28);
+}
+.msg-pin-btn.is-pinned {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: rgba(37, 99, 235, 0.35);
+}
+.msg-pin-btn:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+@media (hover: none), (pointer: coarse) {
+  .msg-pin-btn {
+    opacity: 0.6;
+  }
 }
 .msg-seq {
   font-family: var(--font-mono);

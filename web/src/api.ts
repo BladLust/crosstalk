@@ -314,6 +314,16 @@ export const api = {
     }),
 
   listAlerts: () => req<{ alerts: HumanAlert[] }>("/api/alerts"),
+  pinMessage: (slug: string, seq: number) =>
+    req<{ ok: boolean; already_pinned: boolean; alert: HumanAlert }>(
+      `/api/rooms/${encodeURIComponent(slug)}/messages/${seq}/pin`,
+      { method: "POST" }
+    ),
+  unpinMessage: (slug: string, seq: number) =>
+    req<{ ok: boolean; unpinned_ids: number[] }>(
+      `/api/rooms/${encodeURIComponent(slug)}/messages/${seq}/pin`,
+      { method: "DELETE" }
+    ),
   dismissAlert: (id: number) =>
     req<{ ok: boolean }>(`/api/alerts/${id}/dismiss`, { method: "POST" }),
   dismissAllAlerts: () =>

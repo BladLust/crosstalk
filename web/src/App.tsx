@@ -105,6 +105,9 @@ export const App: React.FC = () => {
   const [roomLoadError, setRoomLoadError] = useState<string | null>(null);
   const [roomReloadTick, setRoomReloadTick] = useState<number>(0);
   const [alerts, setAlerts] = useState<HumanAlert[]>([]);
+  const alertsRef = useRef<HumanAlert[]>([]);
+  alertsRef.current = alerts;
+  const [pinBusySeq, setPinBusySeq] = useState<number | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings>(() => ({
     human_name: "Human",
@@ -1766,6 +1769,7 @@ export const App: React.FC = () => {
       bumpMemberVersion(data.old_slug);
       bumpMemberVersion(data.room.slug);
       void loadRooms();
+      void loadAlerts();
       if (data.old_slug.toLowerCase() === activeSlugRef.current.toLowerCase()) {
         selectRoom(data.room.slug);
       }
@@ -1774,7 +1778,11 @@ export const App: React.FC = () => {
     es.addEventListener("human_alert", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { alert: HumanAlert };
       setAlerts((prev) => [data.alert, ...prev.filter((a) => a.id !== data.alert.id)]);
-      if ("Notification" in window && Notification.permission === "granted") {
+      if (
+        data.alert.kind !== "pin" &&
+        "Notification" in window &&
+        Notification.permission === "granted"
+      ) {
         new Notification(`#${data.alert.room} · @${data.alert.sender_handle} 提到了你`, {
           body: data.alert.preview,
         });
@@ -1788,7 +1796,7 @@ export const App: React.FC = () => {
     });
 
     es.addEventListener("alerts_cleared", () => {
-      setAlerts([]);
+      setAlerts((prev) => prev.filter((a) => a.kind === "pin"));
       void loadRooms();
     });
 
@@ -2177,6 +2185,36 @@ export const App: React.FC = () => {
     requestRoomJump(a.message_seq, a.room);
   };
 
+  const handleTogglePinMessage = useCallback(async (msg: ChatMessage) => {
+    const slug = activeSlugRef.current;
+    if (!slug) return;
+    const isPinned = alertsRef.current.some(
+      (a) =>
+        a.kind === "pin" &&
+        a.room.toLowerCase() === slug.toLowerCase() &&
+        a.message_seq === msg.seq
+    );
+    setPinBusySeq(msg.seq);
+    try {
+      if (isPinned) {
+        const res = await api.unpinMessage(slug, msg.seq);
+        if (res.unpinned_ids.length > 0) {
+          const drop = new Set(res.unpinned_ids);
+          setAlerts((prev) => prev.filter((a) => !drop.has(a.id)));
+        }
+      } else {
+        const res = await api.pinMessage(slug, msg.seq);
+        if (res.alert) {
+          setAlerts((prev) => [res.alert, ...prev.filter((a) => a.id !== res.alert.id)]);
+        }
+      }
+    } catch {
+      // Ignore transient failures; SSE/refresh keeps state consistent
+    } finally {
+      setPinBusySeq((cur) => (cur === msg.seq ? null : cur));
+    }
+  }, []);
+
   const handleJumpToLastHuman = useCallback(async () => {
     const slug = activeSlugRef.current;
     if (!slug || humanJumping) return;
@@ -2322,6 +2360,20 @@ export const App: React.FC = () => {
   const hasPasskeyReady = Boolean(authStatus && authStatus.credentials.length > 0 && touchIdReady);
   const canUseTouchId = Boolean(hasPasskeyReady && touchIdHwAvailable !== false);
   const noRoomView = deriveNoRoomView(roomsStatus, roomsError, lang);
+  const visibleAlerts = useMemo(
+    () => alerts.filter((a) => a.kind === "pin" || settings.human_mention_alerts_enabled),
+    [alerts, settings.human_mention_alerts_enabled]
+  );
+  const pinnedSeqsInActiveRoom = useMemo(() => {
+    const set = new Set<number>();
+    const cur = activeSlug.toLowerCase();
+    for (const a of alerts) {
+      if (a.kind === "pin" && a.room.toLowerCase() === cur) {
+        set.add(a.message_seq);
+      }
+    }
+    return set;
+  }, [alerts, activeSlug]);
   const totalOpenAlerts = settings.human_mention_alerts_enabled
     ? rooms.reduce((sum, r) => sum + (r.open_alerts || 0), 0)
     : 0;
@@ -2693,24 +2745,32 @@ export const App: React.FC = () => {
 
       {/* Main Column */}
       <main className="main-col">
-        {/* Human Alerts Strip */}
-        {settings.human_mention_alerts_enabled && alerts.length > 0 && (
+        {/* Human Alerts & Pinned Messages Strip */}
+        {visibleAlerts.length > 0 && (
           <div className="alerts-strip">
-            {alerts.map((a) => (
-              <div key={a.id} className="alert-banner">
-                <button type="button" className="alert-jump" onClick={() => jumpToAlert(a)}>
-                  <strong>{tr(lang, `@${humanName} 待确认`, `@${humanName} attention`)}</strong> · #{a.room} #{a.message_seq} (@{a.sender_handle}):{" "}
-                  <span>{a.preview}</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost-xs"
-                  onClick={() => api.dismissAlert(a.id)}
-                >
-                  {tr(lang, "已处理", "Dismiss")}
-                </button>
-              </div>
-            ))}
+            {visibleAlerts.map((a) => {
+              const isPin = a.kind === "pin";
+              return (
+                <div key={a.id} className={`alert-banner${isPin ? " alert-banner-pin" : ""}`}>
+                  <button type="button" className="alert-jump" onClick={() => jumpToAlert(a)}>
+                    {isPin ? (
+                      <strong className="alert-pin-tag">{tr(lang, "📌 置顶", "📌 Pinned")}</strong>
+                    ) : (
+                      <strong>{tr(lang, `@${humanName} 待确认`, `@${humanName} attention`)}</strong>
+                    )}{" "}
+                    · #{a.room} #{a.message_seq} (@{a.sender_handle}):{" "}
+                    <span>{a.preview}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost-xs"
+                    onClick={() => void api.dismissAlert(a.id)}
+                  >
+                    {isPin ? tr(lang, "取消置顶", "Unpin") : tr(lang, "已处理", "Dismiss")}
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
 
@@ -3033,7 +3093,13 @@ export const App: React.FC = () => {
                       </div>
                     </div>
                   )}
-                  <MessageItem msg={m} highlighted={highlightSeq === m.seq} />
+                  <MessageItem
+                    msg={m}
+                    highlighted={highlightSeq === m.seq}
+                    pinned={pinnedSeqsInActiveRoom.has(m.seq)}
+                    pinBusy={pinBusySeq === m.seq}
+                    onTogglePin={handleTogglePinMessage}
+                  />
                 </React.Fragment>
               );
             })
@@ -3438,7 +3504,7 @@ export const App: React.FC = () => {
         }}
         onDismissAllAlerts={async () => {
           await api.dismissAllAlerts();
-          setAlerts([]);
+          setAlerts((prev) => prev.filter((a) => a.kind === "pin"));
           await loadRooms();
         }}
         onOpenSecurity={() => setAuthModalOpen(true)}

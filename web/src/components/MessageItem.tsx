@@ -135,9 +135,12 @@ const FileChip: React.FC<{ fileRef: FileRef }> = ({ fileRef }) => {
 interface Props {
   msg: ChatMessage;
   highlighted?: boolean;
+  pinned?: boolean;
+  pinBusy?: boolean;
+  onTogglePin?: (msg: ChatMessage) => void;
 }
 
-export const MessageItem: React.FC<Props> = React.memo(({ msg, highlighted }) => {
+export const MessageItem: React.FC<Props> = React.memo(({ msg, highlighted, pinned, pinBusy, onTogglePin }) => {
   const lang = useLanguage();
   const [copiedMedia, setCopiedMedia] = useState<string | null>(null);
   const isHuman = msg.verified_human || msg.sender_role === "human";
@@ -192,6 +195,40 @@ export const MessageItem: React.FC<Props> = React.memo(({ msg, highlighted }) =>
           {msg.kind === "media" && <span className="kind-pill">{tr(lang, "媒体", "Media")}</span>}
         </div>
         <div className="msg-meta">
+          {onTogglePin && (
+            <button
+              type="button"
+              className={`msg-pin-btn${pinned ? " is-pinned" : ""}`}
+              disabled={pinBusy}
+              aria-pressed={Boolean(pinned)}
+              aria-label={
+                pinned
+                  ? tr(lang, `取消置顶消息 #${msg.seq}`, `Unpin message #${msg.seq}`)
+                  : tr(lang, `置顶消息 #${msg.seq} 到顶部提示栏`, `Pin message #${msg.seq} to top bar`)
+              }
+              title={
+                pinned
+                  ? tr(lang, "取消置顶", "Unpin message")
+                  : tr(lang, "置顶到顶部提示栏", "Pin to top bar")
+              }
+              onClick={() => onTogglePin(msg)}
+            >
+              <svg
+                viewBox="0 0 16 16"
+                width="13"
+                height="13"
+                fill={pinned ? "currentColor" : "none"}
+                stroke="currentColor"
+                strokeWidth="1.45"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M9.5 2.5 13.5 6.5 12.3 7.7 11.2 7.2 8.4 10 8.8 11.6 7.7 12.7 3.3 8.3 4.4 7.2 6 7.6 8.8 4.8 8.3 3.7Z" />
+                <path d="M5.5 10.5 2.2 13.8" />
+              </svg>
+            </button>
+          )}
           <span className="msg-seq">#{msg.seq}</span>
           <time className="msg-time" dateTime={msg.created_at} title={msg.created_at}>
             {formatTime(msg.created_at)}

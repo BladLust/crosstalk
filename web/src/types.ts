@@ -123,6 +123,7 @@ export interface HumanAlert {
   message_seq: number;
   sender_handle: string;
   preview: string;
+  kind?: "mention" | "pin";
   created_at: string;
   dismissed_at: string | null;
 }
