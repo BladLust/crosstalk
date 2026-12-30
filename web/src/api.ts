@@ -5,6 +5,8 @@ import type {
   BoardState,
   ChatMessage,
   ClaudeModStatus,
+  CodexControl,
+  CodexMode,
   HumanAlert,
   LocalUpdatesResponse,
   QuotaSnapshot,
@@ -161,6 +163,29 @@ export const api = {
       `/api/rooms/${encodeURIComponent(slug)}/members/${encodeURIComponent(convId)}`,
       { method: "DELETE" }
     ),
+
+  setCodexMode: (convId: string, mode: CodexMode) =>
+    req<{
+      ok: boolean;
+      conv_id: string;
+      codex_control: CodexControl;
+      desktop_url: string | null;
+    }>(`/api/agents/${encodeURIComponent(convId)}/codex/mode`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
+
+  interruptCodexTurn: (convId: string, turnId: string) =>
+    req<{
+      ok: boolean;
+      conv_id: string;
+      reason?: string;
+      codex_control: CodexControl;
+      desktop_url: string | null;
+    }>(`/api/agents/${encodeURIComponent(convId)}/codex/interrupt`, {
+      method: "POST",
+      body: JSON.stringify({ turn_id: turnId }),
+    }),
 
   listMessages: (slug: string, since = 0, limit = 200, signal?: AbortSignal, before = 0) => {
     const params = new URLSearchParams({ since: String(since), limit: String(limit) });

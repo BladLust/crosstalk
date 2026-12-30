@@ -30,8 +30,29 @@ from .events import broker
 ROOM_SLUG_RE = config.ROOM_SLUG_RE
 HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 BOARD_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
+CODEX_UUID_RE = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 MAX_CONTEXT_TOKENS = (1 << 63) - 1  # SQLite signed INT64 max
 DEFAULT_UNREAD_LIMIT = 15
+
+
+def _codex_desktop_url(conv_id: str) -> str | None:
+    clean = (conv_id or "").strip()
+    return f"codex://threads/{clean}" if CODEX_UUID_RE.fullmatch(clean) else None
+
+
+def _attach_codex_control(item: dict[str, Any], wakeups: Any) -> dict[str, Any]:
+    if (
+        wakeups is not None
+        and item.get("platform") == "codex"
+        and item.get("host_id") == "local"
+        and CODEX_UUID_RE.fullmatch(str(item.get("conv_id") or ""))
+        and callable(getattr(wakeups, "get_control", None))
+    ):
+        try:
+            item["codex_control"] = wakeups.get_control(str(item["conv_id"]))
+        except Exception:
+            pass
+    return item
 
 
 def _sanitize_json_value(val: Any) -> Any:
@@ -505,6 +526,14 @@ class AgentStatusReq(BaseModel):
     clear_context: bool = False
 
 
+class CodexModeReq(BaseModel):
+    mode: Literal["background", "desktop"]
+
+
+class CodexInterruptReq(BaseModel):
+    turn_id: str = Field(..., min_length=1, max_length=200)
+
+
 class ClaudeModInstallReq(BaseModel):
     confirm: Literal[True]
 
@@ -577,9 +606,33 @@ class UpdateSettingsReq(BaseModel):
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     broker.reset_shutdown()
     db.init_db()
+    loop = asyncio.get_running_loop()
     scheduler = _app.state.alarms = alarms.Scheduler()
     runner = asyncio.create_task(scheduler.run())
     wakeups = _app.state.codex = codex_queue.Wakeups()
+
+    def _publish_codex_state(conv_id: str) -> None:
+        get_ctrl = getattr(wakeups, "get_control", None)
+        if not callable(get_ctrl):
+            return
+        try:
+            ctrl = get_ctrl(conv_id)
+        except Exception:
+            return
+
+        def _emit() -> None:
+            broker.publish_sse("codex_state", {"conv_id": conv_id, "codex_control": ctrl})
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            _emit()
+        elif not loop.is_closed():
+            loop.call_soon_threadsafe(_emit)
+
+    wakeups.on_state_change = _publish_codex_state
     startup = asyncio.create_task(wakeups.dispatch())
     try:
         yield
@@ -646,6 +699,17 @@ def _validate_servable_file(raw_path: str) -> Path:
 def create_app() -> FastAPI:
     app = FastAPI(title="Agent Chatroom", version="0.1.0", lifespan=lifespan)
     app.include_router(alarms.router)
+
+    def _enrich_agent(item: dict[str, Any]) -> dict[str, Any]:
+        _enrich_agent_dict(item)
+        return _attach_codex_control(item, getattr(app.state, "codex", None))
+
+    def _enrich_members(members: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        wakeups = getattr(app.state, "codex", None)
+        for m in members:
+            _enrich_agent_dict(m)
+            _attach_codex_control(m, wakeups)
+        return members
 
     member_sse_lock = threading.Lock()
     room_member_sse_seq: dict[int, int] = {}
@@ -1554,9 +1618,62 @@ def create_app() -> FastAPI:
                 item["rooms"] = [dict(x) for x in rooms]
                 agents.append(item)
         for item in agents:
-            _enrich_agent_dict(item)
+            _enrich_agent(item)
         _refresh_watch_online(agents)
         return {"agents": agents}
+
+    def _require_local_codex_agent(conv_id: str) -> None:
+        with db.db_session() as conn:
+            row = conn.execute(
+                "SELECT platform, host_id FROM agents WHERE conv_id = ?",
+                (conv_id,),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"未注册的 conv_id: {conv_id}")
+        if row["platform"] != "codex" or row["host_id"] != "local":
+            raise HTTPException(status_code=400, detail="仅支持本机 Codex 会话切换桌面/后台模式")
+
+    @app.post("/api/agents/{conv_id}/codex/mode")
+    async def set_agent_codex_mode(
+        conv_id: str,
+        req: CodexModeReq,
+        request: Request,
+    ) -> dict[str, Any]:
+        cid = conv_id.strip()
+        _require_local_codex_agent(cid)
+        try:
+            ctrl = await request.app.state.codex.set_mode(cid, req.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return {
+            "ok": True,
+            "conv_id": cid,
+            "codex_control": ctrl,
+            "desktop_url": _codex_desktop_url(cid),
+        }
+
+    @app.post("/api/agents/{conv_id}/codex/interrupt")
+    async def interrupt_agent_codex_turn(
+        conv_id: str,
+        req: CodexInterruptReq,
+        request: Request,
+    ) -> dict[str, Any]:
+        cid = conv_id.strip()
+        _require_local_codex_agent(cid)
+        try:
+            res = await request.app.state.codex.interrupt(cid, req.turn_id.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        ctrl = res.get("control") or request.app.state.codex.get_control(cid)
+        out: dict[str, Any] = {
+            "ok": bool(res.get("ok")),
+            "conv_id": cid,
+            "codex_control": ctrl,
+            "desktop_url": _codex_desktop_url(cid),
+        }
+        if res.get("reason"):
+            out["reason"] = str(res["reason"])
+        return out
 
     @app.patch("/api/agents/{conv_id}")
     def rename_agent(conv_id: str, req: RenameAgentReq, request: Request) -> dict[str, Any]:
@@ -1667,6 +1784,7 @@ def create_app() -> FastAPI:
                     """
                     UPDATE agents
                     SET conv_id = ?,
+                        codex_mode = 'background',
                         context_used_tokens = NULL,
                         context_limit_tokens = NULL,
                         context_remaining_pct = NULL,
@@ -2051,7 +2169,7 @@ def create_app() -> FastAPI:
 
             agent_dict = _agent_row_to_dict(agent_row)
 
-        _enrich_agent_dict(agent_dict)
+        _enrich_agent(agent_dict)
         _refresh_watch_online([agent_dict])
         return {
             "conv_id": conv_id,

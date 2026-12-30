@@ -1,6 +1,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { AuthModal } from "./components/AuthModal";
+import {
+  codexDesktopThreadUrl,
+  CodexHandoffModal,
+  CodexModeInfoTip,
+  deriveCodexStatusLine,
+  formatCodexInterruptError,
+  isLocalCodexMember,
+} from "./components/CodexHandoffModal";
 import { InviteAgentModal } from "./components/InviteAgentModal";
 import { KickMemberModal, pruneRemovedMemberPendingAcks } from "./components/KickMemberModal";
 import { PasswordPromptModal } from "./components/PasswordPromptModal";
@@ -55,6 +63,8 @@ import type {
   BoardState,
   ChatMessage,
   ClaudeModStatus,
+  CodexControl,
+  CodexMode,
   HumanAlert,
   QuotaSnapshot,
   RoomMember,
@@ -179,6 +189,10 @@ export const App: React.FC = () => {
   const [kickTarget, setKickTarget] = useState<RoomMember | null>(null);
   const [kicking, setKicking] = useState(false);
   const [kickError, setKickError] = useState<string | null>(null);
+  const [codexHandoffConvId, setCodexHandoffConvId] = useState<string | null>(null);
+  const [codexModeBusyId, setCodexModeBusyId] = useState<string | null>(null);
+  const [codexInterrupting, setCodexInterrupting] = useState(false);
+  const [codexControlError, setCodexControlError] = useState<{ convId: string; message: string } | null>(null);
 
   // Pre-fetched Safari-ready Touch ID challenge + live macOS biometry availability
   const readyChallengeRef = useRef<ReadyChallenge | null>(null);
@@ -1697,6 +1711,39 @@ export const App: React.FC = () => {
       );
     });
 
+    es.addEventListener("codex_state", (ev) => {
+      const data = JSON.parse((ev as MessageEvent).data) as {
+        conv_id: string;
+        codex_control: CodexControl;
+      };
+      const bumped = new Set<string>();
+      for (const [roomSlug, cached] of roomCacheRef.current.entries()) {
+        if (cached.members.some((m) => m.conv_id === data.conv_id)) {
+          cached.members = cached.members.map((m) =>
+            m.conv_id === data.conv_id ? { ...m, codex_control: data.codex_control } : m
+          );
+          bumpMemberVersion(roomSlug);
+          bumped.add(roomSlug);
+        }
+      }
+      const curSlug = activeSlugRef.current;
+      if (
+        curSlug &&
+        !bumped.has(curSlug) &&
+        membersRef.current.some((m) => m.conv_id === data.conv_id)
+      ) {
+        bumpMemberVersion(curSlug);
+      }
+      setMembers((prev) => {
+        if (!prev.some((m) => m.conv_id === data.conv_id)) return prev;
+        const next = prev.map((m) =>
+          m.conv_id === data.conv_id ? { ...m, codex_control: data.codex_control } : m
+        );
+        membersRef.current = next;
+        return next;
+      });
+    });
+
     es.addEventListener("board_updated", (ev) => {
       const data = JSON.parse((ev as MessageEvent).data) as { room: string; board: BoardState };
       const cached = roomCacheRef.current.get(data.room);
@@ -2092,17 +2139,39 @@ export const App: React.FC = () => {
 
   const handleCloseSearch = useCallback(() => setSearchOpen(false), []);
 
+  const codexHandoffMember = useMemo(
+    () => (codexHandoffConvId ? members.find((m) => m.conv_id === codexHandoffConvId) || null : null),
+    [codexHandoffConvId, members]
+  );
+
+  useEffect(() => {
+    if (codexHandoffConvId && !codexHandoffMember) {
+      setCodexHandoffConvId(null);
+      setCodexControlError((prev) => (prev?.convId === codexHandoffConvId ? null : prev));
+    }
+  }, [codexHandoffConvId, codexHandoffMember]);
+
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
-        if (!activeSlugRef.current || authModalOpen || settingsModalOpen || pwPromptOpen || inviteModalOpen || kickTarget) return;
+        if (
+          !activeSlugRef.current ||
+          authModalOpen ||
+          settingsModalOpen ||
+          pwPromptOpen ||
+          inviteModalOpen ||
+          kickTarget ||
+          codexHandoffMember
+        ) {
+          return;
+        }
         e.preventDefault();
         openSearch("chat", searchTriggerRef.current);
       }
     };
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, [authModalOpen, settingsModalOpen, pwPromptOpen, inviteModalOpen, kickTarget, openSearch]);
+  }, [authModalOpen, settingsModalOpen, pwPromptOpen, inviteModalOpen, kickTarget, codexHandoffMember, openSearch]);
 
   const jumpToAlert = (a: HumanAlert) => {
     requestRoomJump(a.message_seq, a.room);
@@ -2176,6 +2245,77 @@ export const App: React.FC = () => {
       setKickError(ex instanceof Error ? ex.message : String(ex));
     } finally {
       setKicking(false);
+    }
+  };
+
+  const applyCodexControlUpdate = useCallback((convId: string, control: CodexControl) => {
+    for (const cached of roomCacheRef.current.values()) {
+      if (cached.members.some((m) => m.conv_id === convId)) {
+        cached.members = cached.members.map((m) =>
+          m.conv_id === convId ? { ...m, codex_control: control } : m
+        );
+      }
+    }
+    setMembers((prev) => {
+      if (!prev.some((m) => m.conv_id === convId)) return prev;
+      const next = prev.map((m) =>
+        m.conv_id === convId ? { ...m, codex_control: control } : m
+      );
+      membersRef.current = next;
+      return next;
+    });
+    if (!control.holds_lock) {
+      setCodexControlError((prev) => (prev?.convId === convId ? null : prev));
+    }
+  }, []);
+
+  const handleSetCodexMode = async (member: RoomMember, nextMode: CodexMode) => {
+    if (codexModeBusyId) return;
+    setCodexModeBusyId(member.conv_id);
+    setCodexControlError(null);
+    try {
+      const res = await api.setCodexMode(member.conv_id, nextMode);
+      applyCodexControlUpdate(member.conv_id, res.codex_control);
+      if (nextMode === "desktop" && res.codex_control.holds_lock) {
+        setMobileNavOpen(false);
+        setCodexHandoffConvId(member.conv_id);
+      }
+    } catch (ex) {
+      setCodexControlError({
+        convId: member.conv_id,
+        message: ex instanceof Error ? ex.message : String(ex),
+      });
+    } finally {
+      setCodexModeBusyId(null);
+    }
+  };
+
+  const handleInterruptCodexTurn = async (convId: string, turnId: string) => {
+    if (codexInterrupting) return;
+    setCodexInterrupting(true);
+    setCodexControlError(null);
+    try {
+      const res = await api.interruptCodexTurn(convId, turnId);
+      if (res.codex_control) {
+        applyCodexControlUpdate(convId, res.codex_control);
+      }
+      if (!res.ok) {
+        if (res.codex_control && !res.codex_control.holds_lock) {
+          setCodexControlError(null);
+        } else {
+          setCodexControlError({
+            convId,
+            message: formatCodexInterruptError(res.reason, lang),
+          });
+        }
+      }
+    } catch (ex) {
+      setCodexControlError({
+        convId,
+        message: ex instanceof Error ? ex.message : String(ex),
+      });
+    } finally {
+      setCodexInterrupting(false);
     }
   };
 
@@ -2333,9 +2473,11 @@ export const App: React.FC = () => {
                   <div
                     key={m.conv_id}
                     className="member-row"
-                    title={`conv_id: ${m.conv_id}\nhost: ${m.host_id}${usage ? `\n${usage.title}` : ""}`}
                   >
-                    <div className="member-top">
+                    <div
+                      className="member-top"
+                      title={`conv_id: ${m.conv_id}\nhost: ${m.host_id}${usage ? `\n${usage.title}` : ""}`}
+                    >
                       <span className={`status-dot st-${m.status}`} />
                       <span
                         className="member-handle"
@@ -2381,17 +2523,71 @@ export const App: React.FC = () => {
                       <span>{tr(lang, `已读 #${m.last_read_seq}`, `Read #${m.last_read_seq}`)}</span>
                       {m.watch_online && <span className="watch-on">{tr(lang, "⚡在线", "⚡Live")}</span>}
                     </div>
-                    {m.codex_wake && m.codex_wake !== "consumed" && (
-                      <div className="member-sub" role="status">
-                        {({
-                          queued: tr(lang, "提醒已排队", "Reminder queued"),
-                          retry: tr(lang, "唤醒未确认，将重试", "Wake unconfirmed · retry scheduled"),
-                          busy: tr(lang, "等待现有客户端处理", "Waiting for existing client"),
-                          blocked: tr(lang, "队列已变化，请打开会话", "Queue changed · open thread"),
-                          stalled: tr(lang, "唤醒未确认，请打开会话", "Wake unconfirmed · open thread"),
-                        })[m.codex_wake]}
-                      </div>
-                    )}
+                    {(() => {
+                      const codexLine = deriveCodexStatusLine(m, lang);
+                      if (!codexLine) return null;
+                      return (
+                        <div className={`member-sub codex-status-line tone-${codexLine.tone}`} role="status">
+                          {codexLine.text}
+                        </div>
+                      );
+                    })()}
+                    {isLocalCodexMember(m) && m.codex_control && (() => {
+                      const ctrl = m.codex_control;
+                      const isDesktop = ctrl.mode === "desktop";
+                      const modeBusy = codexModeBusyId === m.conv_id;
+                      const desktopUrl = codexDesktopThreadUrl(m.conv_id);
+                      const rowError =
+                        codexControlError && codexControlError.convId === m.conv_id && !codexHandoffConvId
+                          ? codexControlError.message
+                          : null;
+                      return (
+                        <div className="codex-control-block" title="">
+                          <div className="codex-control-row">
+                            <button
+                              type="button"
+                              className={`codex-mode-btn${isDesktop ? " is-desktop" : ""}`}
+                              disabled={modeBusy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleSetCodexMode(m, isDesktop ? "background" : "desktop");
+                              }}
+                            >
+                              {modeBusy
+                                ? tr(lang, "切换中…", "Switching…")
+                                : isDesktop
+                                  ? tr(lang, "恢复后台", "Resume background")
+                                  : tr(lang, "切回桌面", "Switch to Desktop")}
+                            </button>
+                            {isDesktop && ctrl.holds_lock && (
+                              <button
+                                type="button"
+                                className="codex-manage-btn"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setMobileNavOpen(false);
+                                  setCodexControlError(null);
+                                  setCodexHandoffConvId(m.conv_id);
+                                }}
+                              >
+                                {tr(lang, "中断本轮…", "Interrupt…")}
+                              </button>
+                            )}
+                            {isDesktop && !ctrl.holds_lock && desktopUrl && (
+                              <a
+                                className="codex-open-link"
+                                href={desktopUrl}
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {tr(lang, "打开 Desktop", "Open Desktop")}
+                              </a>
+                            )}
+                            <CodexModeInfoTip mode={ctrl.mode} />
+                          </div>
+                          {rowError && <div className="codex-row-error">{rowError}</div>}
+                        </div>
+                      );
+                    })()}
                     {usage && (
                       <div className="member-usage" title={usage.title}>
                         <div className="member-usage-top">
@@ -3181,6 +3377,21 @@ export const App: React.FC = () => {
         onClose={() => {
           setKickTarget(null);
           setKickError(null);
+        }}
+      />
+
+      <CodexHandoffModal
+        member={codexHandoffMember}
+        interrupting={codexInterrupting}
+        error={
+          codexControlError && codexHandoffMember && codexControlError.convId === codexHandoffMember.conv_id
+            ? codexControlError.message
+            : null
+        }
+        onInterrupt={(convId, turnId) => void handleInterruptCodexTurn(convId, turnId)}
+        onClose={() => {
+          setCodexHandoffConvId(null);
+          setCodexControlError(null);
         }}
       />
 

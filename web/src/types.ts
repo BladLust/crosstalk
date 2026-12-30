@@ -21,6 +21,17 @@ export interface AgentTokenUsage {
   source: "reported" | "codex_session" | string;
 }
 
+export type CodexMode = "background" | "desktop";
+export type CodexRuntimeState = "idle" | "starting" | "running" | "interrupting";
+
+export interface CodexControl {
+  mode: CodexMode;
+  runtime_state: CodexRuntimeState;
+  holds_lock: boolean;
+  turn_id: string | null;
+  started_at: string | null;
+}
+
 export interface RoomMember {
   conv_id: string;
   handle: string;
@@ -33,6 +44,7 @@ export interface RoomMember {
   heartbeat_at: string | null;
   watch_online: boolean;
   codex_wake?: "queued" | "retry" | "blocked" | "busy" | "stalled" | "consumed";
+  codex_control?: CodexControl | null;
   last_read_seq: number;
   joined_at: string;
   token_usage?: AgentTokenUsage | null;

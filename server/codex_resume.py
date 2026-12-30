@@ -20,12 +20,33 @@ class _RpcError(Exception):
 
 
 class _Session:
-    def __init__(self, proc: asyncio.subprocess.Process, thread: str):
+    def __init__(self, proc: asyncio.subprocess.Process, thread: str,
+                 on_started: Callable[[_Session], None] | None = None):
         self.proc = proc
         self.thread = thread
+        self.on_started = on_started
         self.turn = None
         self.completed = None
         self.request_id = 0
+        self._interrupt_id: int | None = None
+        self._interrupt_result: asyncio.Future[bool] | None = None
+
+    async def interrupt(self, turn_id: str) -> bool:
+        # resume() remains the only reader, even if turn/started arrived before
+        # the response to thread/resume. An empty RPC result is NOT completion.
+        if not turn_id or self.turn != turn_id or self.completed is not None:
+            return False
+        if self._interrupt_result is None or self._interrupt_result.done():
+            self.request_id += 1
+            self._interrupt_id = self.request_id
+            self._interrupt_result = asyncio.get_running_loop().create_future()
+            await self.send({"id": self._interrupt_id, "method": "turn/interrupt",
+                             "params": {"threadId": self.thread, "turnId": turn_id}})
+        return await asyncio.shield(self._interrupt_result)
+
+    def _finish_interrupt(self, success: bool) -> None:
+        if self._interrupt_result is not None and not self._interrupt_result.done():
+            self._interrupt_result.set_result(success)
 
     async def send(self, message: dict) -> None:
         self.proc.stdin.write(json.dumps(message).encode() + b"\n")
@@ -49,16 +70,22 @@ class _Session:
                 turn = params["turn"]
                 if method == "turn/started" and self.turn is None:
                     self.turn = turn["id"]
+                    if self.on_started:
+                        self.on_started(self)
                 elif method == "turn/completed" and turn["id"] == self.turn:
                     self.completed = turn["status"]
+                    self._finish_interrupt(self.completed == "interrupted")
+        elif not method and message.get("id") == self._interrupt_id and "error" in message:
+            self._finish_interrupt(False)
         return message
 
     async def call(self, method: str, **params) -> dict:
         self.request_id += 1
-        await self.send({"id": self.request_id, "method": method, "params": params})
+        request_id = self.request_id
+        await self.send({"id": request_id, "method": method, "params": params})
         while True:
             msg = await self.receive()
-            if "method" in msg or msg.get("id") != self.request_id:
+            if "method" in msg or msg.get("id") != request_id:
                 continue
             if "error" in msg:
                 if "active writer" in msg["error"]["message"]:
@@ -133,18 +160,21 @@ class _Session:
 
 
 async def resume_pending(binary: str, env: dict[str, str], thread: str, submission: str,
-                         notice: str, pending: Callable[[], bool]) -> str:
+                         notice: str, pending: Callable[[], bool],
+                         on_started: Callable[[_Session], None] | None = None) -> str:
     """Use a temporary local app-server even on Macs without a managed daemon."""
     proc = await asyncio.create_subprocess_exec(
         binary, "app-server", "--stdio", env=env, limit=8 * 1024 * 1024,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )
+    session = _Session(proc, thread, on_started)
     try:
-        return await _Session(proc, thread).resume(submission, notice, pending)
+        return await session.resume(submission, notice, pending)
     except _WriterBusy:
         return "owned by another client"
     finally:
+        session._finish_interrupt(False)
         proc.stdin.close()
         try:
             await asyncio.wait_for(proc.communicate(), timeout=5)

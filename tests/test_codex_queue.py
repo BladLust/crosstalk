@@ -405,3 +405,185 @@ def test_ack_cancels_retries_without_resending(cli, monkeypatch):
     resume.assert_awaited_once()
     cli.assert_called_once()
     assert queue.dispatch_codex() == []
+
+
+def test_migrate_local_mode_once_and_reject_other_hosts(cli):
+    with db.db_session(write=True) as conn:
+        conn.execute("ALTER TABLE agents DROP COLUMN codex_mode")
+    db.init_db()
+    w = queue.Wakeups()
+    assert w.get_control(THREAD) == {
+        "mode": "background", "runtime_state": "idle", "holds_lock": False,
+        "turn_id": None, "started_at": None,
+    }
+    with pytest.raises(ValueError):
+        asyncio.run(w.set_mode(THREAD, "off"))
+    asyncio.run(w.set_mode(THREAD, "desktop"))
+    db.init_db()
+    assert queue.Wakeups().get_control(THREAD)["mode"] == "desktop"
+    with db.db_session(write=True) as conn:
+        conn.execute("UPDATE agents SET host_id='remote'")
+    with pytest.raises(ValueError):
+        asyncio.run(w.set_mode(THREAD, "background"))
+
+
+def test_desktop_enqueues_once_and_background_rechecks_exact_receipt(cli, monkeypatch):
+    _accepted(cli)
+    resume = AsyncMock(return_value="completed")
+    monkeypatch.setattr(queue.codex_resume, "resume_pending", resume)
+
+    async def scenario():
+        w = queue.Wakeups()
+        await w.set_mode(THREAD, "desktop")
+        await w.dispatch([THREAD])
+        assert rows()[0]["delivered_at"] and wake_row()["due_at"] is None
+        assert not w.tasks
+        mention(room=2)
+        await w.dispatch([THREAD])
+        await w.close()
+        recovered = queue.Wakeups()
+        await recovered.dispatch()
+        assert not recovered.tasks
+        await recovered.set_mode(THREAD, "background")
+        await asyncio.gather(*recovered.tasks)
+        await recovered.close()
+
+    asyncio.run(scenario())
+    cli.assert_called_once()
+    resume.assert_awaited_once()
+    assert resume.await_args.args[2:5] == (THREAD, SUBMISSION, queue.NOTICE)
+
+
+def test_desktop_cancels_persisted_retry_and_rejects_late_timer(cli, monkeypatch):
+    _accepted(cli)
+    batch, = queue.dispatch_codex([THREAD])
+    assert batch.record("retry", 1, queue.time.time() + 600)
+    resume = AsyncMock(return_value="completed")
+    monkeypatch.setattr(queue.codex_resume, "resume_pending", resume)
+
+    async def scenario():
+        w = queue.Wakeups()
+        await w.dispatch()
+        old, = w.tasks
+        await w.set_mode(THREAD, "desktop")
+        assert not batch.pending() and not batch.record("retry", 2, 1)
+        assert wake_row()["due_at"] is None and not w.tasks
+        await w.set_mode(THREAD, "background")
+        await asyncio.gather(*w.tasks)
+        assert old.cancelled()
+        await w.close()
+
+    asyncio.run(scenario())
+    cli.assert_called_once()
+    resume.assert_awaited_once()
+
+
+def test_background_rechecks_receipt_when_paused_handshake_is_still_closing(cli, monkeypatch):
+    _accepted(cli)
+    monkeypatch.setattr(queue, "WAKE_DELAY", 0)
+    w = queue.Wakeups()
+    attempts = []
+    started, paused, closing, release, retried = (asyncio.Event() for _ in range(5))
+
+    async def resume(binary, env, thread, submission, notice, pending, on_started):
+        attempts.append(submission)
+        if len(attempts) == 1:
+            started.set()
+            await paused.wait()
+            assert not pending()
+            closing.set()
+            await release.wait()
+            return "no longer pending"
+        retried.set()
+        return "completed"
+
+    monkeypatch.setattr(queue.codex_resume, "resume_pending", resume)
+
+    async def scenario():
+        await w.dispatch()
+        await started.wait()
+        await w.set_mode(THREAD, "desktop")
+        paused.set()
+        await closing.wait()
+        await w.set_mode(THREAD, "background")
+        assert w.get_control(THREAD)["runtime_state"] == "starting"
+        release.set()
+        await retried.wait()
+        await asyncio.gather(*w.tasks)
+        await w.close()
+
+    async def bounded():
+        await asyncio.wait_for(scenario(), timeout=2)
+
+    asyncio.run(bounded())
+    assert attempts == [SUBMISSION, SUBMISSION]
+    cli.assert_called_once()
+
+
+@pytest.mark.parametrize("action", ["wait", "interrupt", "reject", "timeout"])
+def test_writer_survives_ack_and_handoff_waits_for_exit(cli, monkeypatch, action):
+    _accepted(cli)
+    monkeypatch.setattr(queue, "WAKE_DELAY", 0)
+    events = []
+    w = queue.Wakeups(lambda thread: events.append(w.get_control(thread)))
+    live, finished, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    session = Mock(thread=THREAD, turn="current", completed=None)
+
+    async def interrupt(turn_id):
+        assert turn_id == "current"
+        if action == "reject":
+            return False
+        if action == "timeout":
+            await release.wait()
+        session.completed = "interrupted"
+        finished.set()
+        return True
+
+    async def run(*args):
+        args[-1](session)
+        live.set()
+        await release.wait()
+        return session.completed or "completed"
+
+    session.interrupt = AsyncMock(side_effect=interrupt)
+    monkeypatch.setattr(queue.codex_resume, "resume_pending", run)
+
+    async def scenario():
+        assert (await w.interrupt(THREAD, "current"))["reason"] == "not_running"
+        await w.dispatch()
+        await asyncio.wait_for(live.wait(), 2)
+        assert [c["runtime_state"] for c in events] == ["starting", "running"]
+        assert all(c["holds_lock"] and c["started_at"] for c in events)
+        with db.db_session(write=True) as conn:
+            conn.execute("UPDATE message_acks SET status='acked'")
+        await w.dispatch([THREAD])
+        assert w.get_control(THREAD)["turn_id"] == "current"
+        assert (await w.interrupt(THREAD, "old"))["reason"] == "turn_mismatch"
+        assert (await w.interrupt(SUBMISSION, "current"))["reason"] == "not_running"
+        assert w.get_control(THREAD)["mode"] == "background"
+        session.interrupt.assert_not_called()
+        if action == "wait":
+            assert (await w.set_mode(THREAD, "desktop"))["runtime_state"] == "running"
+            session.interrupt.assert_not_called()
+        elif action == "interrupt":
+            handoff = asyncio.create_task(w.interrupt(THREAD, "current"))
+            await asyncio.wait_for(finished.wait(), 2)
+            assert not handoff.done() and w.get_control(THREAD)["holds_lock"]
+            assert w.get_control(THREAD)["runtime_state"] == "interrupting"
+            session.interrupt.assert_awaited_once()
+        else:
+            monkeypatch.setattr(queue, "INTERRUPT_TIMEOUT", 0.05)
+            reason = "timeout" if action == "timeout" else "interrupt_failed"
+            assert await w.interrupt(THREAD, "current") == {"ok": False, "reason": reason}
+            assert w.get_control(THREAD)["runtime_state"] == "running"
+        assert w.get_control(THREAD)["mode"] == "desktop"
+        assert w.get_control(THREAD)["holds_lock"]
+        release.set()
+        await asyncio.gather(*w.tasks)
+        assert events[-1] == {"mode": "desktop", "runtime_state": "idle",
+                              "turn_id": None, "started_at": None, "holds_lock": False}
+        if action == "interrupt":
+            assert await handoff == {"ok": True, "control": events[-1]}
+        await w.close()
+
+    asyncio.run(scenario())

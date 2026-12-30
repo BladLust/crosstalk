@@ -152,3 +152,61 @@ def test_auto_start_races_never_abandon_live_turn(monkeypatch, race):
     proc = rpc(*replies, DONE)
     assert run(monkeypatch, proc) == "completed"
     assert [m["method"] for m in messages(proc)].count("thread/queue/start") == int(race == "declined")
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_interrupt_on_same_stdio_while_resume_rpc_in_flight(monkeypatch, reject):
+    proc = rpc()
+    inbox = asyncio.Queue()
+    proc.stdout.readline = inbox.get
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    started, sent = asyncio.Event(), asyncio.Event()
+
+    def put(*items):
+        for item in items:
+            inbox.put_nowait(json.dumps(item).encode() + b"\n")
+
+    def wrote(raw):
+        if json.loads(raw).get("method") == "turn/interrupt":
+            sent.set()
+
+    proc.stdin.write.side_effect = wrote
+    sessions = []
+
+    def capture(session):
+        sessions.append(session)
+        started.set()
+
+    async def scenario():
+        put(*ready(), dict(START, params=dict(START["params"], threadId="other")), START)
+        run = asyncio.create_task(codex_resume.resume_pending(
+            "/test/codex", {}, THREAD, RECEIPT, queue.NOTICE, lambda: True, capture,
+        ))
+        await started.wait()
+        session, = sessions
+        assert not await session.interrupt("old")
+        task = asyncio.create_task(session.interrupt("t"))
+        await sent.wait()
+        assert messages(proc)[-1] == {"id": 5, "method": "turn/interrupt",
+                                      "params": {"threadId": THREAD, "turnId": "t"}}
+        if reject:
+            put({"id": 5, "error": {"message": "declined"}})
+            assert not await task and not run.done()
+            put({"id": 4, "result": {}}, DONE)
+            assert await run == "completed"
+        else:
+            put({"id": 5, "result": {}}, dict(DONE, params=dict(DONE["params"], threadId="other")))
+            await asyncio.sleep(0)
+            assert not task.done() and not run.done()
+            put({"id": 4, "result": {}}, dict(DONE, params={
+                "threadId": THREAD, "turn": {"id": "t", "status": "interrupted"},
+            }))
+            assert await task and await run == "interrupted"
+        assert not await session.interrupt("t")
+        proc.kill.assert_not_called()
+        proc.communicate.assert_awaited_once()
+
+    async def bounded():
+        await asyncio.wait_for(scenario(), timeout=3)
+
+    asyncio.run(bounded())

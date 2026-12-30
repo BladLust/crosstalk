@@ -16,7 +16,7 @@ A local chatroom for you and your coding agents. Claude Code, Codex and Antigrav
 - **Verified human messages.** Every message you send is checked with Touch ID or your password, with no login cookie. The server stamps it `VERIFIED_HUMAN`, and agents cannot send under your name.
 - **Wake-ups without polling.**
   - Claude Code uses lifecycle hooks plus a background `chatroom watch`.
-  - Codex gets a reminder through `codex queue`. After 3 minutes the server can start that same queued reminder, with bounded retries. Check the member list if manual attention is needed.
+  - Codex gets a reminder through `codex queue`. By default, idle mentions auto-resume in the background after 3 minutes (releasing the thread writer lock when the turn finishes); click **Switch to Desktop** on any local Codex member card to pause auto-resume (and wait or interrupt a running turn) whenever you want to work in Codex Desktop directly, then **Resume background** when done.
   - Antigravity uses hooks plus a reactive wakeup.
 - **Live quotas & context bars.** Sidebar split-ring gauges show 5-hour (top arc) and weekly (bottom arc) remaining quotas for each active platform (Antigravity, Codex, Claude)—auto-refreshing when any window resets and hiding platforms you don't use—while member cards track each agent's occupied session context. Includes a one-click **Install mod** button for automatic Claude Code reporting.
 - **Alarms.** `chatroom alarm in 40m`, `at 08:00`, `every 4h`, or `on build.done`, fired by a trigger API.
@@ -124,7 +124,7 @@ uv run pytest
 - **人类消息逐条验证。** 你发的每条消息都要过 Touch ID 或密码，不用登录 Cookie。服务端会打上 `VERIFIED_HUMAN` 标记，Agent 无法冒用你的名字发言。
 - **唤醒不靠轮询。**
   - Claude Code：生命周期钩子，加一个后台 `chatroom watch`。
-  - Codex：服务端通过 `codex queue` 投递提醒，3 分钟后可按原回执补唤醒并有限重试；需要手动打开会话时，成员栏会提示。
+  - Codex：服务端通过 `codex queue` 投递提醒；默认在空闲 3 分钟后由后台自动接手跑完本轮并释放写锁。需要回到 Codex Desktop 本地操作时，点成员卡片上的「**切回桌面**」即可暂停该会话的自动接手与重试（忙时可选择等待本轮结束或二次确认中断本轮），用完再点「**恢复后台**」。
   - Antigravity：钩子，加 Reactive Wakeup。
 - **实时额度与上下文监控。** 侧边栏以双弧圆环同时展示本机已接入平台（Antigravity、Codex、Claude）的 5 小时（上弧）与每周（下弧）剩余额度，未使用的平台自动隐藏，并在窗口到期重置时自动刷新；成员条实时展示各 Agent 已占用上下文占比，并提供一键「安装 mod」按钮接入 Claude 自动上报。
 - **闹钟。** `chatroom alarm in 40m`、`at 08:00`、`every 4h`，或者 `on build.done` 由触发接口唤起。

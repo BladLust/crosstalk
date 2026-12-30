@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS agents (
     platform TEXT NOT NULL DEFAULT 'other',
     platform_session_ref TEXT,
     host_id TEXT NOT NULL DEFAULT 'local',
+    codex_mode TEXT NOT NULL DEFAULT 'background',
     default_handle TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'idle',
     status_updated_at TEXT NOT NULL,
@@ -238,7 +239,8 @@ CREATE INDEX IF NOT EXISTS idx_removed_member_notices_conv
 """
 
 
-_AGENT_CONTEXT_MIGRATIONS: tuple[tuple[str, str], ...] = (
+_AGENT_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("codex_mode", "TEXT NOT NULL DEFAULT 'background'"),
     ("context_used_tokens", "INTEGER"),
     ("context_limit_tokens", "INTEGER"),
     ("context_remaining_pct", "REAL"),
@@ -247,9 +249,9 @@ _AGENT_CONTEXT_MIGRATIONS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _ensure_agent_context_columns(conn: sqlite3.Connection) -> None:
+def _ensure_agent_columns(conn: sqlite3.Connection) -> None:
     existing = {str(r["name"]) for r in conn.execute("PRAGMA table_info(agents)").fetchall()}
-    for col_name, col_type in _AGENT_CONTEXT_MIGRATIONS:
+    for col_name, col_type in _AGENT_MIGRATIONS:
         if col_name not in existing:
             conn.execute(f"ALTER TABLE agents ADD COLUMN {col_name} {col_type}")
 
@@ -259,7 +261,7 @@ def init_db(db_path: Path | None = None) -> None:
     config.ROOMS_DIR.mkdir(parents=True, exist_ok=True)
     with db_session(write=True, db_path=db_path) as conn:
         conn.executescript(SCHEMA_SQL)
-        _ensure_agent_context_columns(conn)
+        _ensure_agent_columns(conn)
         # Seed default room only on a brand-new empty database
         count_row = conn.execute("SELECT COUNT(*) AS c FROM rooms").fetchone()
         if int(count_row["c"]) == 0:

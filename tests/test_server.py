@@ -861,3 +861,95 @@ def test_kicked_agent_receives_removal_notice_across_apis_except_join_new_room(c
     assert "You have been removed from #General" not in send_after_leave.json()["detail"]
 
 
+def test_codex_desktop_handoff_api_sse_and_rebind_reset(client, monkeypatch):
+    from server.events import broker
+
+    assert client.post("/api/rooms", json={"slug": "RoomB", "title": "RoomB"}).status_code == 200
+
+    codex_id = "11111111-aaaa-4bbb-8ccc-000000000001"
+    rebound_id = "11111111-aaaa-4bbb-8ccc-000000000002"
+    remote_codex_id = "11111111-aaaa-4bbb-8ccc-000000000003"
+
+    assert (
+        client.post(
+            "/api/rooms/General/join",
+            json={"conv_id": codex_id, "handle": "LocalCodex", "platform": "codex", "host_id": "local"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/rooms/RoomB/join",
+            json={"conv_id": codex_id, "handle": "LocalCodex", "platform": "codex", "host_id": "local"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/rooms/General/join",
+            json={"conv_id": remote_codex_id, "handle": "RemoteCodex", "platform": "codex", "host_id": "gpu-box"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/rooms/General/join",
+            json={"conv_id": "agy-agent-1", "handle": "AgyOne", "platform": "antigravity"},
+        ).status_code
+        == 200
+    )
+
+    # Local Codex gets codex_control across all joined rooms; remote Codex & non-Codex do not
+    gen_members = {m["handle"]: m for m in client.get("/api/rooms/General/members").json()["members"]}
+    assert gen_members["LocalCodex"]["codex_control"]["mode"] == "background"
+    assert gen_members["LocalCodex"]["codex_control"]["holds_lock"] is False
+    assert "codex_control" not in gen_members["RemoteCodex"]
+    assert "codex_control" not in gen_members["AgyOne"]
+
+    # Non-local Codex and non-Codex are rejected with 400; unknown agent is 404
+    assert client.post(f"/api/agents/{remote_codex_id}/codex/mode", json={"mode": "desktop"}).status_code == 400
+    assert client.post("/api/agents/agy-agent-1/codex/mode", json={"mode": "desktop"}).status_code == 400
+    assert client.post("/api/agents/does-not-exist/codex/mode", json={"mode": "desktop"}).status_code == 404
+
+    # Capture codex_state SSE events when switching mode
+    published: list[tuple[str, dict]] = []
+    orig_publish = broker.publish_sse
+
+    def spy_publish(ev_type: str, payload: dict) -> None:
+        published.append((ev_type, payload))
+        orig_publish(ev_type, payload)
+
+    monkeypatch.setattr(broker, "publish_sse", spy_publish)
+
+    sw = client.post(f"/api/agents/{codex_id}/codex/mode", json={"mode": "desktop"})
+    assert sw.status_code == 200
+    sw_body = sw.json()
+    assert sw_body["ok"] is True
+    assert sw_body["codex_control"]["mode"] == "desktop"
+    assert sw_body["desktop_url"] == f"codex://threads/{codex_id}"
+    assert any(
+        ev == "codex_state" and p.get("conv_id") == codex_id and p["codex_control"]["mode"] == "desktop"
+        for ev, p in published
+    )
+
+    # Both rooms immediately reflect desktop mode
+    b_members = {m["handle"]: m for m in client.get("/api/rooms/RoomB/members").json()["members"]}
+    assert b_members["LocalCodex"]["codex_control"]["mode"] == "desktop"
+
+    # Interrupt when idle returns ok=False with reason=not_running and fresh control
+    intr = client.post(f"/api/agents/{codex_id}/codex/interrupt", json={"turn_id": "turn-stale"})
+    assert intr.status_code == 200
+    assert intr.json()["ok"] is False
+    assert intr.json()["reason"] == "not_running"
+    assert intr.json()["codex_control"]["holds_lock"] is False
+
+    # Rebinding to a new conv_id resets codex_mode back to default "background"
+    rb = client.post(
+        "/api/agents/rebind",
+        json={"old_conv_id": codex_id, "new_conv_id": rebound_id},
+    )
+    assert rb.status_code == 200
+    after_rb = {m["handle"]: m for m in client.get("/api/rooms/General/members").json()["members"]}
+    assert after_rb["LocalCodex"]["conv_id"] == rebound_id
+    assert after_rb["LocalCodex"]["codex_control"]["mode"] == "background"
+
